@@ -1,0 +1,217 @@
+# Device inventory - EXAMPLE ONLY.
+#
+# Placeholders throughout: device addresses are RFC 5737 documentation IPs (192.0.2.0/24), names are
+# fictional. Never put real addresses, hostnames or credentials in this file.
+#
+# Validated by configs/schema/devices.schema.json plus cross-checks in scripts/validate_configs.py
+# (`make validate-configs`). Used by the fixture corpus in tests/fixtures (manifest.yaml).
+#
+# Rules (spec 3.2, 4.1; ADR 0010):
+#   * This inventory is the ONLY source of tenant_id, vendor, model and parser for a record.
+#   * A record is matched to a device by its transport source (source_addresses / tls_identity) AND
+#     the router name it reports in the syslog tag (identity.reported_name, the operator-assigned
+#     router name). If several devices ever share one source address, they must belong to the
+#     same tenant. The syslog header hostname is not used (decision D-11).
+#   * A reported name that does not match any device behind that source -> quarantine
+#     (DEVICE_IDENTITY_MISMATCH). Unknown source addresses are rejected by the collector allowlist.
+#
+# Topology (spec 2.2 example): 1 tenant, 4 routers with about 400 subscribers each. The four
+# MikroTik routers below mirror the anonymized real sample. Cisco and Huawei entries are listed but
+# DISABLED: no parser exists until real samples are collected (docs/open-questions.md).
+
+config_version: 1
+
+tenants:
+  - tenant_id: tenant-example
+    display_name: Example ISP client
+    enabled: true
+
+devices:
+  - device_id: dev-bras-r6
+    tenant_id: tenant-example
+    hostname: EXAMPLE-BRAS-R6
+    display_name: BRAS R6 (example)
+    vendor: mikrotik
+    model: CCR2116-12G-4S+          # placeholder model
+    firmware: "RouterOS 7.x"        # placeholder; record the exact version per router (D-01)
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.1.0"
+    identity:
+      source_addresses: [192.0.2.12]
+      tls_identity: null            # certificate subject/SAN when mTLS is available
+      reported_name: EXAMPLE-BRAS-R6
+    transport:
+      protocol: udp                 # pending D-03: confirm TCP/TLS support per RouterOS version
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi        # DOCUMENTED DEFAULT, NOT FINAL (D-05)
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-sitea-r36
+    tenant_id: tenant-example
+    hostname: EXAMPLE-SITEA-R36
+    display_name: Site A R36 (example)
+    vendor: mikrotik
+    model: CCR2116-12G-4S+
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.1.0"
+    identity:
+      source_addresses: [192.0.2.11]
+      tls_identity: null
+      reported_name: EXAMPLE-SITEA-R36
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-siteb-r37
+    tenant_id: tenant-example
+    hostname: EXAMPLE-SITEB-R37
+    display_name: Site B R37 (example)
+    vendor: mikrotik
+    model: CCR1036-8G-2S+           # placeholder model
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.1.0"
+    identity:
+      source_addresses: [192.0.2.13]
+      tls_identity: null
+      reported_name: EXAMPLE-SITEB-R37
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-sitec-r59
+    tenant_id: tenant-example
+    hostname: EXAMPLE-SITEC-R59
+    display_name: Site C R59 (example)
+    vendor: mikrotik
+    model: CCR2116-12G-4S+
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.1.0"
+    identity:
+      source_addresses: [192.0.2.14]
+      tls_identity: null
+      reported_name: EXAMPLE-SITEC-R59
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: true
+    config_version: 1
+
+  # A device whose clock timezone has NOT been confirmed: records without an explicit UTC offset are
+  # quarantined (AMBIGUOUS_TIMESTAMP) instead of guessed (spec 5.4). Used by a malformed fixture.
+  - device_id: dev-lab-r90
+    tenant_id: tenant-example
+    hostname: EXAMPLE-LAB-R90
+    display_name: Lab R90, timezone unconfirmed (example)
+    vendor: mikrotik
+    model: hEX-S                    # placeholder model
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.1.0"
+    identity:
+      source_addresses: [192.0.2.90]
+      tls_identity: null
+      reported_name: EXAMPLE-LAB-R90
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: null
+      on_missing_timezone: quarantine
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 0
+    enabled: true
+    config_version: 1
+
+  # Placeholders for the mixed-vendor topology. Disabled until real anonymized samples exist and a
+  # parser adapter is written (spec 15, Phase 3). Do NOT invent Cisco/Huawei log syntax.
+  - device_id: dev-cisco-01
+    tenant_id: tenant-example
+    hostname: EXAMPLE-CISCO-01
+    display_name: Cisco router (placeholder)
+    vendor: cisco
+    model: null
+    firmware: null
+    parser: null
+    identity:
+      source_addresses: [192.0.2.21]
+      tls_identity: null
+      reported_name: null
+    transport:
+      protocol: tcp
+      port: 6514
+    timestamp_policy:
+      format: unknown
+      timezone: null
+      on_missing_timezone: quarantine
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: false
+    config_version: 1
+
+  - device_id: dev-huawei-01
+    tenant_id: tenant-example
+    hostname: EXAMPLE-HUAWEI-01
+    display_name: Huawei router (placeholder)
+    vendor: huawei
+    model: null
+    firmware: null
+    parser: null
+    identity:
+      source_addresses: [192.0.2.22]
+      tls_identity: null
+      reported_name: null
+    transport:
+      protocol: tcp
+      port: 6514
+    timestamp_policy:
+      format: unknown
+      timezone: null
+      on_missing_timezone: quarantine
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: false
+    config_version: 1

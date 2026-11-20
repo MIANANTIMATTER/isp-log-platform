@@ -1,0 +1,1 @@
+Nov 19 00:17:10 SITE_ALPHA-CCR-0001 EXAMPLE-SITEA-R36: EXAMPLE-SITEA-R36 forward: in:<pppoe-mlkbz.pdgyr.pef.0gr.ce> out:UPLINK_VLAN_A, connection-state:new,snat proto ICMP (type 8, code 0), 10.146.99.133->198.51.100.3, NAT (10.146.99.133->203.0.113.63)->198.51.100.3, len 84

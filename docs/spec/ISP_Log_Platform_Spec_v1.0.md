@@ -1,5 +1,5 @@
 <!-- Repository copy. Sample identifiers (IP addresses, router hostnames, PPPoE/subscriber name) were
-     replaced with RFC 5737 / RFC 6598 documentation values and placeholders on 2026-11-20. Structure and
+     replaced with RFC 5737 / RFC 2544 reserved values (subscriber 100.x outside 100.64/10 -> 198.18.0.0/15) and placeholders on 2026-11-20. Structure and
      semantics are unchanged; line endings normalized to LF. -->
 
 
@@ -307,9 +307,9 @@ Raw sample contains:
 
 in:<pppoe-subscriber01> out:ether4, connection-state:new,snat proto UDP,
 
-100.64.0.17:57144->198.51.100.1:443,
+198.18.173.17:57144->198.51.100.1:443,
 
-NAT (100.64.0.17:57144->203.0.113.197:57144)->198.51.100.1:443, len 1280
+NAT (198.18.173.17:57144->203.0.113.197:57144)->198.51.100.1:443, len 1280
 
 Normalized:
 
@@ -331,7 +331,7 @@ nat_type = snat
 
 protocol = UDP
 
-private_ip:port = 100.64.0.17:57144
+private_ip:port = 198.18.173.17:57144
 
 public_ip:port = 203.0.113.197:57144
 

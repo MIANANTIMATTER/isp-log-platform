@@ -1,0 +1,340 @@
+// Canonical event contract, schema v1.
+//
+// Human-readable reference: docs/schema/canonical-v1.md (field rules, examples, evolution rules).
+// Decisions: ADR 0004 (Protobuf + registry, compatibility), ADR 0008 (event identity),
+// ADR 0009 (timestamps), ADR 0010 (tenancy).
+//
+// EVOLUTION RULES (summary; full text in docs/schema/canonical-v1.md):
+//   * Additive, optional changes only within v1. Never change a field's type, number or meaning.
+//   * Never reuse a field number or name. Removed fields are listed in `reserved`.
+//   * New enum values may be added; consumers must treat unknown values as *_UNSPECIFIED/other.
+//   * Breaking changes require a new package (canonical.v2), an ADR and a migration plan.
+//   * `buf breaking` (FILE rules) runs in CI against main.
+//
+// Conventions:
+//   * IP addresses are strings in canonical text form: IPv4 dotted-quad without leading zeros
+//     ("203.0.113.7"); IPv6 RFC 5952 lowercase compressed form ("2001:db8::1"). IPv4-mapped IPv6
+//     ("::ffff:a.b.c.d") is NEVER used: IPv4 is always written as IPv4. Empty string = absent.
+//     Storage (Parquet) and indexes use a 16-byte binary form derived from this (ADR 0005).
+//   * Ports use `optional uint32` so that "absent" (e.g. ICMP) differs from port 0. Range 0-65535.
+//   * Times are UTC google.protobuf.Timestamp. The exact source text is kept separately.
+//   * Strings copied from the device (interface names, subscriber names) keep their exact case.
+
+syntax = "proto3";
+
+package canonical.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// One normalized record. Produced by a vendor parser adapter after validation.
+// Records that fail parsing or validation are NOT CanonicalEvents: they become QuarantineRecords.
+message CanonicalEvent {
+  // ---- Identity -----------------------------------------------------------------------------
+  // Tenant that owns the event. Resolved from trusted device identity, never from the payload.
+  string tenant_id = 1;
+  // Unique per delivered record: "<ingest_ref.stream>@<ingest_ref.position>". Deterministic, so a
+  // replay of the same record yields the same id. Never derived from a payload hash (ADR 0008).
+  string event_id = 2;
+  // Schema major version of this contract. Always 1 for canonical.v1.
+  uint32 schema_version = 3;
+
+  // ---- Time ---------------------------------------------------------------------------------
+  // Event time in UTC, interpreted from source_timestamp per ADR 0009.
+  google.protobuf.Timestamp event_time_utc = 10;
+  // Exact timestamp text from the record, unchanged (e.g. "Nov 19 00:17:04").
+  string source_timestamp = 11;
+  // IANA timezone used to interpret source_timestamp when it carried no offset (from device
+  // inventory). Empty when the source timestamp had an explicit offset.
+  string source_timezone = 12;
+  // Time the collector received the record, UTC.
+  google.protobuf.Timestamp receive_time_utc = 13;
+
+  // ---- Source (trusted context from device inventory + transport) ---------------------------
+  string device_id = 20;
+  // Hostname from device inventory (trusted).
+  string device_hostname = 21;
+  Vendor vendor = 22;
+  string model = 23;
+  // Transport peer address seen by the collector (or the source recorded by the log archive).
+  string source_address = 24;
+  string collector_id = 25;
+  // Field 26 is reserved: the syslog header hostname is an operator-assigned label that is not
+  // needed (decision D-11); it remains available in raw_message.
+  reserved 26;
+  reserved "syslog_hostname";
+  // Tag / app-name field of the syslog header, exactly as reported (an untrusted claim). For
+  // MikroTik this is the operator-assigned router name (e.g. "EXAMPLE-SITEA-R36"), which must
+  // match device inventory `identity.reported_name` (ADR 0010).
+  string syslog_tag = 27;
+
+  // ---- Classification -----------------------------------------------------------------------
+  EventType event_type = 30;
+  EventCategory event_category = 31;
+  // Vendor-specific event/message code when the vendor has one (e.g. Cisco %ASA-6-305011).
+  // Empty for MikroTik firewall logs.
+  string vendor_event_code = 32;
+  // Parser adapter that produced this record, e.g. "mikrotik-firewall-nat".
+  string parser_id = 33;
+  // Semantic version of that parser adapter, e.g. "0.1.0".
+  string parser_version = 34;
+
+  // ---- Network (the packet tuple as logged, before translation) -----------------------------
+  IpFamily ip_family = 40;
+  Protocol protocol = 41;
+  // IANA protocol number. Always set when known (UDP=17, TCP=6, ICMP=1, ICMPv6=58).
+  optional uint32 protocol_number = 42;
+  string source_ip = 43;
+  optional uint32 source_port = 44;
+  string destination_ip = 45;
+  optional uint32 destination_port = 46;
+  optional uint32 icmp_type = 47;
+  optional uint32 icmp_code = 48;
+
+  // ---- NAT (the translation; the CGNAT search key is public_ip + public_port + protocol + time)
+  NatType nat_type = 50;
+  // Inside (subscriber-side) address. For SNAT: the original source. For DNAT: the translated
+  // destination. Decided by position in the log, NEVER by address range.
+  string private_ip = 51;
+  optional uint32 private_port = 52;
+  // Outside (public / pool) address. For SNAT: the translated source. For DNAT: the original
+  // destination.
+  string public_ip = 53;
+  optional uint32 public_port = 54;
+  TranslationDirection translation_direction = 55;
+
+  // ---- Connection ---------------------------------------------------------------------------
+  ConnectionState connection_state = 60;
+  // TCP flags exactly as logged, in log order. Empty for non-TCP.
+  repeated TcpFlag tcp_flags = 61;
+  // Interface names exactly as logged, minus MikroTik's dynamic-interface angle brackets.
+  // Whitespace inside the brackets is preserved here (raw evidence); see subscriber_ref.
+  string input_interface = 62;
+  string output_interface = 63;
+  // Firewall chain, e.g. "forward", "srcnat".
+  string firewall_chain = 64;
+  string packet_mark = 65;
+  // Source MAC as logged, normalized to upper-case colon form "AA:BB:CC:DD:EE:FF". Optional.
+  string source_mac = 66;
+
+  // ---- Subscriber (only when the source provides it and policy allows) ----------------------
+  // Subscriber reference, e.g. the PPPoE username from a dynamic interface "<pppoe-NAME>":
+  // NAME with surrounding whitespace trimmed, case preserved. Sensitive data (spec 10.4).
+  string subscriber_ref = 70;
+  SubscriberRefSource subscriber_ref_source = 71;
+
+  // ---- Traffic ------------------------------------------------------------------------------
+  // Length of the single logged packet (MikroTik "len N"). NOT a flow byte counter.
+  optional uint32 packet_length = 80;
+  // Flow counters, only for sources that report flows. Never derived from packet_length.
+  optional uint64 bytes = 81;
+  optional uint64 packets = 82;
+  // How many times the collector said this record occurred ("message repeated N times").
+  // 1 for a normal line. Never expanded into fake rows.
+  uint32 repeat_count = 83;
+
+  // ---- Provenance ---------------------------------------------------------------------------
+  // The original record text, byte-for-byte (valid UTF-8; invalid UTF-8 goes to quarantine).
+  string raw_message = 90;
+  // Durable reference to the raw evidence (e.g. archive URI + offset). Empty if raw_message is
+  // the evidence.
+  string raw_archive_ref = 91;
+  // Where this record was read from; basis of event_id.
+  IngestRef ingest_ref = 92;
+
+  // ---- Quality ------------------------------------------------------------------------------
+  ParseStatus parse_status = 100;
+  // Informational flags; never a reason to drop.
+  repeated ValidationFlag validation_flags = 101;
+  // Human-readable warnings. Bounded: at most 8 entries of at most 256 bytes each.
+  repeated string warnings = 102;
+
+  // ---- Extensions ---------------------------------------------------------------------------
+  // Vendor fields with no canonical home. Bounded: at most 16 entries; keys match
+  // ^[a-z][a-z0-9_.]{0,63}$; values at most 256 bytes. Promote to a real field via ADR.
+  map<string, string> extensions = 110;
+}
+
+// A record that could not be parsed or validated. Kept with its original payload, never dropped.
+message QuarantineRecord {
+  // Same format as CanonicalEvent.event_id.
+  string quarantine_id = 1;
+  // Resolved from the trusted transport source; set even when the payload is unusable.
+  string tenant_id = 2;
+  uint32 schema_version = 3;
+
+  google.protobuf.Timestamp receive_time_utc = 10;
+
+  // Device if it could be resolved; empty when identity itself is the problem.
+  string device_id = 20;
+  string source_address = 21;
+  string collector_id = 22;
+  // Vendor expected for this source from inventory.
+  Vendor vendor = 23;
+
+  // Parser adapter that rejected the record (empty if rejected before parser selection).
+  string parser_id = 30;
+  string parser_version = 31;
+
+  QuarantineReason reason = 40;
+  // Machine-readable detail, e.g. "field=source_port value=70000". Bounded: 512 bytes.
+  string reason_detail = 41;
+
+  // Original bytes, exactly as received (may be invalid UTF-8). If larger than the configured
+  // quarantine payload limit, holds the first `limit` bytes and raw_payload_truncated = true;
+  // the complete evidence is then reachable through raw_archive_ref.
+  bytes raw_payload = 50;
+  bool raw_payload_truncated = 51;
+  // Length in bytes of the complete original record.
+  uint64 raw_length = 52;
+  string raw_archive_ref = 53;
+  IngestRef ingest_ref = 54;
+}
+
+// Position of a record in its ingest stream.
+message IngestRef {
+  // Stream identity, e.g. "kafka:raw.syslog/3" (topic/partition), "file:<archive path>",
+  // or "fixture:<path relative to tests/fixtures>".
+  string stream = 1;
+  // Offset within the stream: Kafka offset, or byte offset of the line start in a file.
+  uint64 position = 2;
+}
+
+enum Vendor {
+  VENDOR_UNSPECIFIED = 0;
+  VENDOR_MIKROTIK = 1;
+  VENDOR_CISCO = 2;
+  VENDOR_HUAWEI = 3;
+  VENDOR_OTHER = 99;
+}
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  // A NAT translation (the CGNAT lookup source).
+  EVENT_TYPE_NAT_TRANSLATION = 1;
+  // A firewall/connection log without translation.
+  EVENT_TYPE_FIREWALL_CONNECTION = 2;
+}
+
+enum EventCategory {
+  EVENT_CATEGORY_UNSPECIFIED = 0;
+  EVENT_CATEGORY_NETWORK = 1;
+  EVENT_CATEGORY_SYSTEM = 2;
+  EVENT_CATEGORY_SECURITY = 3;
+}
+
+enum IpFamily {
+  IP_FAMILY_UNSPECIFIED = 0;
+  IP_FAMILY_IPV4 = 1;
+  IP_FAMILY_IPV6 = 2;
+}
+
+enum Protocol {
+  PROTOCOL_UNSPECIFIED = 0;
+  PROTOCOL_TCP = 1;
+  PROTOCOL_UDP = 2;
+  PROTOCOL_ICMP = 3;
+  PROTOCOL_ICMPV6 = 4;
+  PROTOCOL_GRE = 5;
+  PROTOCOL_ESP = 6;
+  PROTOCOL_SCTP = 7;
+  // Any other protocol; protocol_number carries the IANA number.
+  PROTOCOL_OTHER = 99;
+}
+
+enum NatType {
+  NAT_TYPE_UNSPECIFIED = 0;
+  // Source NAT (MikroTik "snat" / srcnat): the CGNAT case.
+  NAT_TYPE_SNAT = 1;
+  // Destination NAT (MikroTik "dstnat"), port forwarding.
+  NAT_TYPE_DNAT = 2;
+  // No translation applied.
+  NAT_TYPE_NONE = 3;
+}
+
+enum TranslationDirection {
+  TRANSLATION_DIRECTION_UNSPECIFIED = 0;
+  // Inside -> outside (SNAT).
+  TRANSLATION_DIRECTION_OUTBOUND = 1;
+  // Outside -> inside (DNAT).
+  TRANSLATION_DIRECTION_INBOUND = 2;
+}
+
+enum ConnectionState {
+  CONNECTION_STATE_UNSPECIFIED = 0;
+  CONNECTION_STATE_NEW = 1;
+  CONNECTION_STATE_ESTABLISHED = 2;
+  CONNECTION_STATE_RELATED = 3;
+  CONNECTION_STATE_INVALID = 4;
+  CONNECTION_STATE_UNTRACKED = 5;
+}
+
+enum TcpFlag {
+  TCP_FLAG_UNSPECIFIED = 0;
+  TCP_FLAG_SYN = 1;
+  TCP_FLAG_ACK = 2;
+  TCP_FLAG_FIN = 3;
+  TCP_FLAG_RST = 4;
+  TCP_FLAG_PSH = 5;
+  TCP_FLAG_URG = 6;
+  TCP_FLAG_ECE = 7;
+  TCP_FLAG_CWR = 8;
+}
+
+enum SubscriberRefSource {
+  SUBSCRIBER_REF_SOURCE_UNSPECIFIED = 0;
+  // No subscriber reference in the record.
+  SUBSCRIBER_REF_SOURCE_NONE = 1;
+  // Taken from a PPPoE dynamic interface name "<pppoe-NAME>".
+  SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE = 2;
+}
+
+enum ParseStatus {
+  PARSE_STATUS_UNSPECIFIED = 0;
+  // Parsed and validated; validation_flags may carry informational flags.
+  PARSE_STATUS_OK = 1;
+  // Parsed and validated, but `warnings` is non-empty.
+  PARSE_STATUS_OK_WITH_WARNINGS = 2;
+}
+
+enum ValidationFlag {
+  VALIDATION_FLAG_UNSPECIFIED = 0;
+  // Year was not in the record; inferred from receive time (ADR 0009).
+  VALIDATION_FLAG_YEAR_INFERRED = 1;
+  // Record had no UTC offset; source_timezone from device inventory was applied (ADR 0009).
+  VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG = 2;
+  // From a collector "message repeated N times" line; see repeat_count.
+  VALIDATION_FLAG_REPEATED_MESSAGE_COLLAPSED = 3;
+  // Source, translated and destination address are identical (hairpin / loop traffic).
+  VALIDATION_FLAG_HAIRPIN = 4;
+  // receive_time_utc - event_time_utc exceeded the configured allowed lateness (ADR 0011).
+  VALIDATION_FLAG_LATE_ARRIVAL = 5;
+  // event_time_utc is later than receive_time_utc by more than the clock-skew tolerance.
+  VALIDATION_FLAG_EVENT_TIME_IN_FUTURE = 6;
+  // Whitespace was trimmed from the subscriber name inside "<pppoe-... >".
+  VALIDATION_FLAG_SUBSCRIBER_REF_TRIMMED = 7;
+}
+
+enum QuarantineReason {
+  QUARANTINE_REASON_UNSPECIFIED = 0;
+  QUARANTINE_REASON_EMPTY_MESSAGE = 1;
+  QUARANTINE_REASON_MESSAGE_TOO_LARGE = 2;
+  QUARANTINE_REASON_INVALID_UTF8 = 3;
+  // No parseable syslog header.
+  QUARANTINE_REASON_MISSING_SYSLOG_HEADER = 4;
+  // Record ends before the grammar is complete.
+  QUARANTINE_REASON_TRUNCATED_MESSAGE = 5;
+  // Header is valid but the body matches no known format for this device's parser.
+  QUARANTINE_REASON_UNSUPPORTED_FORMAT = 6;
+  // Known format but wrong delimiters/tokens.
+  QUARANTINE_REASON_MALFORMED_SYNTAX = 7;
+  QUARANTINE_REASON_INVALID_IP_ADDRESS = 8;
+  QUARANTINE_REASON_INVALID_PORT = 9;
+  // Record claims NAT (e.g. "snat") but has no NAT (...) translation.
+  QUARANTINE_REASON_MISSING_NAT_TRANSLATION = 10;
+  QUARANTINE_REASON_INVALID_TIMESTAMP = 11;
+  // No offset in the record and no timezone policy for the device (ADR 0009).
+  QUARANTINE_REASON_AMBIGUOUS_TIMESTAMP = 12;
+  // Reported router name does not match any device allowed behind this source (ADR 0010).
+  QUARANTINE_REASON_DEVICE_IDENTITY_MISMATCH = 13;
+  QUARANTINE_REASON_FIELD_TOO_LONG = 14;
+}

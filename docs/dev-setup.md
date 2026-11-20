@@ -20,6 +20,20 @@ Last verified: **2026-11-20**.
 | protoc | **36.2** (libprotoc 36.2) | GitHub release zip, sha256 verified | `/usr/local/bin/protoc`, `/usr/local/include/google` |
 | Python | 3.14.4 (Ubuntu system) + python3-venv 3.14.3-0ubuntu2 | apt | helper scripts only, not in the critical path |
 
+Project dependencies (pinned in the repo, installed per checkout):
+
+| Dependency | Version | Pinned in | Purpose |
+|---|---|---|---|
+| prost / prost-build / prost-types / prost-derive | **0.14.4** | `Cargo.toml` (`=`), `Cargo.lock` | Protobuf codegen for `crates/common` |
+| pbjson / pbjson-build / pbjson-types | **0.9.0** | `Cargo.toml`, `Cargo.lock` | proto3 JSON (golden fixtures) |
+| serde / serde_json | **1.0.229 / 1.0.154** | `Cargo.toml`, `Cargo.lock` | JSON in tests |
+| PyYAML | **6.0.3** (cp314 manylinux x86_64 wheel) | `scripts/requirements.txt` (sha256) | YAML loading in helper scripts |
+| fastjsonschema | **2.22.3** | `scripts/requirements.txt` (sha256) | JSON Schema validation (pure Python, no compiled deps) |
+
+> prost 0.14.5/0.14.6 were released days before Phase 0; 0.14.4 is pinned deliberately (same rule
+> as cargo-deny: avoid brand-new releases). The PyYAML hash is for CPython 3.14 on x86_64 Linux, so
+> CI pins Python 3.14.
+
 apt packages (Ubuntu 26.04 archive versions at install time):
 
 | Package | Version |
@@ -80,7 +94,7 @@ cargo install --locked cargo-deny@0.20.2
 ```
 
 Inside the repo, `rust-toolchain.toml` selects 1.100.0 automatically; `rustup toolchain install`
-installs it if missing.
+installs it if missing. `crates/common` needs `protoc` (step 6) at build time.
 
 ### 4. Go (official tarball; do not use the apt `golang` package)
 
@@ -129,17 +143,50 @@ git config --global user.email "<your email>"
 
 ## Python helpers
 
-Python is used only for small helper scripts such as fixture validation, and never in the data
-path. Use a project-local venv, which git ignores:
+Python is used only for helper scripts (config validation, fixture checks, anonymization), never
+in the data path. `make venv` creates the git-ignored `.venv` and installs the hash-pinned
+dependencies:
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
+make venv     # = python3 -m venv .venv && .venv/bin/pip install --require-hashes -r scripts/requirements.txt
 ```
+
+Scripts are run isolated (`.venv/bin/python -I ...`), as the Makefile does.
+
+## Real log samples (anonymization)
+
+Raw logs contain real subscriber data. Keep them **outside** the repository (e.g. `~/isp-samples/`,
+mode 700), anonymize there, review the output, and only then copy fixture lines into
+`tests/fixtures/`:
+
+```bash
+# Inputs: files (*.log, *.log.gz) or whole archive directories (YYYY/MM/DD/HH/MM.log), recursively.
+.venv/bin/python -I scripts/anonymize_mikrotik.py \
+  --key ~/isp-samples/.anon-key --overrides ~/isp-samples/anon-overrides.json \
+  --out ~/isp-samples/anonymized ~/isp-samples/raw
+
+# Statistics + example locations per line shape (run on the ANONYMIZED output before sharing):
+.venv/bin/python -I scripts/corpus_stats.py --json ~/isp-samples/stats.json \
+  ~/isp-samples/anonymized/logs ~/isp-samples/anonymized/needs-review
+```
+
+Output layout: `logs/` (known NAT shape, same file layout as the input), `needs-review/` (other
+shapes such as ICMP, dstnat or IPv6, anonymized with generic rules; review by eye before use),
+`skipped.txt` (line numbers only), `summary.json` (counts), `mapping.json` (**real values**).
+Measured on a synthetic 1M-line (237 MB) archive: anonymizer about 5 minutes and 750 MB RAM (worst
+case, 1.9M distinct IPs); corpus statistics about 25 s and 25 MB RAM.
+
+The key, the overrides file and `mapping.json` contain or reveal real values: never commit them
+(`.gitignore` blocks the usual names). `make check-fixtures` runs an IPv4 + IPv6 PII guard over
+committed files.
 
 ## CI
 
 `.github/workflows/ci.yml` installs the same pinned versions (Rust from `rust-toolchain.toml`,
-`BUF_VERSION`, `CARGO_DENY_VERSION`) and runs `make check`. **When you bump a tool version,
+`BUF_VERSION`, `CARGO_DENY_VERSION`, `PROTOC_VERSION` + sha256, Python 3.14 via
+actions/setup-python v7.1.0), runs `make venv` and then `make check`. `buf breaking` compares
+against the PR base branch, or the previous commit on push (`BREAKING_REF`); it is skipped with a
+message while the baseline has no proto yet. **When you bump a tool version,
 update this file, `rust-toolchain.toml` and `ci.yml` in the same commit.**
 
 ## Upgrading tools

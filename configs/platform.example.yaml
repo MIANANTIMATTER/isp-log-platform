@@ -1,0 +1,88 @@
+# Platform configuration - EXAMPLE ONLY.
+#
+# No secrets in this file, ever: credentials are referenced by *_file paths (root-owned, 0600) or
+# environment variable names, never inline. Hostnames use the reserved .invalid TLD.
+#
+# Validated by configs/schema/platform.schema.json (`make validate-configs`).
+# Values marked "benchmark" are starting points to be tuned with measurements (spec 13), not
+# guarantees. Values marked "pending" wait for a decision in docs/open-questions.md.
+
+config_version: 1
+environment: development           # development | staging | production
+
+ingest:
+  collector_id: collector-dev-01
+  max_message_bytes: 8192          # larger records -> quarantine MESSAGE_TOO_LARGE
+  quarantine_payload_limit_bytes: 8192   # raw bytes kept inline in a QuarantineRecord
+  allowed_lateness_seconds: 300    # ADR 0011; beyond this an event is flagged LATE_ARRIVAL
+  receive_buffer_events: 50000     # bounded; when full -> backpressure, counted, never silent drop
+
+queues:                            # every queue is bounded (spec 1.2)
+  parser_input_capacity: 10000
+  writer_input_capacity: 10000
+  quarantine_capacity: 10000
+  max_batch_events: 50000
+  max_batch_bytes: 67108864        # 64 MiB
+
+kafka:                             # ADR 0003
+  bootstrap_servers:
+    - kafka-1.example.invalid:9093
+    - kafka-2.example.invalid:9093
+    - kafka-3.example.invalid:9093
+  security:
+    protocol: ssl                  # ssl | sasl_ssl | plaintext (plaintext: development only)
+    ca_file: /etc/isp-log/tls/ca.pem
+    cert_file: /etc/isp-log/tls/client.pem
+    key_file: /etc/isp-log/tls/client.key
+  topics:
+    raw: raw.syslog.v1
+    canonical: canonical.v1
+    quarantine: quarantine.v1
+  partitions: 12                   # benchmark; key = device_id (see ADR 0003)
+  replication_factor: 3
+  min_insync_replicas: 2
+  unclean_leader_election: false
+  retention_hours: 72              # outage/backlog absorption; size per capacity plan
+  producer:
+    acks: all
+    enable_idempotence: true
+    max_in_flight_requests: 5
+    compression: zstd
+    linger_ms: 20
+  consumer:
+    group_id: parser-workers
+    enable_auto_commit: false
+    commit_policy: after_durable_write   # offsets committed only after output is durable
+    isolation_level: read_committed
+
+segments:                          # ADR 0005, ADR 0007
+  window_minutes: 5                # allowed: 1, 5, 15 (benchmark)
+  target_file_size_mib: 384        # benchmark within 256-512 MiB
+  max_file_size_mib: 512
+  zstd_level: 3                    # benchmark
+  row_group_target_mib: 128        # benchmark
+  sort_keys: [event_time_utc]      # benchmark alternatives (e.g. public_ip, public_port, time)
+  writer_shards: 4
+
+retention:                         # pending D-04 / D-08: 90 days is a planning assumption
+  normalized_days: 90
+  raw_archive_days: 90
+  quarantine_days: 90
+  audit_days: 365
+  kafka_hours: 72
+
+storage:
+  data_root: /srv/isp-log/data           # normalized Parquet + sidecar indexes
+  inprogress_dir: /srv/isp-log/data/.inprogress   # MUST be on the same filesystem as data_root
+  raw_root: /srv/isp-log/raw
+  quarantine_root: /srv/isp-log/quarantine
+  min_free_space_percent: 15       # below this: backpressure + alert, never RAM growth
+
+catalog:                           # ADR 0006: metadata only
+  host: catalog.example.invalid
+  port: 5432
+  database: isp_log_catalog
+  user: isp_log_writer
+  password_file: /etc/isp-log/secrets/catalog-password   # file contents never in git
+  sslmode: verify-full
+  max_connections: 16

@@ -1,0 +1,22 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/empty-message.log@0",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_MIKROTIK",
+      "reason": "QUARANTINE_REASON_EMPTY_MESSAGE",
+      "reason_detail": "length=0",
+      "raw_payload": "",
+      "raw_length": "0",
+      "ingest_ref": {
+        "stream": "fixture:malformed/empty-message.log",
+        "position": "0"
+      }
+    }
+  ]
+}

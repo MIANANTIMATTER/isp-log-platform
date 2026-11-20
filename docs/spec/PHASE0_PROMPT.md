@@ -1,5 +1,5 @@
 <!-- Repository copy. Sample identifiers (IP addresses, router hostnames, PPPoE/subscriber name) were
-     replaced with RFC 5737 / RFC 6598 documentation values and placeholders on 2026-11-20. Structure and
+     replaced with RFC 5737 / RFC 2544 reserved values (subscriber 100.x outside 100.64/10 -> 198.18.0.0/15) and placeholders on 2026-11-20. Structure and
      semantics are unchanged; line endings normalized to LF. -->
 
 
@@ -77,8 +77,8 @@ Write down the compatibility and evolution rules: additive optional fields only,
 Step 5: MikroTik fixtures
 Use this real sample (spec §5.3):
 
-in:<pppoe-subscriber01> out:ether4, connection-state:new,snat proto UDP, 100.64.0.17:57144->198.51.100.1:443, NAT (100.64.0.17:57144->203.0.113.197:57144)->198.51.100.1:443, len 1280
-Expected mapping: event_type=nat_translation, vendor=mikrotik, input_interface=pppoe-subscriber01, output_interface=ether4, connection_state=new, nat_type=snat, protocol=UDP, private=100.64.0.17:57144, public=203.0.113.197:57144, destination=198.51.100.1:443, packet_length=1280. The device hostname (e.g. EXAMPLE-BRAS-R2) comes from device inventory, not from the payload.
+in:<pppoe-subscriber01> out:ether4, connection-state:new,snat proto UDP, 198.18.173.17:57144->198.51.100.1:443, NAT (198.18.173.17:57144->203.0.113.197:57144)->198.51.100.1:443, len 1280
+Expected mapping: event_type=nat_translation, vendor=mikrotik, input_interface=pppoe-subscriber01, output_interface=ether4, connection_state=new, nat_type=snat, protocol=UDP, private=198.18.173.17:57144, public=203.0.113.197:57144, destination=198.51.100.1:443, packet_length=1280. The device hostname (e.g. EXAMPLE-BRAS-R2) comes from device inventory, not from the payload.
 
 Build these fixtures:
 

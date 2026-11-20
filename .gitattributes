@@ -1,6 +1,9 @@
 # Normalize line endings: LF in the repo and in the working tree (prevents Windows CRLF problems).
 * text=auto eol=lf
 
+# Fixture inputs are byte-exact evidence (offsets, invalid UTF-8): never convert them.
+tests/fixtures/**/*.log -text
+
 # Binary files: never touch.
 *.parquet binary
 *.idx     binary

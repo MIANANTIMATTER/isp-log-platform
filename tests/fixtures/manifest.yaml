@@ -1,0 +1,344 @@
+# Fixture index. Checked by scripts/check_fixtures.py (make check-fixtures) and crates/common tests.
+#
+# origin:
+#   real                          - copied from real logs unchanged (no sensitive content)
+#   real-anonymized               - real log line, anonymized by scripts/anonymize_mikrotik.py
+#   real-anonymized+synthetic-context - real anonymized line, synthetic receive time / source
+#   real-anonymized-modified      - real anonymized line deliberately altered (e.g. made malformed)
+#   synthetic                     - constructed; see shape_verified
+# shape_verified: false means the vendor line shape has NOT been seen in real data yet.
+#
+# Context per fixture: the collector receive time and the transport source address of each line
+# (a real stream interleaves sources). Devices are resolved from configs/devices.example.yaml.
+# expected: {events: [CanonicalEvent...], quarantined: [QuarantineRecord...]} in proto3 JSON
+# (proto field names). Every input line produces exactly one event or one quarantine record.
+
+version: 1
+devices: configs/devices.example.yaml
+platform: configs/platform.example.yaml
+fixtures:
+  - id: mikrotik/udp-snat-basic
+    input: mikrotik/udp-snat-basic.log
+    expected: mikrotik/udp-snat-basic.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "19.log sample line 1 (spec 5.3 sample)"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [udp, snat, pppoe-subscriber, non-rfc1918-subscriber, src-mac-absent, year-missing, timezone-missing]
+    description: "The spec 5.3 sample: UDP SNAT from a subscriber pool outside 100.64/10; year and timezone inferred."
+  - id: mikrotik/tcp-flags-syn
+    input: mikrotik/tcp-flags-syn.log
+    expected: mikrotik/tcp-flags-syn.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "18.log line 13, 19.log line 18"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    line_source_addresses:
+      1: 192.0.2.14
+      2: 192.0.2.12
+    cases: [tcp-syn]
+    description: "TCP SYN on two routers."
+  - id: mikrotik/tcp-flags-ack-psh-hairpin
+    input: mikrotik/tcp-flags-ack-psh-hairpin.log
+    expected: mikrotik/tcp-flags-ack-psh-hairpin.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "18.log lines 6-12 (R59 hairpin chain)"
+    receive_time_utc: "2026-11-18T19:18:38Z"
+    source_address: 192.0.2.14
+    cases: [tcp-ack-psh, hairpin, non-pppoe-interface, src-mac-present]
+    description: "Hairpin/loop chain: source = NAT = destination address, ports chain 475->125->418->... All valid, flagged HAIRPIN."
+  - id: mikrotik/tcp-flags-ack-fin
+    input: mikrotik/tcp-flags-ack-fin.log
+    expected: mikrotik/tcp-flags-ack-fin.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "19.log line 8"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [tcp-ack-fin, pppoe-hyphen]
+    description: "TCP ACK,FIN."
+  - id: mikrotik/tcp-flags-ack-rst
+    input: mikrotik/tcp-flags-ack-rst.log
+    expected: mikrotik/tcp-flags-ack-rst.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "18.log line 16, 19.log line 9"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    line_source_addresses:
+      1: 192.0.2.14
+      2: 192.0.2.12
+    cases: [tcp-ack-rst]
+    description: "TCP ACK,RST on two routers."
+  - id: mikrotik/pppoe-space-in-brackets
+    input: mikrotik/pppoe-space-in-brackets.log
+    expected: mikrotik/pppoe-space-in-brackets.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "19.log lines 11-12"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [pppoe-space, same-flow-different-len]
+    description: "'<pppoe-NAME >': name ends at '>', whitespace trimmed in subscriber_ref, kept in input_interface. Same flow, two packet lengths = two events."
+  - id: mikrotik/pppoe-name-shapes
+    input: mikrotik/pppoe-name-shapes.log
+    expected: mikrotik/pppoe-name-shapes.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "19.log lines 3, 10, 7, 20; 18.log line 17"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    line_source_addresses:
+      1: 192.0.2.12
+      2: 192.0.2.12
+      3: 192.0.2.12
+      4: 192.0.2.14
+      5: 192.0.2.12
+    cases: [pppoe-uppercase, pppoe-leading-digit, pppoe-dots, pppoe-hyphen, private-destination]
+    description: "Subscriber name shapes (uppercase kept as-is, leading digits, dots, hyphens) and RFC1918 destinations."
+  - id: mikrotik/identical-duplicates
+    input: mikrotik/identical-duplicates.log
+    expected: mikrotik/identical-duplicates.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "19.log lines 13-15"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [identical-duplicate, same-flow-different-len]
+    description: "Two byte-identical lines MUST produce two events (distinct event_id); third line is the same flow with another len."
+  - id: mikrotik/repeated-message
+    input: mikrotik/repeated-message.log
+    expected: mikrotik/repeated-message.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "18.log lines 1-2, 4-5"
+    receive_time_utc: "2026-11-18T19:17:05Z"
+    source_address: 192.0.2.11
+    cases: [repeated-message, identical-duplicate, src-mac-present]
+    description: "Collector 'message repeated N times: [ ... ]' -> one event with repeat_count=N (never N fake rows)."
+  - id: mikrotik/packet-mark-double-space
+    input: mikrotik/packet-mark-double-space.log
+    expected: mikrotik/packet-mark-double-space.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "18.log line 3"
+    receive_time_utc: "2026-11-18T19:18:50Z"
+    source_address: 192.0.2.13
+    cases: [packet-mark, double-space, src-mac-present, non-pppoe-interface, rfc1918-subscriber]
+    description: "Double space between header fields, packet-mark before connection-state, src-mac present."
+  - id: mikrotik/out-of-order
+    input: mikrotik/out-of-order.log
+    expected: mikrotik/out-of-order.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "18.log lines 19-20"
+    receive_time_utc: "2026-11-18T19:18:38Z"
+    line_source_addresses:
+      1: 192.0.2.14
+      2: 192.0.2.11
+    cases: [out-of-order]
+    description: "Second line's event time (00:17:04) is earlier than the first (00:18:37) in the same stream; both kept, within allowed lateness."
+  - id: mikrotik/late-arrival
+    input: mikrotik/late-arrival.log
+    expected: mikrotik/late-arrival.expected.json
+    origin: real-anonymized+synthetic-context
+    shape_verified: true
+    provenance: "19.log line 1 with a synthetic receive time"
+    receive_time_utc: "2026-11-18T20:00:00Z"
+    source_address: 192.0.2.12
+    cases: [late-arrival]
+    description: "Received 40 minutes after its event time (> allowed lateness 300 s): kept, flagged LATE_ARRIVAL."
+  - id: mikrotik/event-time-in-future
+    input: mikrotik/event-time-in-future.log
+    expected: mikrotik/event-time-in-future.expected.json
+    origin: real-anonymized+synthetic-context
+    shape_verified: true
+    provenance: "19.log line 1 with a synthetic receive time"
+    receive_time_utc: "2026-11-18T19:10:00Z"
+    source_address: 192.0.2.12
+    cases: [clock-skew-future]
+    description: "Router clock 10 minutes ahead of the collector: kept, flagged EVENT_TIME_IN_FUTURE."
+  - id: mikrotik/year-rollover
+    input: mikrotik/year-rollover.log
+    expected: mikrotik/year-rollover.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1, date changed to Dec 31"
+    receive_time_utc: "2027-01-01T05:00:10Z"
+    source_address: 192.0.2.12
+    cases: [year-rollover, year-missing, late-arrival]
+    description: "Dec 31 record received on Jan 1 (receive year 2027): year must resolve to 2026, not 2027."
+  - id: mikrotik/syslog-rfc3164-pri
+    input: mikrotik/syslog-rfc3164-pri.log
+    expected: mikrotik/syslog-rfc3164-pri.expected.json
+    origin: synthetic
+    shape_verified: true
+    provenance: "19.log line 1 wrapped in an RFC 3164 <PRI> (wire form)"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [rfc3164-envelope]
+    description: "RFC 3164 wire form with <PRI>; facility/severity kept in extensions."
+  - id: mikrotik/syslog-rfc5424
+    input: mikrotik/syslog-rfc5424.log
+    expected: mikrotik/syslog-rfc5424.expected.json
+    origin: synthetic
+    shape_verified: true
+    provenance: "19.log line 1 body in an RFC 5424 envelope"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [rfc5424-envelope, explicit-offset]
+    description: "RFC 5424 with full date and offset: no year/timezone inference."
+  - id: mikrotik/icmp
+    input: mikrotik/icmp.log
+    expected: mikrotik/icmp.expected.json
+    origin: synthetic
+    shape_verified: false
+    provenance: "shape from MIKROTIK_LOG_FORMAT.md section 3 'proto ICMP (type 8, code 0)'; full line NOT seen in real data"
+    receive_time_utc: "2026-11-18T19:17:11Z"
+    source_address: 192.0.2.11
+    cases: [icmp]
+    description: "ICMP has no ports. SHAPE UNVERIFIED: replace with a real anonymized line when available."
+  - id: malformed/empty-message
+    input: malformed/empty-message.log
+    expected: malformed/empty-message.expected.json
+    origin: synthetic
+    shape_verified: true
+    provenance: "empty record"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [empty]
+    description: "Empty record -> EMPTY_MESSAGE."
+  - id: malformed/missing-syslog-header
+    input: malformed/missing-syslog-header.log
+    expected: malformed/missing-syslog-header.expected.json
+    origin: real
+    shape_verified: true
+    provenance: "shell prompt copied with the real sample (no sensitive data)"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [missing-header]
+    description: "No syslog header -> MISSING_SYSLOG_HEADER."
+  - id: malformed/truncated-message
+    input: malformed/truncated-message.log
+    expected: malformed/truncated-message.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 cut mid-NAT"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [truncated]
+    description: "Line ends inside the NAT clause -> TRUNCATED_MESSAGE."
+  - id: malformed/bad-delimiters
+    input: malformed/bad-delimiters.log
+    expected: malformed/bad-delimiters.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 with ';' and '=>' delimiters"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [bad-delimiters]
+    description: "Known MikroTik prefix but wrong delimiters -> MALFORMED_SYNTAX."
+  - id: malformed/invalid-port
+    input: malformed/invalid-port.log
+    expected: malformed/invalid-port.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1, NAT port 70000"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [invalid-port]
+    description: "Port 70000 -> INVALID_PORT."
+  - id: malformed/invalid-ip-address
+    input: malformed/invalid-ip-address.log
+    expected: malformed/invalid-ip-address.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1, source IP 198.18.173.300"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [invalid-ip]
+    description: "Octet 300 -> INVALID_IP_ADDRESS."
+  - id: malformed/invalid-utf8
+    input: malformed/invalid-utf8.log
+    expected: malformed/invalid-utf8.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 with bytes 0xFF 0xFE inside the PPPoE name"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [invalid-utf8]
+    description: "Invalid UTF-8 -> INVALID_UTF8; raw bytes preserved exactly."
+  - id: malformed/message-too-large
+    input: malformed/message-too-large.log
+    expected: malformed/message-too-large.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 with a 9000-byte packet-mark"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [oversized]
+    description: "Record larger than max_message_bytes (8192) -> MESSAGE_TOO_LARGE; first 8192 bytes kept inline + archive reference."
+  - id: malformed/unsupported-format
+    input: malformed/unsupported-format.log
+    expected: malformed/unsupported-format.expected.json
+    origin: synthetic
+    shape_verified: true
+    provenance: "generic text, deliberately NOT a real vendor syntax"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [unknown-format]
+    description: "Valid header, unknown body -> UNSUPPORTED_FORMAT."
+  - id: malformed/missing-nat-translation
+    input: malformed/missing-nat-translation.log
+    expected: malformed/missing-nat-translation.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 with the NAT clause removed"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [missing-nat]
+    description: "Says ',snat' but has no NAT (...) clause -> MISSING_NAT_TRANSLATION."
+  - id: malformed/invalid-timestamp
+    input: malformed/invalid-timestamp.log
+    expected: malformed/invalid-timestamp.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 with an impossible date/time"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [invalid-timestamp]
+    description: "Nov 31 25:61:00 -> INVALID_TIMESTAMP."
+  - id: malformed/ambiguous-timestamp
+    input: malformed/ambiguous-timestamp.log
+    expected: malformed/ambiguous-timestamp.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 sent by a device whose timezone is unconfirmed"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.90
+    cases: [ambiguous-timestamp]
+    description: "No offset in the record and the device has no confirmed timezone -> AMBIGUOUS_TIMESTAMP (never guessed)."
+  - id: malformed/device-identity-mismatch
+    input: malformed/device-identity-mismatch.log
+    expected: malformed/device-identity-mismatch.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "19.log line 1 claiming an unknown router name"
+    receive_time_utc: "2026-11-18T19:20:01Z"
+    source_address: 192.0.2.12
+    cases: [device-identity-mismatch]
+    description: "Reported router name is not a device allowed behind this source -> DEVICE_IDENTITY_MISMATCH."
+
+# Cases required by docs/spec/PHASE0_PROMPT.md step 5 and MIKROTIK_LOG_FORMAT.md section 6 that have
+# NO fixture yet, because no real sample exists. Never invent vendor syntax to fill these.
+missing:
+  - case: dstnat
+    reason: "No MikroTik dstnat line in the real sample; exact RouterOS syntax unconfirmed."
+  - case: ipv6
+    reason: "No MikroTik IPv6 firewall line in the real sample; address/port notation unconfirmed."
+  - case: non-forward-chain
+    reason: "Only chain 'forward' seen so far (srcnat/input/output lines not sampled)."
+  - case: cisco
+    reason: "No Cisco samples. Vendor syntax must not be invented (spec 15, Phase 0 prompt step 5)."
+  - case: huawei
+    reason: "No Huawei samples. Vendor syntax must not be invented."

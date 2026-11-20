@@ -16,15 +16,21 @@ env:
   # Keep in sync with docs/dev-setup.md
   BUF_VERSION: "1.75.0"
   CARGO_DENY_VERSION: "0.20.2"
+  PROTOC_VERSION: "36.2"
+  PROTOC_SHA256: "121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278"
+  # Must match the interpreter the hashes in scripts/requirements.txt were taken for.
+  PYTHON_VERSION: "3.14"
 
 jobs:
   check:
     name: make check
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Checkout
+      - name: Checkout (full history for buf breaking)
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
 
       # rustup is preinstalled on ubuntu-latest; this installs exactly the toolchain
       # (and components) pinned in rust-toolchain.toml.
@@ -48,10 +54,34 @@ jobs:
           version: ${{ env.BUF_VERSION }}
           setup_only: true
 
+      # Official release zip, checksum verified (needed by prost-build).
+      - name: Install protoc
+        run: |
+          curl -fsSLo /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          protoc --version
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Create helper venv (hash-pinned)
+        run: make venv
+
       - name: Tool versions
         run: |
           cargo deny --version
           buf --version
+          protoc --version
+          .venv/bin/python --version
 
+      # buf breaking baseline: the PR base branch, or the previous commit on push.
+      # On a brand-new branch (no previous commit) or before the proto exists on the baseline,
+      # the Makefile skips the check with an explicit message.
       - name: make check
-        run: make check
+        env:
+          BREAKING_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: make check BREAKING_REF="${BREAKING_REF}"

@@ -1,0 +1,59 @@
+# Threat model (STRIDE, Phase 0)
+
+Scope: the architecture in `docs/architecture/overview.md`. Controls refer to spec section 10
+(10.1 network/transport, 10.2 identity/access, 10.3 secrets/encryption/appsec, 10.4 audit/host) and
+to ADRs. Status: proposed; to be revisited at the end of each phase.
+
+STRIDE: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosure, **D**enial of
+service, **E**levation of privilege.
+
+## Assets
+
+Subscriber identity mappings (PPPoE name <-> private IP <-> public IP:port <-> time) are the most
+sensitive data in the system (spec 10.4). Others: raw evidence, the catalog, audit records, exports,
+credentials and keys, device inventory.
+
+## Trust boundaries
+
+1. Routers -> collector / log archive (untrusted network input, often UDP).
+2. Collector -> Kafka -> parsers -> writers (internal data plane).
+3. Writers/query -> storage and catalog.
+4. Users -> API/UI (authenticated, multi-tenant).
+5. Operators -> hosts (SSH, config, backups).
+
+## Threats and controls
+
+| # | Area | STRIDE | Threat | Control (spec / ADR) | Residual risk / status |
+|---|---|---|---|---|---|
+| T1 | Device ingress | S | UDP source address spoofing injects fake NAT records attributed to a real router | Firewall allowlist of device sources and ports; separate ingress zone; anti-spoofing (uRPF) at the network edge; prefer TCP/TLS, mTLS where supported (10.1); counters per device | **UDP cannot be authenticated.** Documented residual risk while RouterOS logging is UDP (D-03) |
+| T2 | Device ingress | S | A router claims another router's name in its syslog tag | Device = (source, reported name) from inventory; all devices behind a source share one tenant; mismatch -> quarantine (ADR 0010) | Only possible between devices sharing one source address, and only within one tenant |
+| T3 | Device ingress | D | Oversized messages / floods exhaust memory | `ingest.max_message_bytes`; bounded receive buffers; rate counters per source; back-pressure; quarantine payload cap (10.3) | Floods can still cause collector-side drops of UDP; they are counted and alerted |
+| T4 | Parser | D | Parser DoS: pathological input, catastrophic regex backtracking, huge allocations | Token parser (no backtracking regex), bounded field lengths, fuzz + property tests, per-record time/alloc limits (5.4, 10.3) | Fuzzing is a Phase 1 acceptance test |
+| T5 | Parser | T | Malformed or invalid UTF-8 input corrupts records | Strict validation; invalid -> quarantine with original bytes; never "fixed up" silently | |
+| T6 | Kafka | T/I | Access to topics reads or injects records | TLS + client certificates (`kafka.security`), ACLs per service principal, separate broker/data-plane zone (10.1) | Phase 1 dev may run plaintext on localhost only (schema blocks plaintext in production) |
+| T7 | Kafka | D | Broker disk full / ISR loss | Retention sized per capacity plan; alerts on disk, under-replicated partitions; `min.insync.replicas=2` (ADR 0003) | |
+| T8 | Storage | T | Segment files modified or replaced after publication | SHA-256 in catalog, verified on read/restore; immutable files; dedicated service accounts; filesystem permissions (6.4, 10.4) | Root on the storage host can still tamper; mitigated by checksums + off-host backups |
+| T9 | Storage | I | Disk or backup theft exposes subscriber mappings | LUKS volume encryption; encrypted backups with separately protected keys (10.3) | |
+| T10 | Storage | D | Disk full stops writers | `min_free_space_percent` back-pressure + alert; retention jobs (11.1) | |
+| T11 | Catalog | T/E | SQL injection; over-privileged DB users | Parameterized SQL only; least-privilege roles (writer/reader/admin/auditor); TLS `verify-full` (ADR 0006, 10.3) | |
+| T12 | Catalog | I | Catalog query leaks other tenants' segments | Every catalog query filtered by server-side tenant; tests for cross-tenant denial (10.2, AT-10) | |
+| T13 | API/UI | S | Credential stuffing, session hijack | Argon2id; rate-limited login; Secure/HttpOnly/SameSite cookies; session rotation; idle + absolute expiry; MFA/SSO later (10.2) | MFA not in Phase 2 |
+| T14 | API/UI | E | Cross-tenant access via crafted tenant/segment ids | Tenant from authenticated identity only; server-generated segment ids; deny by default (10.2) | |
+| T15 | API/UI | T | CSRF / XSS in search and audit views | CSRF tokens, output encoding, restrictive CSP, CORS closed, security headers (10.3) | Choice of UI tech (ADR 0013) affects the controls |
+| T16 | API/UI | D | Expensive searches / unbounded results | Validated, bounded time ranges; query timeouts, cancellation, per-user concurrency limits, result caps (7.4, 10.3) | |
+| T17 | API/UI | T/E | Path traversal through file/segment parameters | Catalog-resolved paths only; no user-supplied paths (10.3) | |
+| T18 | Exports | T | CSV formula injection (`=`, `+`, `-`, `@`) when opened in spreadsheets | Prefix/escape formula-leading cells (7.4, AT-09) | |
+| T19 | Exports | I/D | Export files leaked or huge exports exhaust memory | Streaming or bounded export jobs; owner-only access; expiry; checksum; audit of create/download (7.4) | |
+| T20 | Audit | R | User denies running a search or export | Audit actor, tenant, criteria, outcome, result count, request id, export id (7.2, 10.4) | |
+| T21 | Audit | T | Audit records altered or deleted by users/admins | Separate auditor role; append-only table with revoked UPDATE/DELETE; off-host copy; access review (10.4) | DB superuser remains trusted |
+| T22 | Logs/telemetry | I | Subscriber data or secrets leak into application logs and traces | Never log passwords, tokens or full sensitive payloads; structured logs with ids only (10.3, 12) | |
+| T23 | Secrets | I | Credentials committed or put in config | Configs reference `*_file` paths only (schema forbids inline secrets); CI PII guard; `.gitignore` for keys (10.3) | |
+| T24 | Test data | I | Real subscriber data committed as fixtures | Anonymizer runs outside the repo; mapping and key never committed; human review; CI PII guard (`scripts/check_fixtures.py`) | The guard checks IPs only; names rely on review + anonymizer |
+| T25 | Hosts | E | Service compromise escalates to root | Dedicated non-root accounts, systemd hardening, patching, named SSH accounts (10.4) | |
+| T26 | Supply chain | T | Malicious or vulnerable dependency or CI action | Pinned versions (Cargo.lock, hash-pinned Python, actions by tag), cargo-deny advisories + licenses (10.4) | Actions are pinned by tag, not commit SHA (consider SHA pinning) |
+
+## Open security questions
+
+- D-03: can RouterOS send TCP/TLS syslog in the deployed firmware? (affects T1)
+- Retention and legal hold requirements for subscriber mappings (D-04) and who may see
+  `subscriber_ref` (role design, Phase 2).

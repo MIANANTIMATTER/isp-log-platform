@@ -1,0 +1,1 @@
+Nov 19 00:20:00 EXAMPLE-BRAS-R2 EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-ltebn-n> out:ether4, connection-state:new,snat proto TCP (ACK,FIN), 198.18.170.78:59122->198.51.100.14:443, NAT (198.18.170.78:59122->203.0.113.192:59122)->198.51.100.14:443, len 52

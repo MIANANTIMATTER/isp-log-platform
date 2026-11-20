@@ -1,0 +1,21 @@
+[package]
+name = "common"
+version = "0.1.0"
+description = "Generated canonical event contract (proto/canonical/v1) with proto3-JSON support."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost.workspace = true
+pbjson.workspace = true
+pbjson-types.workspace = true
+serde.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+pbjson-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,2 @@
+Nov 19 00:18:37 MikroTik-EX100-SITEC EXAMPLE-SITEC-R59: EXAMPLE-SITEC-R59 forward: in:<pppoe-xhhoc.cya> out:XX-vlan-Input-1001, connection-state:new,snat proto TCP (SYN), 10.4.15.112:63219->198.51.100.4:443, NAT (10.4.15.112:63219->203.0.113.88:63219)->198.51.100.4:443, len 52
+Nov 19 00:20:00 EXAMPLE-BRAS-R2 EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-xyrizfvf595> out:ether4, connection-state:new,snat proto TCP (SYN), 198.18.175.125:32279->198.51.100.4:443, NAT (198.18.175.125:32279->203.0.113.200:32279)->198.51.100.4:443, len 52

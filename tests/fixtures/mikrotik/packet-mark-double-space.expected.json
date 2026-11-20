@@ -1,0 +1,57 @@
+{
+  "events": [
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/packet-mark-double-space.log@0",
+      "schema_version": 1,
+      "event_time_utc": "2026-11-18T19:18:49Z",
+      "source_timestamp": "Nov 19 00:18:49",
+      "source_timezone": "Asia/Karachi",
+      "receive_time_utc": "2026-11-18T19:18:50Z",
+      "device_id": "dev-siteb-r37",
+      "device_hostname": "EXAMPLE-SITEB-R37",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR1036-8G-2S+",
+      "source_address": "192.0.2.13",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-SITEB-R37",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_UDP",
+      "protocol_number": 17,
+      "source_ip": "192.168.51.109",
+      "source_port": 34593,
+      "destination_ip": "198.51.100.3",
+      "destination_port": 53,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "192.168.51.109",
+      "private_port": 34593,
+      "public_ip": "203.0.113.62",
+      "public_port": 34593,
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "input_interface": "sfp-sfpplus1",
+      "output_interface": "ether1",
+      "firewall_chain": "forward",
+      "packet_mark": "icmp",
+      "source_mac": "CE:5E:BF:91:E1:E9",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_NONE",
+      "packet_length": 71,
+      "repeat_count": 1,
+      "raw_message": "Nov 19 00:18:49 RELAYNET  EXAMPLE-SITEB-R37: EXAMPLE-SITEB-R37 forward: in:sfp-sfpplus1 out:ether1, packet-mark:icmp connection-state:new,snat src-mac CE:5E:BF:91:E1:E9, proto UDP, 192.168.51.109:34593->198.51.100.3:53, NAT (192.168.51.109:34593->203.0.113.62:34593)->198.51.100.3:53, len 71",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/packet-mark-double-space.log",
+        "position": "0"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [
+        "VALIDATION_FLAG_YEAR_INFERRED",
+        "VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG"
+      ]
+    }
+  ],
+  "quarantined": []
+}

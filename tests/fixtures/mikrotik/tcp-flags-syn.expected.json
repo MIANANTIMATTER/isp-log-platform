@@ -1,0 +1,113 @@
+{
+  "events": [
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/tcp-flags-syn.log@0",
+      "schema_version": 1,
+      "event_time_utc": "2026-11-18T19:18:37Z",
+      "source_timestamp": "Nov 19 00:18:37",
+      "source_timezone": "Asia/Karachi",
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-sitec-r59",
+      "device_hostname": "EXAMPLE-SITEC-R59",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR2116-12G-4S+",
+      "source_address": "192.0.2.14",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-SITEC-R59",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_TCP",
+      "protocol_number": 6,
+      "source_ip": "10.4.15.112",
+      "source_port": 63219,
+      "destination_ip": "198.51.100.4",
+      "destination_port": 443,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "10.4.15.112",
+      "private_port": 63219,
+      "public_ip": "203.0.113.88",
+      "public_port": 63219,
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "tcp_flags": [
+        "TCP_FLAG_SYN"
+      ],
+      "input_interface": "pppoe-xhhoc.cya",
+      "output_interface": "XX-vlan-Input-1001",
+      "firewall_chain": "forward",
+      "subscriber_ref": "xhhoc.cya",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE",
+      "packet_length": 52,
+      "repeat_count": 1,
+      "raw_message": "Nov 19 00:18:37 MikroTik-EX100-SITEC EXAMPLE-SITEC-R59: EXAMPLE-SITEC-R59 forward: in:<pppoe-xhhoc.cya> out:XX-vlan-Input-1001, connection-state:new,snat proto TCP (SYN), 10.4.15.112:63219->198.51.100.4:443, NAT (10.4.15.112:63219->203.0.113.88:63219)->198.51.100.4:443, len 52",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/tcp-flags-syn.log",
+        "position": "0"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [
+        "VALIDATION_FLAG_YEAR_INFERRED",
+        "VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG"
+      ]
+    },
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/tcp-flags-syn.log@278",
+      "schema_version": 1,
+      "event_time_utc": "2026-11-18T19:20:00Z",
+      "source_timestamp": "Nov 19 00:20:00",
+      "source_timezone": "Asia/Karachi",
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bras-r6",
+      "device_hostname": "EXAMPLE-BRAS-R6",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR2116-12G-4S+",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-BRAS-R6",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_TCP",
+      "protocol_number": 6,
+      "source_ip": "198.18.175.125",
+      "source_port": 32279,
+      "destination_ip": "198.51.100.4",
+      "destination_port": 443,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "198.18.175.125",
+      "private_port": 32279,
+      "public_ip": "203.0.113.200",
+      "public_port": 32279,
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "tcp_flags": [
+        "TCP_FLAG_SYN"
+      ],
+      "input_interface": "pppoe-xyrizfvf595",
+      "output_interface": "ether4",
+      "firewall_chain": "forward",
+      "subscriber_ref": "xyrizfvf595",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE",
+      "packet_length": 52,
+      "repeat_count": 1,
+      "raw_message": "Nov 19 00:20:00 EXAMPLE-BRAS-R2 EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-xyrizfvf595> out:ether4, connection-state:new,snat proto TCP (SYN), 198.18.175.125:32279->198.51.100.4:443, NAT (198.18.175.125:32279->203.0.113.200:32279)->198.51.100.4:443, len 52",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/tcp-flags-syn.log",
+        "position": "278"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [
+        "VALIDATION_FLAG_YEAR_INFERRED",
+        "VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG"
+      ]
+    }
+  ],
+  "quarantined": []
+}

@@ -42,3 +42,11 @@ desktop.ini
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
+
+# --- Real-data safety net: anonymizer secrets/mappings and raw samples never enter git ---
+.anon-key
+*.anon-key
+anon-overrides.json
+isp-samples/
+samples-raw/
+**/anonymized/mapping.json

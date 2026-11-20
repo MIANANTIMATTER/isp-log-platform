@@ -1,0 +1,199 @@
+# Capacity plan and measurement method
+
+- **Status:** D-02 **pending measurement**. The project owner is measuring real MB/min and events
+  per second (EPS) on the log server. Every number below is arithmetic on assumptions, **not** a
+  sizing or throughput claim (spec 13, 17.1).
+- **Units:** decimal (1 MB = 10^6 bytes, 1 GB = 10^9, 1 TB = 10^12, 1 PB = 10^15). Year = 365 days.
+
+## 1. The inconsistency in the spec (D-02)
+
+The spec states two different input rates:
+
+| Location | Rate | Derived values in the spec |
+|---|---|---|
+| Document control, section 6.2, section 20 | **2 GB/min ≈ 33.33 MB/s** | 6.2: "five minutes represents about 10 GB raw" (consistent) |
+| Section 2 table | **4 GB/min** | "≈70.33 MB/s", "6 TB/day", "120.4 TB / 30 days", "400.2 TB / 90 days", "≈2.05 PB/year" |
+| Section 2.1 compression table | (implied 2 GB/min) | 3:1 -> 960 GB/day, which is 2.88 TB/day ÷ 3, so it uses **2 GB/min** |
+
+The section 2 derived values are internally inconsistent: 4,000 MB ÷ 60 s = **66.67 MB/s**
+(not 70.33); 240 GB/h x 24 = **5.76 TB/day** (not 6); and 30 and 90 days at either rate match
+neither scenario. The compression table in 2.1 actually uses 2 GB/min.
+
+**Decision needed (D-02):** confirm the average rate, peak rate and EPS from measurements
+(section 4). Until then both scenarios are carried.
+
+## 2. Raw input, recomputed
+
+| Measure | Scenario A: 2 GB/min | Scenario B: 4 GB/min | Formula |
+|---|---|---|---|
+| Per second | **33.33 MB/s** | **66.67 MB/s** | MB/min ÷ 60 |
+| Per hour | 120 GB | 240 GB | x 60 |
+| Per day | 2.88 TB | 5.76 TB | x 24 |
+| Per 30 days | 86.4 TB | 172.8 TB | x 30 |
+| Per 90 days | 259.2 TB | 518.4 TB | x 90 |
+| Per year | 1,051.2 TB ≈ 1.05 PB | 2,102.4 TB ≈ 2.10 PB | x 365 |
+
+Events per second at the measured mean line size of the real sample (**~274 bytes**, 40 lines,
+p50 264 B, p90 301 B, max 329 B; a tiny sample, so measure properly):
+
+| | Scenario A | Scenario B |
+|---|---|---|
+| EPS at 274 B/event | ≈ 122,000 | ≈ 243,000 |
+| Events per day | ≈ 10.5 billion | ≈ 21.0 billion |
+
+## 3. Compressed normalized data (illustrative ratios; do not assume any of them)
+
+Compressed size = raw ÷ ratio. Ratios must be measured on representative data (spec 2.1).
+
+### Scenario A: 2 GB/min (2.88 TB/day raw)
+
+| Ratio | Per day | Per 30 days | Per 90 days | Per year |
+|---|---|---|---|---|
+| 3:1 | 960 GB | 28.8 TB | 86.4 TB | 350.4 TB |
+| 5:1 | 576 GB | 17.28 TB | 51.84 TB | 210.24 TB |
+| 10:1 | 288 GB | 8.64 TB | 25.92 TB | 105.12 TB |
+| 20:1 | 144 GB | 4.32 TB | 12.96 TB | 52.56 TB |
+| 30:1 | 96 GB | 2.88 TB | 8.64 TB | 35.04 TB |
+
+### Scenario B: 4 GB/min (5.76 TB/day raw)
+
+| Ratio | Per day | Per 30 days | Per 90 days | Per year |
+|---|---|---|---|---|
+| 3:1 | 1,920 GB | 57.6 TB | 172.8 TB | 700.8 TB |
+| 5:1 | 1,152 GB | 34.56 TB | 103.68 TB | 420.48 TB |
+| 10:1 | 576 GB | 17.28 TB | 51.84 TB | 210.24 TB |
+| 20:1 | 288 GB | 8.64 TB | 25.92 TB | 105.12 TB |
+| 30:1 | 192 GB | 5.76 TB | 17.28 TB | 70.08 TB |
+
+## 4. Storage model (spec 13.1, written out)
+
+```
+raw_per_day                = average_raw_MB_per_s x 86,400                      (bytes/day)
+
+normalized_retained        = raw_per_day / ratio_normalized x retention_days_normalized
+raw_archive_retained       = raw_per_day / ratio_raw_archive x retention_days_raw_archive
+quarantine_retained        = raw_per_day x quarantine_fraction x retention_days_quarantine
+index_and_catalog_overhead = normalized_retained x index_overhead_fraction
+                             + catalog_db_size (+ its WAL and backups)
+kafka_backlog              = average_raw_MB_per_s x 3,600 x kafka_retention_hours
+                             x replication_factor / ratio_kafka_compression
+                             (all topics: raw + canonical + quarantine)
+compaction_and_recovery    = largest_concurrent_rewrite (late-segment compaction, index rebuild,
+                             restore staging), typically >= 1-2 days of normalized data
+replication_and_backups    = (normalized_retained + raw_archive_retained + catalog)
+                             x (storage_replicas - 1)
+                             + backup_copies x backup_size / ratio_backup
+operational_headroom       = (sum of all above) x headroom_fraction   (keep >= 15-25% free)
+
+total_capacity = normalized_retained + raw_archive_retained + quarantine_retained
+               + index_and_catalog_overhead + kafka_backlog + compaction_and_recovery
+               + replication_and_backups + operational_headroom
+```
+
+Every input on the right-hand side is either a decision (retention, replicas, headroom) or a
+measurement (rates, ratios, fractions, overheads). Section 5 says how to measure them.
+
+**Example, purely to show the arithmetic** (scenario A; assumed ratios 10:1 normalized, 10:1 raw
+archive; 90-day retention for both; 72 h Kafka at RF 3 with 4:1 producer compression; 5% index
+overhead; no extra storage replicas; 20% headroom):
+
+| Term | Value |
+|---|---|
+| normalized_retained | 2.88 TB ÷ 10 x 90 = 25.92 TB |
+| raw_archive_retained | 2.88 TB ÷ 10 x 90 = 25.92 TB |
+| index overhead | 25.92 TB x 0.05 ≈ 1.30 TB |
+| kafka_backlog | 33.33 MB/s x 3,600 x 72 x 3 ÷ 4 ≈ 6.48 TB (25.92 TB uncompressed) |
+| compaction/recovery (2 days normalized) | ≈ 0.58 TB |
+| subtotal | ≈ 60.2 TB |
+| + 20% headroom | **≈ 72 TB** before backups |
+
+Do not use this as a hardware order; it changes by an order of magnitude with the ratios.
+
+## 5. Measurement method
+
+Measure on the existing log server (rsyslog writes one file per minute:
+`<log-archive>/YYYY/MM/DD/HH/MM.log`). Use at least **7 consecutive days** including a weekday
+evening peak. Run read-only commands; keep raw outputs off the repository (they can contain
+hostnames).
+
+Shortcut: `scripts/corpus_stats.py` computes 5.1, 5.3, 5.4 and 5.5 in one streaming pass over an
+archive directory (average, busy-hour and peak-minute MB/s and EPS; size percentiles; per-router
+counts; collapsed repeats; line-shape mix). The shell commands below do the same with standard
+tools on the log server.
+
+### 5.1 Average, busy-hour and per-minute rates (bytes and events)
+
+```bash
+# One row per minute file: path, bytes, lines.
+cd <log-archive>
+find 2026/11 -name '*.log' -type f | sort | while read -r f; do
+  printf '%s %s %s\n' "$f" "$(stat -c %s "$f")" "$(wc -l < "$f")"
+done > /tmp/minute-stats.txt
+
+# Average MB/s and EPS over the whole period, and the busiest minute.
+awk '{b+=$2; l+=$3; n++; if ($2>mb) {mb=$2; mf=$1}}
+     END {printf "minutes=%d avg_MB_s=%.2f avg_EPS=%.0f peak_minute=%s peak_MB_s=%.2f\n",
+          n, b/n/60/1e6, l/n/60, mf, mb/60/1e6}' /tmp/minute-stats.txt
+
+# Busy hour: sum per YYYY/MM/DD/HH directory, then the maximum.
+awk '{split($1,p,"/"); h=p[1]"/"p[2]"/"p[3]"/"p[4]; hb[h]+=$2; hl[h]+=$3}
+     END {for (h in hb) printf "%s %.2f %.0f\n", h, hb[h]/3600/1e6, hl[h]/3600}' /tmp/minute-stats.txt \
+  | sort -k2 -n | tail -5      # columns: hour, MB/s, EPS
+```
+
+### 5.2 Burst rate (per second)
+
+Minute files hide bursts. Count lines per *receive* second, which needs collector timestamps:
+either enable a high-precision receive timestamp in rsyslog (`%timegenerated:::date-rfc3339%`) for
+a measurement window, or capture packet counts on the collector interface
+(`tcpdump -i <if> -w` for a few minutes during the peak, then count packets per second). Report
+p50, p99 and max per-second EPS and MB/s. Event timestamps are not suitable for this, because router
+clocks are skewed and lines arrive late.
+
+### 5.3 Event-size distribution
+
+```bash
+cat 2026/11/19/20/*.log | awk '{print length($0)+1}' | sort -n \
+  | awk '{a[NR]=$1} END {print "n="NR, "p50="a[int(NR*.5)], "p90="a[int(NR*.9)],
+                          "p99="a[int(NR*.99)], "max="a[NR]}'
+```
+
+Include the maximum line length; it sets `ingest.max_message_bytes`.
+
+### 5.4 Per-device rate and vendor mix
+
+```bash
+# Field 5 is the syslog tag (router name) in the rsyslog file format.
+cat 2026/11/19/20/*.log | awk '{t=$5; sub(":$","",t); n[t]++} END {for (t in n) print n[t], t}' \
+  | sort -rn | head -50
+```
+
+This gives events per router (hot-partition risk, ADR 0003) and the number of distinct routers.
+
+### 5.5 Collector-side repeat suppression
+
+Count `message repeated` lines and the sum of N: this is how many events rsyslog collapsed
+(open question D-13).
+
+```bash
+grep -h 'message repeated' 2026/11/19/20/*.log \
+  | sed -E 's/.*message repeated ([0-9]+) times.*/\1/' | awk '{n++; s+=$1} END {print n, s}'
+```
+
+### 5.6 Compression ratios (Phase 1 benchmark)
+
+On a representative hour: `zstd -3` and `-9` of the raw text (raw-archive ratio) and, once the
+segment writer exists, Parquet + Zstd of the normalized events (normalized ratio), with CPU time.
+Report hardware, versions, settings and data mix with every result (spec 13.1).
+
+## 6. What to send back for D-02
+
+| Measure | Value |
+|---|---|
+| Measurement period (dates, days) | |
+| Average MB/s and EPS | |
+| Busy-hour MB/s and EPS (which hour) | |
+| Peak per-second MB/s and EPS (p99, max) | |
+| Event size p50 / p90 / p99 / max (bytes) | |
+| Number of routers; top-10 router share of events | |
+| Collapsed "message repeated" events per hour | |

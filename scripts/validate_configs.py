@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Validate the example YAML configs against their JSON Schemas, plus cross-record rules.
+
+    .venv/bin/python -I scripts/validate_configs.py              # validate configs/*.example.yaml
+    .venv/bin/python -I scripts/validate_configs.py --self-test  # prove that broken configs fail
+
+Helper tooling only; not part of the data path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import ipaddress
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import fastjsonschema
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+PAIRS = [
+    ("configs/devices.example.yaml", "configs/schema/devices.schema.json", "devices"),
+    ("configs/platform.example.yaml", "configs/schema/platform.schema.json", "platform"),
+]
+
+
+def load_yaml(path: Path):
+    # safe_load only: no arbitrary object construction.
+    with path.open(encoding="utf-8") as fh:
+        return yaml.safe_load(fh)
+
+
+def cross_check_devices(doc: dict) -> list[str]:
+    errors = []
+    tenant_ids = [t["tenant_id"] for t in doc["tenants"]]
+    for dup in {t for t in tenant_ids if tenant_ids.count(t) > 1}:
+        errors.append(f"duplicate tenant_id {dup!r}")
+    device_ids = [d["device_id"] for d in doc["devices"]]
+    for dup in {d for d in device_ids if device_ids.count(d) > 1}:
+        errors.append(f"duplicate device_id {dup!r}")
+
+    by_source: dict[str, set[str]] = defaultdict(set)
+    claims: dict[tuple[str, str], str] = {}
+    for d in doc["devices"]:
+        did = d["device_id"]
+        if d["tenant_id"] not in tenant_ids:
+            errors.append(f"{did}: unknown tenant_id {d['tenant_id']!r}")
+        for addr in d["identity"]["source_addresses"]:
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError:
+                errors.append(f"{did}: invalid source address {addr!r}")
+                continue
+            if str(ip) != addr:
+                errors.append(f"{did}: source address {addr!r} is not in canonical form ({ip})")
+            by_source[addr].add(d["tenant_id"])
+            if d["enabled"]:
+                key = (addr, d["identity"]["reported_name"])
+                if key in claims:
+                    errors.append(f"{did}: source {addr} + reported_name {key[1]!r} already used by {claims[key]}")
+                claims[key] = did
+    for addr, tenants in by_source.items():
+        if len(tenants) > 1:
+            errors.append(f"source address {addr} is shared by several tenants {sorted(tenants)} (ADR 0010 forbids)")
+    return errors
+
+
+def cross_check_platform(doc: dict) -> list[str]:
+    errors = []
+    k = doc["kafka"]
+    if k["min_insync_replicas"] > k["replication_factor"]:
+        errors.append("kafka.min_insync_replicas must be <= replication_factor")
+    if doc["environment"] == "production":
+        if k["replication_factor"] < 3 or k["min_insync_replicas"] < 2:
+            errors.append("production requires kafka replication_factor >= 3 and min_insync_replicas >= 2")
+        if k["security"]["protocol"] == "plaintext":
+            errors.append("production must not use plaintext Kafka")
+    s = doc["segments"]
+    if s["target_file_size_mib"] > s["max_file_size_mib"]:
+        errors.append("segments.target_file_size_mib must be <= max_file_size_mib")
+    st = doc["storage"]
+    if not (st["inprogress_dir"] + "/").startswith(st["data_root"].rstrip("/") + "/"):
+        errors.append("storage.inprogress_dir must be inside data_root (same filesystem for atomic rename)")
+    i = doc["ingest"]
+    if i["quarantine_payload_limit_bytes"] > i["max_message_bytes"] * 2:
+        errors.append("ingest.quarantine_payload_limit_bytes looks unreasonably large vs max_message_bytes")
+    return errors
+
+
+CROSS = {"devices": cross_check_devices, "platform": cross_check_platform}
+
+
+def validate(doc, schema_path: Path, kind: str) -> list[str]:
+    validator = fastjsonschema.compile(json.loads(schema_path.read_text()))
+    try:
+        validator(doc)
+    except fastjsonschema.JsonSchemaException as exc:
+        return [f"schema: {exc.message}"]
+    return CROSS[kind](doc)
+
+
+def self_test() -> int:
+    """Each mutation must be rejected. Proves the schema and cross-checks actually bite."""
+    devices = load_yaml(ROOT / PAIRS[0][0])
+    platform = load_yaml(ROOT / PAIRS[1][0])
+
+    def mut(base, fn):
+        doc = copy.deepcopy(base)
+        fn(doc)
+        return doc
+
+    cases = [
+        ("devices", "unknown key", mut(devices, lambda d: d["devices"][0].update(foo=1))),
+        ("devices", "port 70000", mut(devices, lambda d: d["devices"][0]["transport"].update(port=70000))),
+        ("devices", "duplicate device_id", mut(devices, lambda d: d["devices"].append(copy.deepcopy(d["devices"][0])))),
+        ("devices", "enabled without parser", mut(devices, lambda d: d["devices"][0].update(parser=None))),
+        ("devices", "unknown tenant", mut(devices, lambda d: d["devices"][0].update(tenant_id="tenant-nope"))),
+        ("devices", "bad timezone", mut(devices, lambda d: d["devices"][0]["timestamp_policy"].update(timezone="PKT+5"))),
+        ("devices", "tz policy needs tz", mut(devices, lambda d: d["devices"][0]["timestamp_policy"].update(timezone=None))),
+        ("devices", "invalid source ip", mut(devices, lambda d: d["devices"][0]["identity"].update(source_addresses=["192.0.2.300"]))),
+        ("devices", "shared source across tenants", mut(devices, lambda d: (
+            d["tenants"].append({"tenant_id": "tenant-other", "display_name": "x", "enabled": True}),
+            d["devices"][1].update(tenant_id="tenant-other"),
+            d["devices"][1]["identity"].update(source_addresses=["192.0.2.12"])))),
+        ("platform", "acks=1", mut(platform, lambda d: d["kafka"]["producer"].update(acks="1"))),
+        ("platform", "auto commit", mut(platform, lambda d: d["kafka"]["consumer"].update(enable_auto_commit=True))),
+        ("platform", "window 10 min", mut(platform, lambda d: d["segments"].update(window_minutes=10))),
+        ("platform", "inline password", mut(platform, lambda d: d["catalog"].update(password="hunter2"))),
+        ("platform", "unclean election", mut(platform, lambda d: d["kafka"].update(unclean_leader_election=True))),
+        ("platform", "target > max", mut(platform, lambda d: d["segments"].update(target_file_size_mib=600))),
+        ("platform", "inprogress elsewhere", mut(platform, lambda d: d["storage"].update(inprogress_dir="/tmp/x"))),
+        ("platform", "prod with rf=1", mut(platform, lambda d: (d.update(environment="production"),
+                                                             d["kafka"].update(replication_factor=1, min_insync_replicas=1)))),
+    ]
+    schemas = {kind: ROOT / schema for _, schema, kind in PAIRS}
+    failed = 0
+    for kind, name, doc in cases:
+        errs = validate(doc, schemas[kind], kind)
+        status = "rejected" if errs else "ACCEPTED (BUG)"
+        if not errs:
+            failed += 1
+        print(f"  self-test {kind:8} {name:30} -> {status}")
+    print(f"self-test: {len(cases) - failed}/{len(cases)} broken configs rejected")
+    return 1 if failed else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    rc = 0
+    for cfg, schema, kind in PAIRS:
+        errs = validate(load_yaml(ROOT / cfg), ROOT / schema, kind)
+        if errs:
+            rc = 1
+            for e in errs:
+                print(f"FAIL {cfg}: {e}")
+        else:
+            print(f"ok   {cfg} (schema {schema} + cross-checks)")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

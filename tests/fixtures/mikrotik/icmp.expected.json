@@ -1,0 +1,54 @@
+{
+  "events": [
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/icmp.log@0",
+      "schema_version": 1,
+      "event_time_utc": "2026-11-18T19:17:10Z",
+      "source_timestamp": "Nov 19 00:17:10",
+      "source_timezone": "Asia/Karachi",
+      "receive_time_utc": "2026-11-18T19:17:11Z",
+      "device_id": "dev-sitea-r36",
+      "device_hostname": "EXAMPLE-SITEA-R36",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR2116-12G-4S+",
+      "source_address": "192.0.2.11",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-SITEA-R36",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_ICMP",
+      "protocol_number": 1,
+      "source_ip": "10.146.99.133",
+      "destination_ip": "198.51.100.3",
+      "icmp_type": 8,
+      "icmp_code": 0,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "10.146.99.133",
+      "public_ip": "203.0.113.63",
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "input_interface": "pppoe-mlkbz.pdgyr.pef.0gr.ce",
+      "output_interface": "UPLINK_VLAN_A",
+      "firewall_chain": "forward",
+      "subscriber_ref": "mlkbz.pdgyr.pef.0gr.ce",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE",
+      "packet_length": 84,
+      "repeat_count": 1,
+      "raw_message": "Nov 19 00:17:10 SITE_ALPHA-CCR-0001 EXAMPLE-SITEA-R36: EXAMPLE-SITEA-R36 forward: in:<pppoe-mlkbz.pdgyr.pef.0gr.ce> out:UPLINK_VLAN_A, connection-state:new,snat proto ICMP (type 8, code 0), 10.146.99.133->198.51.100.3, NAT (10.146.99.133->203.0.113.63)->198.51.100.3, len 84",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/icmp.log",
+        "position": "0"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [
+        "VALIDATION_FLAG_YEAR_INFERRED",
+        "VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG"
+      ]
+    }
+  ],
+  "quarantined": []
+}

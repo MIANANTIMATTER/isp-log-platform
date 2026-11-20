@@ -1,0 +1,56 @@
+{
+  "events": [
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/syslog-rfc5424.log@0",
+      "schema_version": 1,
+      "event_time_utc": "2026-11-18T19:20:00Z",
+      "source_timestamp": "2026-11-19T00:20:00+05:00",
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bras-r6",
+      "device_hostname": "EXAMPLE-BRAS-R6",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR2116-12G-4S+",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-BRAS-R6",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_UDP",
+      "protocol_number": 17,
+      "source_ip": "198.18.173.17",
+      "source_port": 57144,
+      "destination_ip": "198.51.100.1",
+      "destination_port": 443,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "198.18.173.17",
+      "private_port": 57144,
+      "public_ip": "203.0.113.197",
+      "public_port": 57144,
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "input_interface": "pppoe-xfnzgz",
+      "output_interface": "ether4",
+      "firewall_chain": "forward",
+      "subscriber_ref": "xfnzgz",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE",
+      "packet_length": 1280,
+      "repeat_count": 1,
+      "raw_message": "<134>1 2026-11-19T00:20:00+05:00 EXAMPLE-BRAS-R2 EXAMPLE-BRAS-R6 - - - EXAMPLE-BRAS-R6 forward: in:<pppoe-xfnzgz> out:ether4, connection-state:new,snat proto UDP, 198.18.173.17:57144->198.51.100.1:443, NAT (198.18.173.17:57144->203.0.113.197:57144)->198.51.100.1:443, len 1280",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/syslog-rfc5424.log",
+        "position": "0"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [],
+      "extensions": {
+        "syslog.facility": "16",
+        "syslog.severity": "6"
+      }
+    }
+  ],
+  "quarantined": []
+}

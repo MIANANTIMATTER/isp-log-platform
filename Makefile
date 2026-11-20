@@ -1,4 +1,4 @@
-# Developer entry points. Every target must succeed on the (currently empty) project.
+# Developer entry points. Every target must succeed on a clean checkout once `make venv` has run.
 # Run `make help` for the list.
 
 SHELL := bash
@@ -6,18 +6,33 @@ SHELL := bash
 .DEFAULT_GOAL := help
 MAKEFLAGS += --no-print-directory
 
+# Python helpers run isolated (-I) from the project venv (hash-pinned, see scripts/requirements.txt).
+VENV := .venv
+PY   := $(VENV)/bin/python -I
+
+# Baseline for `buf breaking`: a git ref that already contains the proto. CI overrides this with the
+# PR base branch or the previous commit. Skipped (with a message) while no baseline exists.
+BREAKING_REF ?= main
+PROTO_BASELINE := proto/canonical/v1/event.proto
+
 # Shell snippets (evaluated inside recipes, not at parse time).
 #   rust_members : succeeds if the Cargo workspace has at least one member crate
 #   proto_files  : succeeds if there is at least one .proto file under proto/
 rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null | jq -e '.workspace_members | length > 0' >/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
+need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help check fmt fmt-check lint clippy buf-lint deny test
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test validate-configs check-fixtures
 
 help: ## Show this help
-	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
+	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
-check: fmt-check lint deny ## CI gate: format check, lints, dependency policy
+venv: ## Create .venv with hash-pinned helper dependencies
+	@test -x $(VENV)/bin/python || python3 -m venv $(VENV)
+	@$(VENV)/bin/pip install --quiet --disable-pip-version-check --require-hashes -r scripts/requirements.txt
+	@echo "==> venv ready ($$($(VENV)/bin/python --version))"
+
+check: fmt-check lint buf-breaking test validate-configs check-fixtures deny ## CI gate: everything below
 	@echo "==> make check: OK"
 
 fmt: ## Format all code in place (Rust, Protobuf)
@@ -26,6 +41,7 @@ fmt: ## Format all code in place (Rust, Protobuf)
 
 fmt-check: ## Verify formatting without changing files
 	@if $(rust_members); then echo "==> cargo fmt --check"; cargo fmt --all --check; else echo "==> cargo fmt --check: skipped (no workspace members yet)"; fi
+	@if $(proto_files); then echo "==> buf format --diff"; buf format --diff --exit-code; else echo "==> buf format: skipped (no .proto files yet)"; fi
 
 lint: clippy buf-lint ## Run all linters
 
@@ -35,8 +51,25 @@ clippy:
 buf-lint:
 	@if $(proto_files); then echo "==> buf lint"; buf lint; else echo "==> buf lint: skipped (no .proto files yet)"; fi
 
+buf-breaking: ## Protobuf breaking-change check against BREAKING_REF (default: main)
+	@if ! $(proto_files); then echo "==> buf breaking: skipped (no .proto files yet)"; \
+	elif ! git cat-file -e "$(BREAKING_REF):$(PROTO_BASELINE)" 2>/dev/null; then \
+	  echo "==> buf breaking: skipped (no baseline: $(BREAKING_REF) does not contain $(PROTO_BASELINE) yet)"; \
+	else echo "==> buf breaking --against .git#ref=$(BREAKING_REF)"; buf breaking --against ".git#ref=$(BREAKING_REF)"; fi
+
+test: ## Run all tests (proto compiles; every expected fixture satisfies the schema rules)
+	@if $(rust_members); then echo "==> cargo test"; cargo test --workspace --all-features; else echo "==> cargo test: skipped (no workspace members yet)"; fi
+
+validate-configs: ## Validate configs/*.example.yaml against their JSON Schemas (+ self-test)
+	@$(need_venv)
+	@echo "==> validate configs"
+	@$(PY) scripts/validate_configs.py
+	@$(PY) scripts/validate_configs.py --self-test
+
+check-fixtures: ## Fixture pairing, no-silent-drop accounting, case coverage, PII guard
+	@$(need_venv)
+	@echo "==> check fixtures"
+	@$(PY) scripts/check_fixtures.py
+
 deny: ## License / advisory / source policy (cargo-deny)
 	@if $(rust_members); then echo "==> cargo deny check"; cargo deny check; else echo "==> cargo deny check: skipped (no workspace members yet, so no dependencies to check)"; fi
-
-test: ## Run all tests
-	@if $(rust_members); then echo "==> cargo test"; cargo test --workspace --all-features; else echo "==> cargo test: skipped (no workspace members yet)"; fi

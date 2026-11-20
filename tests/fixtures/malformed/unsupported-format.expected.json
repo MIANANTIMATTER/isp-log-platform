@@ -1,0 +1,25 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/unsupported-format.log@0",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bras-r6",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_MIKROTIK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_UNSUPPORTED_FORMAT",
+      "reason_detail": "body does not match the MikroTik firewall log shape",
+      "raw_payload": "Tm92IDE5IDAwOjIwOjAwIEVYQU1QTEUtQlJBUy1SMiBFWEFNUExFLUJSQVMtUjY6IHRoaXMgYm9keSBpcyBub3QgYW55IGtub3duIHZlbmRvciBmb3JtYXQ=",
+      "raw_length": "89",
+      "ingest_ref": {
+        "stream": "fixture:malformed/unsupported-format.log",
+        "position": "0"
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/missing-syslog-header.log@0",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_MIKROTIK",
+      "reason": "QUARANTINE_REASON_MISSING_SYSLOG_HEADER",
+      "reason_detail": "no RFC 3164 or RFC 5424 header",
+      "raw_payload": "dGFpbCAtbiAyMCAxOS5sb2c=",
+      "raw_length": "17",
+      "ingest_ref": {
+        "stream": "fixture:malformed/missing-syslog-header.log",
+        "position": "0"
+      }
+    }
+  ]
+}

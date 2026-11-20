@@ -1,0 +1,25 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/invalid-ip-address.log@0",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bras-r6",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_MIKROTIK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_INVALID_IP_ADDRESS",
+      "reason_detail": "field=source_ip value=198.18.173.300",
+      "raw_payload": "Tm92IDE5IDAwOjIwOjAwIEVYQU1QTEUtQlJBUy1SMiBFWEFNUExFLUJSQVMtUjY6IEVYQU1QTEUtQlJBUy1SNiBmb3J3YXJkOiBpbjo8cHBwb2UteGZuemd6PiBvdXQ6ZXRoZXI0LCBjb25uZWN0aW9uLXN0YXRlOm5ldyxzbmF0IHByb3RvIFVEUCwgMTk4LjE4LjE3My4zMDA6NTcxNDQtPjE5OC41MS4xMDAuMTo0NDMsIE5BVCAoMTk4LjE4LjE3My4xNzo1NzE0NC0+MjAzLjAuMTEzLjE5Nzo1NzE0NCktPjE5OC41MS4xMDAuMTo0NDMsIGxlbiAxMjgw",
+      "raw_length": "255",
+      "ingest_ref": {
+        "stream": "fixture:malformed/invalid-ip-address.log",
+        "position": "0"
+      }
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+Nov 19 00:20:00 EXAMPLE-BRAS-R2 EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-xfnzgz> out:ether4, connection-state:new,snat proto UDP, 198.18.173.17:57144->198.51.100.1:443, NAT (198.18.173.17:57144->203.0.113.

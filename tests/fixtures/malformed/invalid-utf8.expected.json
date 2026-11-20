@@ -1,0 +1,22 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/invalid-utf8.log@0",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_MIKROTIK",
+      "reason": "QUARANTINE_REASON_INVALID_UTF8",
+      "reason_detail": "byte_offset=86",
+      "raw_payload": "Tm92IDE5IDAwOjIwOjAwIEVYQU1QTEUtQlJBUy1SMiBFWEFNUExFLUJSQVMtUjY6IEVYQU1QTEUtQlJBUy1SNiBmb3J3YXJkOiBpbjo8cHBwb2UteGb//m56Z3o+IG91dDpldGhlcjQsIGNvbm5lY3Rpb24tc3RhdGU6bmV3LHNuYXQgcHJvdG8gVURQLCAxOTguMTguMTczLjE3OjU3MTQ0LT4xOTguNTEuMTAwLjE6NDQzLCBOQVQgKDE5OC4xOC4xNzMuMTc6NTcxNDQtPjIwMy4wLjExMy4xOTc6NTcxNDQpLT4xOTguNTEuMTAwLjE6NDQzLCBsZW4gMTI4MA==",
+      "raw_length": "256",
+      "ingest_ref": {
+        "stream": "fixture:malformed/invalid-utf8.log",
+        "position": "0"
+      }
+    }
+  ]
+}
