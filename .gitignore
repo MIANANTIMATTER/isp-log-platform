@@ -1,0 +1,44 @@
+# --- Rust ---
+/target/
+**/target/
+**/*.rs.bk
+
+# --- Go ---
+/bin/
+**/bin/
+*.test
+*.out
+coverage.*
+
+# --- Python helpers ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# --- Data produced by the platform (never commit) ---
+data/
+*.parquet
+*.idx
+
+# --- Secrets / keys / local env (never commit) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# --- OS / IDE junk ---
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

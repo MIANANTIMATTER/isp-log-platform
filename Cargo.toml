@@ -1,0 +1,12 @@
+# Rust workspace root. Crates are added to `members` as each phase needs them
+# (see docs/spec/ISP_Log_Platform_Spec_v1.0.md section 18 - do not pre-create empty crates).
+[workspace]
+resolver = "2"
+members = []
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+# Placeholder until the project owner chooses a license. Crates inherit with `license.workspace = true`.
+license = "LicenseRef-Proprietary"
+publish = false

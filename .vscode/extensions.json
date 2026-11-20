@@ -1,0 +1,10 @@
+{
+  "recommendations": [
+    "rust-lang.rust-analyzer",
+    "golang.go",
+    "bufbuild.vscode-buf",
+    "redhat.vscode-yaml",
+    "editorconfig.editorconfig",
+    "tamasfe.even-better-toml"
+  ]
+}

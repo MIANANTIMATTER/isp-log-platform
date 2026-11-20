@@ -1,0 +1,12 @@
+# Normalize line endings: LF in the repo and in the working tree (prevents Windows CRLF problems).
+* text=auto eol=lf
+
+# Binary files: never touch.
+*.parquet binary
+*.idx     binary
+*.png     binary
+*.jpg     binary
+*.zip     binary
+*.gz      binary
+*.docx    binary
+*.pdf     binary
