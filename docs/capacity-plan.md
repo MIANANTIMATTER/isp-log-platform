@@ -125,6 +125,14 @@ lines/second** on one thread, **about 2-3 MB RSS**. Runs varied noticeably; a gl
 172,000-254,000. Event JSON output is about **1.8 KB per event, roughly 7x the raw line**. This is
 not a production figure. Measure real files with `docs/runbooks/measure-real-logs.md`.
 
+### Segment writer (`isp-segment`, Step 1.4)
+
+Same laptop, one thread, 499,980 **synthetic** lines (121 MB raw): about **42,000 rows/second** and
+**about 284 MB peak RSS**. Most of that time is parsing the JSON input; the production path uses
+Protobuf. On this synthetic data, compression was 3.8:1 with `raw_message` and 9.3:1 without it, and
+`raw_message` was 59% of the Parquet size. **These are not real ratios:** the generator uses random
+ports and addresses. Measure real logs with `docs/runbooks/measure-real-logs.md` section 8.
+
 ### Single-server notes (ADR 0014)
 
 - **Shared disk I/O:** the host writes the rsyslog files, Kafka segments, Parquet and PostgreSQL WAL

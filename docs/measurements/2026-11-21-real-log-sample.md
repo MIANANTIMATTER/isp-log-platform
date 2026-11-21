@@ -182,9 +182,9 @@ Option B at 70% disk fill needs about **55 TB** at 2 GB/min and **111 TB** at 4 
 PostgreSQL, index and backups. On the sample as delivered, B would be only 13.0 and 26.0 TB. Do not
 size hardware from that figure.
 
-## 7. D-20 proposal
+## 7. D-20 decision
 
-**Proposed: option B.** Store Parquet **without** `raw_message`, keep the rsyslog archive as the
+**Accepted by the owner on 2026-11-22: option B.** Store Parquet **without** `raw_message`, keep the rsyslog archive as the
 evidence store compressed per minute file with Zstd level 6, and put a `raw_archive_ref` on each row.
 
 - It uses about **39% less disk than option A** (38.7 against 63.3 TB at 2 GB/min).
@@ -201,7 +201,7 @@ evidence store compressed per minute file with Zstd level 6, and put a `raw_arch
 3. Compressing the archive never slows or blocks rsyslog, and runs only on closed minute files.
 4. The ratios are re-measured on a full busy hour.
 
-Until all four are met, keep `raw_message`. The decision is the owner's.
+Until all four are met, `raw_message` stays in Parquet.
 
 ## 8. Next measurements
 

@@ -41,7 +41,7 @@ only the needed row groups. Details: [docs/architecture/overview.md](docs/archit
 |-------|-------|--------|
 | Step 0 | Dev environment + empty repository foundation | ✅ Done |
 | Phase 0 | Requirements freeze: canonical schema v1, ADRs, fixtures, configs, capacity plan, threat model | 🟡 Delivered; remaining gaps tracked in the phase plan |
-| Phase 1 | Durable ingestion, first parser (MikroTik), segment writer, catalog | 🟡 **Step 1.3 done; next is 1.4 (segment writer)** |
+| Phase 1 | Durable ingestion, first parser (MikroTik), segment writer, catalog | 🟡 **Step 1.4 done; next is 1.5 (PostgreSQL catalog)** |
 | Phase 2 | CGNAT search, sidecar index, minimal API/UI, CSV export | ⬜ Not started |
 | Phase 3 | Multi-vendor parsers and production hardening | ⬜ Not started |
 | Phase 4 | Scale-out and product-grade capabilities | ⬜ Not started |
@@ -56,6 +56,7 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `proto/canonical/v1/event.proto` | Canonical event contract (Protobuf) |
 | `crates/common/` | Generated Rust types, shared record validation, and tests over every golden fixture |
 | `crates/isp-parse/` | Offline, read-only CLI that measures real log files |
+| `crates/segment-writer/` | Parquet + Zstd segments with crash-safe publication, and the `isp-segment` CLI |
 | `crates/parser-core/` | Parser trait, registry and shared syslog record pipeline |
 | `crates/parser-mikrotik/` | Token-based MikroTik NAT parser, golden, property and edge-case tests, benchmark |
 | `fuzz/` | Parser fuzz target (pinned nightly, separate workspace) |
@@ -66,6 +67,7 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `docs/runbooks/` | Operator procedures, including measuring real logs |
 | `docs/deployment/` | Single-server plan (current) and multi-server production plan (future) |
 | `docs/schema/canonical-v1.md` | Human-readable schema: every field, rule and example |
+| `docs/schema/segment-v1.md` | Parquet segment format and publication protocol |
 | `docs/architecture/`, `docs/threat-model/` | Architecture overview, STRIDE threat model |
 | `docs/capacity-plan.md`, `docs/open-questions.md`, `docs/phase-plan.md` | Planning |
 | `docs/spec/` | Specification, phase prompts, MikroTik and vendor log formats, source admission policy (anonymized copies) |
@@ -80,7 +82,7 @@ make venv    # once: helper Python venv with hash-pinned dependencies
 make check   # CI gate: fmt, clippy, buf lint/format/breaking, cargo test,
              #          config schema validation, fixture checks + PII guard, cargo deny
 make bench   # parser lines per second on one core
-make build-static  # static isp-parse binary for Rocky Linux 9
+make build-static  # static isp-parse and isp-segment for Rocky Linux 9
 make help    # all targets
 ```
 

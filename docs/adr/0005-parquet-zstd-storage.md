@@ -1,6 +1,7 @@
 # ADR 0005: Parquet + Zstandard storage, path layout, and the catalog as the authority
 
-- **Status:** Proposed (codec level, row-group size and sort order to be benchmarked)
+- **Status:** Proposed (codec level, row-group size and sort order to be benchmarked). Implemented
+  in Phase 1 step 1.4; the exact format is `docs/schema/segment-v1.md`.
 - **Date:** 2026-11-20
 
 ## Context
@@ -34,8 +35,10 @@ whole files (spec 1.2, 6, 7). Files must be immutable once published and verifia
   writer and parser versions, and a SHA-256 checksum (spec 6.3, 6.4).
 - **Publication protocol** (spec 6.4): write to `storage.inprogress_dir` (same filesystem) ->
   finish writer, flush, fsync -> re-open and validate (readable, row count, time bounds) -> SHA-256
-  -> atomic rename -> fsync directory -> commit catalog + index metadata in one transaction -> mark
-  searchable. Restart reconciliation handles every intermediate state.
+  -> atomic hard link into the partition (a link can never replace an existing file) -> fsync
+  directory -> write the manifest the same way. The manifest is the commit record until step 1.5
+  adds the catalog transaction. Restart reconciliation handles every intermediate state.
+- `event_id` is derived from `ingest_stream` + `ingest_position` and is not stored (ADR 0008).
 - Storage is addressed through a URI abstraction (`file://` first) so object storage can be added
   later (Phase 4) without changing the catalog model.
 
@@ -56,3 +59,13 @@ whole files (spec 1.2, 6, 7). Files must be immutable once published and verifia
 - Atomic rename requires `inprogress_dir` on the same filesystem as `data_root` (validated in
   `scripts/validate_configs.py`).
 - Compression ratio, CPU cost and query latency must be measured before any capacity claim.
+- `tiny-keccak` (CC0-1.0, a public-domain dedication) is allowed as a single-crate exception in
+  `deny.toml`. It is used only at compile time through arrow -> ahash -> const-random.
+
+## Update 2026-11-22: raw evidence (D-20)
+
+The owner accepted storing Parquet **without** `raw_message`, with the rsyslog archive compressed per minute
+file (Zstd level 6) as the evidence store and `raw_archive_ref` on each row. **The segment format does not change
+yet.** `raw_message` stays until exact-byte retrieval is proven (Steps 1.8-1.9), the archive has checksums, backup
+and retention (D-08), compression is shown not to slow rsyslog, and the ratios hold on a busy hour. Removing the
+column will then be a format change with its own ADR update, version bump and tests. Numbers: `docs/measurements/2026-11-21-real-log-sample.md`.

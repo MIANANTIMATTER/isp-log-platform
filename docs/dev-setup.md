@@ -28,6 +28,9 @@ Project dependencies (pinned in the repo, installed per checkout):
 | pbjson / pbjson-build / pbjson-types | **0.9.0** | `Cargo.toml`, `Cargo.lock` | proto3 JSON (golden fixtures) |
 | serde / serde_json | **1.0.229 / 1.0.154** | `Cargo.toml`, `Cargo.lock` | JSON in tests |
 | jiff / jiff-tzdb | **0.2.39 / 0.1.9** | `Cargo.toml`, `Cargo.lock` | Time conversion with a timezone database bundled into the binary. `chrono` is not used directly because RustSec lists it as unmaintained |
+| parquet / arrow-array / arrow-schema | **60.1.0** | `Cargo.toml`, `Cargo.lock` | Segment files |
+| zstd / zstd-safe / zstd-sys | **0.14.3 / 8.2.0 / 2.1.2** | `Cargo.lock` | Compression; RUSTSEC-2026-0391 requires zstd >= 0.14.3 |
+| sha2 | **0.11.1** | `Cargo.toml`, `Cargo.lock` | Segment checksums |
 | proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
 | criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
 | serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
@@ -187,12 +190,22 @@ committed files.
 
 ## Static binary for Rocky Linux 9
 
-`rust-toolchain.toml` installs the `x86_64-unknown-linux-musl` target, so no sudo or C toolchain is
-needed for the pure-Rust binaries.
+`rust-toolchain.toml` installs the `x86_64-unknown-linux-musl` target. `isp-segment` links the Zstandard
+C library, so the static build also needs `musl-gcc`:
 
 ```bash
-make build-static   # target/x86_64-unknown-linux-musl/release/isp-parse
+sudo apt-get install -y musl-tools   # once
+make build-static                    # isp-parse and isp-segment
 ```
+
+Without `musl-tools` on the machine, run the same `make build-static` in a throwaway container. The Step 1.4
+binaries were built this way, with the repository and the pinned Rust toolchain mounted, then verified on
+Rocky Linux 9.9:
+
+| Item | Pinned value |
+|---|---|
+| Image | `ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db` |
+| Packages inside the container | `musl-tools` 1.2.5-3build1, `musl` 1.2.5-3build1, `gcc` 4:15.2.0-5ubuntu1 |
 
 Verified on `rockylinux:9.9-minimal@sha256:a406c7ac6e6e07e390e3168ba5ec5a76de7c35e9c8ba23331a78ed684f6c6097`
 as a non-root user, with no network, a read-only root filesystem and read-only input.

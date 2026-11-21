@@ -2,7 +2,13 @@
 # (spec section 18: do not pre-create empty crates).
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/isp-parse", "crates/parser-core", "crates/parser-mikrotik"]
+members = [
+    "crates/common",
+    "crates/isp-parse",
+    "crates/parser-core",
+    "crates/parser-mikrotik",
+    "crates/segment-writer",
+]
 # The fuzz crate needs nightly and has its own workspace (see fuzz/Cargo.toml).
 exclude = ["fuzz"]
 
@@ -25,6 +31,11 @@ jiff = { version = "=0.2.39", default-features = false, features = ["std", "tzdb
 common = { path = "crates/common" }
 parser-core = { path = "crates/parser-core" }
 parser-mikrotik = { path = "crates/parser-mikrotik" }
+# Segment storage. RUSTSEC-2026-0391 requires zstd >= 0.14.3 (locked in Cargo.lock).
+arrow-array = "=60.1.0"
+arrow-schema = "=60.1.0"
+parquet = { version = "=60.1.0", default-features = false, features = ["arrow", "zstd"] }
+sha2 = "=0.11.1"
 # Inventory loading.
 serde_yaml_ng = "=0.10.0"
 # Test and benchmark tooling only.

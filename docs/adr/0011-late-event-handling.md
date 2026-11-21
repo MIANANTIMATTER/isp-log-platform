@@ -13,7 +13,9 @@ without duplicate exports (spec 6.5).
 ## Decision
 
 - **Allowed lateness** `ingest.allowed_lateness_seconds` (default 300 s): a window stays open until
-  `window_end + allowed_lateness` by the writer's event-time watermark.
+  `window_end + allowed_lateness` by the writer's event-time watermark. The watermark is the highest
+  `min(event_time, receive_time)` seen, so one router with a fast clock cannot close windows for
+  the others.
 - Events later than that are **never dropped**. They are written to **late-data segments** for
   their original event-time window (same partition path, `late=true` in the catalog, own sequence
   numbers), and flagged `LATE_ARRIVAL`.

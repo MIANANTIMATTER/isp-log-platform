@@ -1,7 +1,8 @@
 # Runbook: measure real logs with `isp-parse`
 
-**Purpose:** measure parse rate, quarantine rate, unknown formats, MB/minute and events per second
-on real minute files, on the Rocky Linux 9 log server, without changing anything.
+**Purpose:** measure parse rate, quarantine rate, unknown formats, MB/minute, events per second and
+the **real compression ratio** on real minute files, on the Rocky Linux 9 log server, without
+changing anything.
 
 **Who:** an admin with SSH access to the server. **Time:** about 15 minutes for the first run.
 
@@ -25,10 +26,11 @@ It still uses CPU and disk reads on a busy server, so run it at low priority and
 ```bash
 cd ~/projects/isp-log-platform
 make build-static
-sha256sum target/x86_64-unknown-linux-musl/release/isp-parse
+sha256sum target/x86_64-unknown-linux-musl/release/isp-parse \
+  target/x86_64-unknown-linux-musl/release/isp-segment
 ```
 
-Keep the printed checksum for step 3.
+Keep the printed checksums for step 3.
 
 ## 2. Copy it to the server
 
@@ -36,17 +38,19 @@ Replace `<admin>` and `<server>`.
 
 ```bash
 ssh <admin>@<server> 'mkdir -m 700 -p ~/isp-measure'
-scp target/x86_64-unknown-linux-musl/release/isp-parse <admin>@<server>:~/isp-measure/
+scp target/x86_64-unknown-linux-musl/release/isp-parse \
+    target/x86_64-unknown-linux-musl/release/isp-segment <admin>@<server>:~/isp-measure/
 ```
 
 ## 3. Prepare on the server
 
 ```bash
 cd ~/isp-measure
-sha256sum isp-parse          # must match the checksum from step 1
-chmod 700 isp-parse
+sha256sum isp-parse isp-segment   # must match the checksums from step 1
+chmod 700 isp-parse isp-segment
 ./isp-parse --version
-df -h ~                      # needs a few GB free only if you use step 7
+./isp-segment --version
+df -h ~                           # step 8 needs about 6 GB free
 ```
 
 Set the archive path, then choose a **finished** minute, at least two minutes old. The current
@@ -126,15 +130,43 @@ nice -n 19 ionice -c 3 ./isp-parse --measure --input "$FILE" --max-lines 100000 
   --out events.jsonl --quarantine quarantine.jsonl
 ```
 
-## 8. What is safe to share
+## 8. Measure the real compression ratio
+
+This answers the disk-sizing question. It parses a sample, then writes it as real segments. Use a
+busy minute. Two million lines need about 3.6 GB for the JSON plus the segments, so check `df -h ~`
+first.
+
+```bash
+nice -n 19 ionice -c 3 ./isp-parse --measure --input "$FILE" --max-lines 2000000 \
+  --max-output-mib 5120 --out sample.jsonl --quarantine sample-q.jsonl | tee summary-sample.txt
+
+nice -n 19 ionice -c 3 ./isp-segment --input sample.jsonl --out-dir segments-l3 \
+  --window-minutes 5 --zstd-level 3 | tee summary-compression-l3.txt
+```
+
+The output directory must be new or empty, and is refused inside the log archive. To compare a
+stronger level, repeat with `--out-dir segments-l9 --zstd-level 9 | tee summary-compression-l9.txt`.
+
+| Line in the summary | What it tells us |
+|---|---|
+| `reconciled=true` | Every event is in a published, re-verified segment |
+| `compression: X:1 with raw_message` | Real ratio if every raw line is stored in Parquet |
+| `Y:1 without raw_message` | Real ratio if the raw line stays only in the rsyslog archive (**D-20**) |
+| `raw_message column` | How much of the storage the raw lines use |
+| `speed` | Writer speed on this server. The JSON input makes it slower than production |
+
+A sample of a few million lines compresses somewhat differently from a full window, so treat the
+ratio as a good estimate. Repeat it on a quiet and a busy minute.
+
+## 9. What is safe to share
 
 | File | Contains | Share? |
 |---|---|---|
-| Printed summary (`summary-*.txt`) | Counts and masked shapes only | **Yes** |
+| Printed summaries (`summary-*.txt`) | Counts, sizes, column names and masked shapes only | **Yes** |
 | `report-*.json` | **Real router names** | No, keep on the server |
-| `events.jsonl`, `quarantine.jsonl` | **Real subscriber names, IPs, MACs** | **Never** copy them off the server |
+| `*.jsonl` files and `segments-*` directories | **Real subscriber names, IPs, MACs** | **Never** copy them off the server |
 
-## 9. Clean up
+## 10. Clean up
 
 Check the directory first, then remove it. The log archive is not touched.
 

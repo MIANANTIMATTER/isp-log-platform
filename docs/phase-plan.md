@@ -26,12 +26,12 @@ files; live traffic is connected only after the system is complete and then runs
 | 1.1 ✅ | Schema crate: shared validation, round-trip tests | Done: ADR 0016 implemented; raw-evidence rule relaxed; source-admission quarantine reasons and `SRC_RANGE_UNEXPECTED` flag added |
 | 1.2 ✅ | `parser-core` + `parser-mikrotik` (pure library), proptest, fuzz, benchmark | Done: all golden fixtures reproduced; pinned nightly used for fuzzing only |
 | 1.3 ✅ | `isp-parse` offline CLI + real-log runbook | Done: mixed-router files resolved by name; static musl binary verified on Rocky Linux 9.9 |
-| 1.4 | Segment writer: Parquet + Zstd, safe publication, late data | Measure compression with and without `raw_message` (D-20) |
+| 1.4 ✅ | Segment writer: Parquet + Zstd, safe publication, late data | Done: static binaries verified on Rocky Linux 9.9; real compression measured; D-20 accepted |
 | 1.5 | PostgreSQL catalog and reconciliation | Dev services per ADR 0015 |
 | 1.6 | Device inventory, controlled reload (AT-01), **source admission L3-L5**, monitoring fields | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); inventory `monitoring:` fields with JSON Schema and defaults; monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
 | 1.7 | Kafka topics, ingest envelope, single-node durability ADR | Topic incarnation in `event_id`; measured flush policy |
-| 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied); Vector per-source-IP counters and last-seen; rsyslog `impstats` |
-| 1.9 | `ingest-worker`, offsets after durable output | Benchmark the static binary's memory allocator (D-29) |
+| 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied); Vector per-source-IP counters and last-seen; rsyslog `impstats`; **define how a row references its archive line (D-20)** |
+| 1.9 | `ingest-worker`, offsets after durable output | Benchmark the static binary's memory allocator (D-29); **test exact-byte retrieval through `raw_archive_ref`; `raw_message` stays until it passes (D-20)** |
 | 1.10 | Metrics, health, reconciliation report, **Prometheus + Alertmanager, email alerts** | Detect gaps against the archive and backfill them; all pipeline metrics; `admission_*` counters and alerts; **DeviceSilent, PipelineDown, disk and service rules** tested with `promtool test rules`; **email** tested against a local mail catcher (Mailpit) |
 | 1.11 | End-to-end and failure tests | Single-node fault model |
 | 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM; **L1/L2 enforcement and rollback rehearsed on the pilot only**; node_exporter, smartctl/RAID exporter, postgres_exporter, systemd units; dead-man's switch |
@@ -40,7 +40,7 @@ files; live traffic is connected only after the system is complete and then runs
 
 First sample measured: [`measurements/2026-11-21-real-log-sample.md`](measurements/2026-11-21-real-log-sample.md). Parser 0.2.0 handles
 99.967% of its lines, and the rest are correctly quarantined. A full busy hour is still needed for
-D-02 and to confirm the storage ratios. D-20 has a proposal awaiting the owner's decision, and D-32
+D-02 and to confirm the storage ratios. D-20 is accepted (2026-11-22), and D-32
 (Kafka partition key) must be settled in Step 1.7.
 
 ### Source admission (owner requirement)
@@ -98,7 +98,7 @@ correct and bounded, numeric SLA agreed (D-06) and demonstrated on stated hardwa
 ## Phase 3: multi-vendor and production hardening
 
 Cisco, Huawei and other adapters one at a time, each with real anonymized fixtures and a
-compatibility matrix; retention automation; alert tuning, a runbook for every alert, backup and rate-drop alerts; RBAC and access
+compatibility matrix; retention automation; per-minute Zstd archive with checksums, only on closed files (D-20); alert tuning, a runbook for every alert, backup and rate-drop alerts; RBAC and access
 reviews; credential and certificate rotation; automated backup/restore drills; a seven-day soak
 with 100+ devices and end-to-end reconciliation (AT-11).
 

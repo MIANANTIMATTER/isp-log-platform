@@ -31,7 +31,10 @@ allow = [
 confidence-threshold = 0.9
 # Keep quiet while the workspace is empty / allow-list is larger than what is in use.
 unused-allowed-license = "allow"
-exceptions = []
+exceptions = [
+  # Public-domain dedication. Used only at compile time: arrow -> ahash -> const-random (ADR 0005).
+  { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+]
 
 [licenses.private]
 # Our own unpublished workspace crates (publish = false) are not license-checked.

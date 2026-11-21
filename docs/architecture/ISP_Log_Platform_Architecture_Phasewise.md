@@ -5,7 +5,7 @@
 
 # ISP Log Platform: Complete Architecture & Phase-wise Plan
 
-**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.3 committed; Step 1.4 code complete, commit pending the static Rocky check)
+**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.4 done)
 
 This document brings together everything decided so far: the original spec, your real log samples, the single-server decision, the admission (authentication) rules, and the progress reports from your coding agent. Read it from top to bottom once. After that, use it as a reference.
 
@@ -294,13 +294,13 @@ Peaks are higher. The target is **≥ 3× peak**, so the system can catch up aft
 | Parquet **without** raw line (9.3:1, synthetic) | ~28 TB | ~56 TB |
 | Raw archive zstd-compressed (assumed ~15:1, **to measure**) | ~17 TB | ~35 TB |
 
-**Recommendation (D-20, to confirm with real data):** Parquet **without** the raw line, plus the **zstd-compressed rsyslog archive** as the evidence store, with each row referencing file + line. Add Kafka (~1–3 TB), PostgreSQL (small), and 20–30% free-space headroom.
+**Decision (D-20, accepted 2026-11-22):** Parquet **without** the raw line, plus the **zstd-compressed rsyslog archive** as the evidence store, with each row referencing file + line. Add Kafka (~1–3 TB), PostgreSQL (small), and 20–30% free-space headroom.
 
 ---
 
 **Real sample (2026-11-21):** with its dominant flows removed, Parquet compressed 5.55:1 with the raw
 line and 11.74:1 without it, and the raw archive 15.58:1 at Zstd level 6. These replace the synthetic and
-assumed ratios above for planning: option B is about 38.7 TB at 2 GB/min for 90 days. See `docs/measurements/2026-11-21-real-log-sample.md`.
+assumed ratios above for planning: option B is about 38.7 TB at 2 GB/min for 90 days. `raw_message` stays in Parquet until exact-byte retrieval from the archive is proven. See `docs/measurements/2026-11-21-real-log-sample.md`.
 
 ## 9. How search works
 
@@ -411,7 +411,7 @@ There is no HA. If the server is down, collection and search stop and UDP logs s
 ```text
 Step 0 ──► Phase 0 ──► Phase 1 ──────────────► Phase 2 ──────► Phase 3 ──────────► Go-live ──► Phase 4
  setup     design      ingest + parse + store   SEARCH + UI     all vendors +       shadow →     scale /
-  ✅         ✅          🟡 (1.0–1.3 done)        ⬜               production hard.    switch       extras
+  ✅         ✅          🟡 (1.0–1.4 done)        ⬜               production hard.    switch       extras
                                                                   ⬜                   ⬜            ⬜
 ```
 
@@ -446,7 +446,7 @@ Step 0 ──► Phase 0 ──► Phase 1 ────────────�
 | 1.1 | Schema crate: Rust types + validation per event type | `crates/common` + tests | ✅ |
 | 1.2 | Parser core + **MikroTik parser** | `crates/parser-core`, `crates/parser-mikrotik`, fuzz + property tests | ✅ |
 | 1.3 | `isp-parse` CLI (static, runs on Rocky) | Parse real files read-only, get counts | ✅ |
-| 1.4 | **Segment writer**: Parquet + Zstd, safe publish | `isp-segment`, synthetic: 42k rows/s, 3.8:1 / 9.3:1 | 🟡 code complete, commit pending |
+| 1.4 | **Segment writer**: Parquet + Zstd, safe publish | `isp-segment`, synthetic: 42k rows/s, 3.8:1 / 9.3:1 | ✅ |
 | **➡️ checkpoint** | **Real-log measurement**: parse rate, quarantine reasons, compression, shard scaling, D-20 decision | First sample done (3 minutes): 99.967% parsed. A busy hour is still needed | 🟡 in progress |
 | 1.5 | PostgreSQL catalog + migrations + reconciliation | Files registered only after publish | ⬜ |
 | 1.6 | Device inventory + **admission L3–L5** (NAT pools, router-name match) + **monitoring fields** (silence minutes, mute, notify) with JSON Schema and defaults | Add/disable router with no code change (AT-01) | ⬜ |
@@ -560,7 +560,8 @@ metrics on /metrics          — NO search, NO UI yet —
 | D-04 | Retention: 90 days? Export/audit policy | ISP management | Disk size |
 | D-06 | Search speed target (p95/p99) | You, after Phase 2 prototype | Phase 2 acceptance |
 | D-07 | RPO/RTO (how much loss / downtime is acceptable) | ISP | Backups, HA |
-| D-08 / D-20 | Raw evidence: in Parquet or archive reference (+ compression) | You, after real-log test | Storage |
+| D-20 | ✅ Accepted: Parquet without the raw line + compressed archive, once exact-byte retrieval is proven | — | Steps 1.8-1.9 |
+| D-08 | Raw-archive retention period | You + legal | Storage |
 | D-09 | Window size (1/5/15 min) and file size | Engineering benchmark | Writer config |
 | D-10 | Sidecar index design | Engineering benchmark | Phase 2 |
 | D-18 | Server hardware specs + pilot VM | You | Sizing |

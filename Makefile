@@ -22,7 +22,7 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 
 # Static build for the Rocky Linux 9 server.
 STATIC_TARGET := x86_64-unknown-linux-musl
-STATIC_BIN := target/$(STATIC_TARGET)/release/isp-parse
+STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment
 
 # Shell snippets (evaluated inside recipes, not at parse time).
 #   rust_members : succeeds if the Cargo workspace has at least one member crate
@@ -72,11 +72,12 @@ test: ## Run all tests (proto compiles; every expected fixture satisfies the sch
 bench: ## Measure parser throughput (lines per second on one core)
 	@cargo bench -p parser-mikrotik --bench parse
 
-build-static: ## Build the static isp-parse binary for Rocky Linux 9
-	@cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse
-	@file $(STATIC_BIN) | grep -Eq 'static-pie linked|statically linked'
-	@echo "==> static binary: $(STATIC_BIN)"
-	@sha256sum $(STATIC_BIN)
+build-static: ## Build static isp-parse and isp-segment for Rocky Linux 9 (needs musl-tools)
+	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
+	@cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer
+	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
+	@echo "==> static binaries:"
+	@sha256sum $(STATIC_BINS)
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)

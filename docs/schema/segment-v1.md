@@ -1,0 +1,103 @@
+# Segment format v1
+
+- **Status:** Proposed with ADR 0005; implemented in Phase 1 step 1.4 (`crates/segment-writer`).
+- **Rule:** any change to the columns, encoding or publication protocol needs an ADR, a version bump
+  and tests (spec 17.1). `the_column_layout_is_stable` in the crate's tests guards the layout.
+
+## 1. Layout on disk
+
+```
+<data-root>/
+  .inprogress/                                   never read by search
+  tenant=<tenant>/event_type=nat_translation/
+    year=YYYY/month=MM/day=DD/hour=HH/window_start=YYYYMMDDTHHmm/
+      part-<writer>-<sequence>.parquet           on-time rows
+      part-<writer>-<sequence>.manifest.json     commit record
+      late-<writer>-<sequence>.parquet           rows that arrived after the window closed
+      late-<writer>-<sequence>.manifest.json
+```
+
+Partition values are in UTC. Files and directories are private (`0600` and `0700`).
+
+## 2. Publication protocol (spec 6.4)
+
+A segment is published **only when its manifest exists**.
+
+1. Write rows to `.inprogress/<writer>-<pid>-<n>.parquet.tmp`.
+2. Close the Parquet file and `fsync` it.
+3. Re-open it and validate: readable, row count, time bounds, all rows inside the window.
+4. Compute SHA-256.
+5. Hard-link the file into its partition. A link never replaces an existing file. `fsync` the
+   directory, then remove the temp name.
+6. Write the manifest to `.inprogress`, `fsync` it, hard-link it into the partition and `fsync` the
+   directory.
+
+| Crash point | What remains | Visible to search? |
+|---|---|---|
+| While writing, or before step 5 | Temp file in `.inprogress` | No |
+| After step 5, before the manifest | Parquet file with no manifest (an orphan) | No |
+| After step 6 | Complete, verified segment | Yes |
+
+Step 1.5 adds the PostgreSQL catalog commit and the startup reconciliation of temp and orphan files.
+Evidence is never deleted automatically.
+
+## 3. Windows, rotation and late data
+
+- **Window:** 1, 5 or 15 minutes, aligned to `event_time_utc`.
+- **Row groups:** each is one sorted batch, limited by rows and approximate memory.
+- **Sort order:** by `event_time_utc` inside each row group. Equal times keep arrival order.
+- **Rotation:** a file is finalized at the target size (default 384 MiB), when its window closes, or
+  at shutdown. One window can therefore span several files.
+- **Watermark:** the highest `min(event_time, receive_time)` seen. A router with a fast clock cannot
+  close windows for other routers.
+- **Late data:** a window closes at `window_end + allowed_lateness`. Later rows for it are written to
+  `late-*` files in the same partition. They are never discarded (ADR 0011).
+- **Bounds:** buffered rows, row-group size, open windows and total output are all limited.
+
+## 4. Columns
+
+Compression is Zstandard (default level 3). Page-level statistics are enabled. `raw_message` and
+`ingest_position` skip dictionary encoding, and `ingest_position` uses delta encoding.
+
+| Group | Columns | Parquet representation |
+|---|---|---|
+| Identity | `tenant_id`, `schema_version` | string, uint32 |
+| Time | `event_time_utc`, `receive_time_utc` | timestamp (ns, UTC) |
+| Time | `source_timestamp`, `source_timezone` | string |
+| Source | `device_id`, `device_hostname`, `model`, `source_address`, `collector_id`, `syslog_tag` | string |
+| Classification | `vendor`, `event_type`, `event_category` | int32 (proto enum number) |
+| Classification | `vendor_event_code`, `parser_id`, `parser_version` | string |
+| Network | `ip_family`, `protocol` | int32 |
+| Network | `protocol_number`, `icmp_type`, `icmp_code` | uint8 |
+| Network | `source_ip`, `destination_ip` | fixed binary (16) |
+| Network | `source_port`, `destination_port` | uint16 |
+| NAT | `nat_type`, `translation_direction` | int32 |
+| NAT | `private_ip`, `public_ip` | fixed binary (16) |
+| NAT | `private_port`, `public_port` | uint16 |
+| Connection | `connection_state` | int32 |
+| Connection | `tcp_flags` | string in log order, e.g. `ACK,PSH` |
+| Connection | `input_interface`, `output_interface`, `firewall_chain`, `packet_mark`, `source_mac` | string |
+| Subscriber | `subscriber_ref` / `subscriber_ref_source` | string / int32 |
+| Traffic | `packet_length`, `repeat_count` | uint32 |
+| Traffic | `bytes`, `packets` | uint64 |
+| Provenance | `raw_message`, `raw_archive_ref`, `ingest_stream` | string |
+| Provenance | `ingest_position` | uint64 |
+| Quality | `parse_status` | int32 |
+| Quality | `validation_flags` | uint64 bitmask (bit N = flag number N) |
+| Quality | `warnings_json`, `extensions_json` | JSON string |
+| NAT lifecycle | `nat_event_action` | int32 |
+| NAT lifecycle | `session_id`, `vrf` | string |
+| NAT lifecycle | `session_start_utc`, `session_end_utc` | timestamp (ns, UTC) |
+| NAT lifecycle | `public_port_start`, `public_port_end` | uint16 |
+
+- **IP addresses** use 16 bytes. IPv4 is stored IPv4-mapped **in storage only**. The contract forbids
+  mapped IPv6, so mapped bytes always decode back to the IPv4 text form.
+- **`event_id` is not stored.** It is always `<ingest_stream>@<ingest_position>` (ADR 0008).
+- Empty optional strings are stored as null. Every event reads back exactly as written.
+
+## 5. Manifest
+
+JSON, one per Parquet file: format and schema versions, file name, SHA-256, size, rows, row groups,
+tenant, event type, window, `late`, exact event-time bounds, codec and level, writer and sequence,
+parser versions, input stream offset ranges, raw log bytes and compressed bytes per column. Step 1.5
+registers these fields in the catalog.
