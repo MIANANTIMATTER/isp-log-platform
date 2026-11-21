@@ -21,6 +21,9 @@ without duplicate exports (spec 6.5).
   Because event ids are unique per delivery (ADR 0008), merging cannot duplicate records.
 - Compaction of late segments into the main window (optional, Phase 3) rewrites through the normal
   publication protocol and retires the old segments atomically in the catalog.
+- **Upper limit (owner policy, ADR 0010 rule 9):** a record further behind than
+  `ingest.late_window_seconds` is not accepted as late. It goes to quarantine as `CLOCK_SKEW`, where
+  it is kept and can be replayed.
 - Metrics: late events per device and lateness distribution (to tune the setting).
 
 ## Alternatives

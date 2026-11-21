@@ -175,7 +175,7 @@ message QuarantineRecord {
   // Same format as CanonicalEvent.event_id.
   string quarantine_id = 1;
   // Resolved from the trusted transport source; set even when the payload is unusable. Empty only
-  // for UNKNOWN_DEVICE (stored under the unassigned tenant, ADR 0010).
+  // for UNKNOWN_DEVICE and INVALID_ENVELOPE (stored under the unassigned tenant, ADR 0010).
   string tenant_id = 2;
   uint32 schema_version = 3;
 
@@ -343,6 +343,8 @@ enum ValidationFlag {
   VALIDATION_FLAG_EVENT_TIME_IN_FUTURE = 6;
   // Whitespace was trimmed from the subscriber name inside "<pppoe-... >".
   VALIDATION_FLAG_SUBSCRIBER_REF_TRIMMED = 7;
+  // The subscriber source IP is outside the device's configured ranges (kept, flag only).
+  VALIDATION_FLAG_SRC_RANGE_UNEXPECTED = 8;
 }
 
 enum QuarantineReason {
@@ -370,4 +372,15 @@ enum QuarantineReason {
   QUARANTINE_REASON_FIELD_TOO_LONG = 14;
   // The sender is not in device inventory (ADR 0010, ADR 0016).
   QUARANTINE_REASON_UNKNOWN_DEVICE = 15;
+  // The rsyslog envelope (fromhost-ip, receive time) is missing or invalid (ADR 0010).
+  QUARANTINE_REASON_INVALID_ENVELOPE = 16;
+  // The sending device is in inventory but disabled.
+  QUARANTINE_REASON_DEVICE_DISABLED = 17;
+  // The translated public IP is outside this device's configured NAT pools. Such a record must
+  // never appear in a CGNAT lookup answer.
+  QUARANTINE_REASON_NAT_POOL_MISMATCH = 18;
+  // Event time is outside the device's allowed clock skew and the accepted late window.
+  QUARANTINE_REASON_CLOCK_SKEW = 19;
+  // A field value is invalid and no more specific reason applies (e.g. unknown protocol).
+  QUARANTINE_REASON_INVALID_FIELD = 20;
 }

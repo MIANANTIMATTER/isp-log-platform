@@ -149,7 +149,8 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 
 Validation flags: `YEAR_INFERRED`, `TIMEZONE_FROM_DEVICE_CONFIG`, `REPEATED_MESSAGE_COLLAPSED`,
 `HAIRPIN` (source = translated = destination address, a valid loop line), `LATE_ARRIVAL`,
-`EVENT_TIME_IN_FUTURE`, `SUBSCRIBER_REF_TRIMMED`.
+`EVENT_TIME_IN_FUTURE`, `SUBSCRIBER_REF_TRIMMED`, `SRC_RANGE_UNEXPECTED` (source IP outside the
+device's optional subscriber ranges; the record is kept).
 
 ### Extensions
 
@@ -209,13 +210,13 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 | Field | Type | Req | Rule |
 |---|---|---|---|
 | `quarantine_id` | string | yes | same format as `event_id` |
-| `tenant_id` | string | yes, except `UNKNOWN_DEVICE` | from the transport source, even when nothing else is known |
+| `tenant_id` | string | yes, except `UNKNOWN_DEVICE` and `INVALID_ENVELOPE` | from the transport source, even when nothing else is known |
 | `schema_version` | uint32 | yes | `1` |
 | `receive_time_utc` | Timestamp | yes | |
-| `device_id` | string | when resolved | set **together with** `parser_id`/`parser_version` iff the device was resolved |
-| `source_address` | string | yes, except `UNKNOWN_DEVICE` without a valid envelope | canonical IP |
+| `device_id` | string | when resolved | required for `DEVICE_DISABLED`, `NAT_POOL_MISMATCH` and `CLOCK_SKEW`; set **together with** `parser_id`/`parser_version`, except that a disabled device may have no parser |
+| `source_address` | string | yes, except `INVALID_ENVELOPE` | canonical IP |
 | `collector_id` | string | yes | |
-| `vendor` | enum | yes, except `UNKNOWN_DEVICE` | vendor expected for this source from inventory |
+| `vendor` | enum | yes, except `UNKNOWN_DEVICE` and `INVALID_ENVELOPE` | vendor expected for this source from inventory |
 | `parser_id`, `parser_version` | string | when resolved | |
 | `reason` | enum `QuarantineReason` | yes | never `UNSPECIFIED` |
 | `reason_detail` | string | yes | machine-readable `key=value ...`, at most 512 bytes |
@@ -233,8 +234,10 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 | 2 | length > `ingest.max_message_bytes` | `MESSAGE_TOO_LARGE` | `malformed/message-too-large` |
 | 3 | not valid UTF-8 | `INVALID_UTF8` | `malformed/invalid-utf8` |
 | 4 | no RFC 5424 / RFC 3164 header | `MISSING_SYSLOG_HEADER` | `malformed/missing-syslog-header` |
-| 5 | sender is not in inventory | `UNKNOWN_DEVICE` | (added with the inventory, step 1.6) |
-| 5 | known source, but `(source, tag)` is not an enabled device | `DEVICE_IDENTITY_MISMATCH` | `malformed/device-identity-mismatch` |
+| 5 | rsyslog envelope missing or invalid (live input) | `INVALID_ENVELOPE` | step 1.6 |
+| 5 | sender is not in inventory | `UNKNOWN_DEVICE` | step 1.6 |
+| 5 | all devices at this source are disabled | `DEVICE_DISABLED` | step 1.6 |
+| 5 | known source, but `(source, tag)` matches no device | `DEVICE_IDENTITY_MISMATCH` | `malformed/device-identity-mismatch` |
 | 6 | timestamp impossible | `INVALID_TIMESTAMP` | `malformed/invalid-timestamp` |
 | 6 | no offset and no device timezone | `AMBIGUOUS_TIMESTAMP` | `malformed/ambiguous-timestamp` |
 | 7 | body is not the vendor's log shape | `UNSUPPORTED_FORMAT` | `malformed/unsupported-format` |
@@ -245,6 +248,28 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 | 9 | an IP field is not a valid canonical address | `INVALID_IP_ADDRESS` | `malformed/invalid-ip-address` |
 | 9 | a port is > 65535 | `INVALID_PORT` | `malformed/invalid-port` |
 | 9 | a field exceeds its bound | `FIELD_TOO_LONG` | (none yet) |
+| 9 | another field value is invalid, e.g. unknown protocol | `INVALID_FIELD` | step 1.6 |
+| 10 | NAT IP outside this device's NAT pools | `NAT_POOL_MISMATCH` | step 1.6 |
+| 10 | event time outside the allowed skew and late window | `CLOCK_SKEW` | step 1.6 |
+
+### Source admission policy names
+
+[`SOURCE_ADMISSION_POLICY.md`](../spec/SOURCE_ADMISSION_POLICY.md) uses short reason names. Existing
+schema names cannot be renamed (section 7), so the policy names map to them:
+
+| Policy name | Schema reason(s) |
+|---|---|
+| `unknown_device` | `UNKNOWN_DEVICE` |
+| `device_disabled` | `DEVICE_DISABLED` |
+| `identity_mismatch` | `DEVICE_IDENTITY_MISMATCH` |
+| `invalid_envelope` | `INVALID_ENVELOPE` |
+| `parser_mismatch` | `UNSUPPORTED_FORMAT` |
+| `parse_error` | `EMPTY_MESSAGE`, `MISSING_SYSLOG_HEADER`, `TRUNCATED_MESSAGE`, `MALFORMED_SYNTAX`, `MISSING_NAT_TRANSLATION`, `INVALID_TIMESTAMP`, `AMBIGUOUS_TIMESTAMP` |
+| `oversized` | `MESSAGE_TOO_LARGE` |
+| `invalid_encoding` | `INVALID_UTF8` |
+| `nat_pool_mismatch` | `NAT_POOL_MISMATCH` |
+| `clock_skew` | `CLOCK_SKEW` |
+| `invalid_field` | `INVALID_IP_ADDRESS`, `INVALID_PORT`, `FIELD_TOO_LONG`, `INVALID_FIELD` |
 
 ## 6. Vendor mapping: MikroTik (`mikrotik-firewall-nat` 0.1.0)
 

@@ -31,6 +31,9 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | D-22 | When a vendor logs no subscriber name, is a RADIUS/AAA join needed? | Owner | Later search accuracy | Out of scope for now |
 | D-23 | Where do off-server backups go (NAS, another server, external storage)? | Owner / ISP ops | Go-live, restore test | None; required before production |
 | D-24 | How long can the forward be down before backfill is required, and is 50 GB the right queue size? | Owner + engineering | Step 1.8 settings | 50 GB (about 25 min at 2 GB/min), then backfill from the archive |
+| D-25 | Exact NAT pools, subscriber ranges and sender IP for **every** router | Owner / ISP network team | Step 1.6 real inventory; enforcement | Discover for 7+ days, stay in monitor mode until the list is complete. Archive lines hold no sender IP, so discovery needs a read-only capture on the server |
+| D-26 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
+| D-27 | Approval to enforce L1/L2 on the production server | Owner | Final rollout only | Not enforced until unknown senders reach zero and a rollback command is ready |
 
 ## Missing inputs to collect
 
@@ -59,4 +62,5 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | Timezone and NTP configuration of routers | D-05 |
 | Production server and pilot VM details | D-18 |
 | Off-server backup target | D-23 |
+| Sender IP, router name, NAT pools and subscriber ranges per router | D-25 |
 | Legal retention requirement for CGNAT logs | D-04 |

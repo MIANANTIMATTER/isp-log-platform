@@ -23,18 +23,34 @@ files; live traffic is connected only after the system is complete and then runs
 | Step | Scope | Gate items assigned from Step 1.0 |
 |---|---|---|
 | 1.0 ✅ | Phase 0 gate, gap list, ADRs 0014-0016 | Done |
-| 1.1 ✅ | Schema crate: shared validation, round-trip tests | Done: ADR 0016 implemented; raw-evidence rule relaxed |
+| 1.1 ✅ | Schema crate: shared validation, round-trip tests | Done: ADR 0016 implemented; raw-evidence rule relaxed; source-admission quarantine reasons and `SRC_RANGE_UNEXPECTED` flag added |
 | 1.2 | `parser-core` + `parser-mikrotik` (pure library), proptest, fuzz, benchmark | Pinned nightly or equivalent for `cargo fuzz` |
 | 1.3 | `isp-parse` offline CLI + real-log runbook | Resolve mixed-router minute files by router name within one tenant; static musl build |
 | 1.4 | Segment writer: Parquet + Zstd, safe publication, late data | Measure compression with and without `raw_message` (D-20) |
 | 1.5 | PostgreSQL catalog and reconciliation | Dev services per ADR 0015 |
-| 1.6 | Device inventory, controlled reload (AT-01) | `UNKNOWN_DEVICE` quarantine; real inventory stays git-ignored |
+| 1.6 | Device inventory, controlled reload (AT-01), **source admission L3-L5** | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
 | 1.7 | Kafka topics, ingest envelope, single-node durability ADR | Topic incarnation in `event_id`; measured flush policy |
-| 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted |
+| 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied) |
 | 1.9 | `ingest-worker`, offsets after durable output | |
-| 1.10 | Metrics, health, reconciliation report | Detect gaps against the archive and backfill them |
+| 1.10 | Metrics, health, reconciliation report | Detect gaps against the archive and backfill them; `admission_*` counters and alerts |
 | 1.11 | End-to-end and failure tests | Single-node fault model |
-| 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM |
+| 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM; **L1/L2 enforcement and rollback rehearsed on the pilot only** |
+
+### Source admission (owner requirement)
+
+[`docs/spec/SOURCE_ADMISSION_POLICY.md`](spec/SOURCE_ADMISSION_POLICY.md), ADR 0010 rules 9-10.
+
+- **Step 1.1:** the new quarantine reasons and flag in the schema (done).
+- **Step 1.6:** L3 identity, L4 assigned-parser and L5 content checks. Acceptance: one test for
+  **every** quarantine reason; a NAT IP outside the device's pools never reaches a searchable event;
+  a source IP outside `subscriber_ranges` is kept and flagged; rate never drops traffic; adding or
+  disabling a device needs no code change.
+- **Golden fixtures stay parser-level.** Step 1.6 adds separate admission fixtures. For example,
+  `mikrotik/event-time-in-future` remains a flagged parser output, and its admission result is
+  `CLOCK_SKEW`.
+- **Steps 1.8 and 1.12:** L1/L2 lists are generated from the inventory and rehearsed on the pilot VM.
+- **Production enforcement order:** discover senders for 7+ days -> monitor mode -> enforce in the
+  platform -> enforce L1/L2 last, only with owner approval and a rollback command ready.
 
 ## Phase 2: CGNAT search, index and minimal API/UI
 

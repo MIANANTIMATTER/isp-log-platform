@@ -15,6 +15,13 @@
 #   * A reported name that does not match any device behind that source -> quarantine
 #     (DEVICE_IDENTITY_MISMATCH). Unknown source addresses are rejected by the collector allowlist.
 #
+# Source admission (docs/spec/SOURCE_ADMISSION_POLICY.md, ADR 0010):
+#   * admission.nat_pools: public IPs this router may translate to. An enabled device needs at least
+#     one. A NAT IP outside them is quarantined and never appears in a CGNAT lookup answer.
+#   * admission.subscriber_ranges: optional; a source IP outside them is kept and flagged.
+#   * admission.expected_eps_max: alert threshold only; traffic is never dropped because of rate.
+#   * NAT pools of different devices must not overlap unless both set the same shared_nat_pool_group.
+#
 # Topology (spec 2.2 example): 1 tenant, 4 routers with about 400 subscribers each. The four
 # MikroTik routers below mirror the anonymized real sample. BNG, Cisco and Huawei entries are listed
 # but DISABLED: no parser exists until real samples are collected (docs/open-questions.md).
@@ -45,6 +52,12 @@ devices:
       source_addresses: [192.0.2.12]
       tls_identity: null            # certificate subject/SAN when mTLS is available
       reported_name: EXAMPLE-BRAS-R6
+    admission:
+      nat_pools: [203.0.113.192/29, 203.0.113.200/32]   # .192-.200 is nine addresses: one /29 is not enough
+      subscriber_ranges: [198.18.0.0/15]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 5000
+      shared_nat_pool_group: null
     transport:
       protocol: udp                 # pending D-03: confirm TCP/TLS support per RouterOS version
       port: 514
@@ -53,7 +66,6 @@ devices:
       timezone: Asia/Karachi        # DOCUMENTED DEFAULT, NOT FINAL (D-05)
       on_missing_timezone: use_device_timezone
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -72,6 +84,12 @@ devices:
       source_addresses: [192.0.2.11]
       tls_identity: null
       reported_name: EXAMPLE-SITEA-R36
+    admission:
+      nat_pools: [203.0.113.63/32]
+      subscriber_ranges: [10.146.0.0/16]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 5000
+      shared_nat_pool_group: null
     transport:
       protocol: udp
       port: 514
@@ -80,7 +98,6 @@ devices:
       timezone: Asia/Karachi
       on_missing_timezone: use_device_timezone
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -99,6 +116,12 @@ devices:
       source_addresses: [192.0.2.13]
       tls_identity: null
       reported_name: EXAMPLE-SITEB-R37
+    admission:
+      nat_pools: [203.0.113.62/32]
+      subscriber_ranges: [192.168.0.0/16]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 5000
+      shared_nat_pool_group: null
     transport:
       protocol: udp
       port: 514
@@ -107,7 +130,6 @@ devices:
       timezone: Asia/Karachi
       on_missing_timezone: use_device_timezone
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -126,6 +148,12 @@ devices:
       source_addresses: [192.0.2.14]
       tls_identity: null
       reported_name: EXAMPLE-SITEC-R59
+    admission:
+      nat_pools: [203.0.113.88/31]
+      subscriber_ranges: [10.0.0.0/8]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 5000
+      shared_nat_pool_group: null
     transport:
       protocol: udp
       port: 514
@@ -134,7 +162,6 @@ devices:
       timezone: Asia/Karachi
       on_missing_timezone: use_device_timezone
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -155,6 +182,12 @@ devices:
       source_addresses: [192.0.2.90]
       tls_identity: null
       reported_name: EXAMPLE-LAB-R90
+    admission:
+      nat_pools: [203.0.113.240/32]
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
     transport:
       protocol: udp
       port: 514
@@ -163,7 +196,6 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 0
     enabled: true
     config_version: 1
@@ -182,6 +214,12 @@ devices:
       source_addresses: [192.0.2.23]
       tls_identity: null
       reported_name: null
+    admission:
+      nat_pools: []
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
     transport:
       protocol: udp                 # pending D-03
       port: 514
@@ -190,7 +228,6 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: false
     config_version: 1
@@ -207,6 +244,12 @@ devices:
       source_addresses: [192.0.2.21]
       tls_identity: null
       reported_name: null
+    admission:
+      nat_pools: []
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
     transport:
       protocol: tcp
       port: 6514
@@ -215,7 +258,6 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: false
     config_version: 1
@@ -232,6 +274,12 @@ devices:
       source_addresses: [192.0.2.22]
       tls_identity: null
       reported_name: null
+    admission:
+      nat_pools: []
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
     transport:
       protocol: tcp
       port: 6514
@@ -240,7 +288,6 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
-      clock_skew_tolerance_seconds: 300
     expected_subscribers: 400
     enabled: false
     config_version: 1

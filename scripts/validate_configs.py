@@ -33,8 +33,46 @@ def load_yaml(path: Path):
         return yaml.safe_load(fh)
 
 
+# Broader prefixes would effectively switch the admission checks off.
+MIN_PREFIX = {"nat_pools": {4: 16, 6: 32}, "subscriber_ranges": {4: 8, 6: 16}}
+
+
+def parse_cidrs(did: str, field: str, values: list[str], errors: list[str]) -> list:
+    nets = []
+    for value in values:
+        try:
+            net = ipaddress.ip_network(value, strict=True)
+        except ValueError:
+            errors.append(f"{did}: admission.{field}: {value!r} is not a valid network (host bits set?)")
+            continue
+        if str(net) != value:
+            errors.append(f"{did}: admission.{field}: {value!r} is not in canonical form ({net})")
+        if net.prefixlen < MIN_PREFIX[field][net.version]:
+            errors.append(f"{did}: admission.{field}: {value} is too broad")
+        nets.append(net)
+    for i, a in enumerate(nets):
+        for b in nets[i + 1 :]:
+            if a.version == b.version and a.overlaps(b):
+                errors.append(f"{did}: admission.{field}: {a} overlaps {b}")
+    return nets
+
+
+def check_nat_pool_overlaps(doc: dict, pools: dict[str, list], errors: list[str]) -> None:
+    groups = {d["device_id"]: d["admission"]["shared_nat_pool_group"] for d in doc["devices"]}
+    ids = list(pools)
+    for i, a in enumerate(ids):
+        for b in ids[i + 1 :]:
+            if groups[a] is not None and groups[a] == groups[b]:
+                continue
+            for net_a in pools[a]:
+                for net_b in pools[b]:
+                    if net_a.version == net_b.version and net_a.overlaps(net_b):
+                        errors.append(f"{a} and {b}: NAT pools {net_a} and {net_b} overlap")
+
+
 def cross_check_devices(doc: dict) -> list[str]:
     errors = []
+    pools: dict[str, list] = {}
     tenant_ids = [t["tenant_id"] for t in doc["tenants"]]
     for dup in {t for t in tenant_ids if tenant_ids.count(t) > 1}:
         errors.append(f"duplicate tenant_id {dup!r}")
@@ -46,6 +84,8 @@ def cross_check_devices(doc: dict) -> list[str]:
     claims: dict[tuple[str, str], str] = {}
     for d in doc["devices"]:
         did = d["device_id"]
+        pools[did] = parse_cidrs(did, "nat_pools", d["admission"]["nat_pools"], errors)
+        parse_cidrs(did, "subscriber_ranges", d["admission"]["subscriber_ranges"], errors)
         if d["tenant_id"] not in tenant_ids:
             errors.append(f"{did}: unknown tenant_id {d['tenant_id']!r}")
         for addr in d["identity"]["source_addresses"]:
@@ -65,6 +105,7 @@ def cross_check_devices(doc: dict) -> list[str]:
     for addr, tenants in by_source.items():
         if len(tenants) > 1:
             errors.append(f"source address {addr} is shared by several tenants {sorted(tenants)} (ADR 0010 forbids)")
+    check_nat_pool_overlaps(doc, pools, errors)
     return errors
 
 
@@ -149,6 +190,26 @@ def self_test() -> int:
             d["tenants"].append({"tenant_id": "tenant-other", "display_name": "x", "enabled": True}),
             d["devices"][1].update(tenant_id="tenant-other"),
             d["devices"][1]["identity"].update(source_addresses=["192.0.2.12"])))),
+        ("devices", "admission missing", mut(devices, lambda d: d["devices"][0].pop("admission"))),
+        ("devices", "admission unknown key", mut(devices, lambda d: d["devices"][0]["admission"].update(foo=1))),
+        ("devices", "enabled without NAT pool", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=[]))),
+        ("devices", "enabled without name", mut(devices, lambda d: d["devices"][0]["identity"].update(reported_name=None))),
+        ("devices", "NAT pool not a CIDR", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["203.0.113.1"]))),
+        ("devices", "NAT pool host bits", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["203.0.113.193/29"]))),
+        ("devices", "NAT pool too broad", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["0.0.0.0/0"]))),
+        ("devices", "NAT pool IPv6 not canonical", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["2001:DB8::/48"]))),
+        ("devices", "NAT pools overlap same device", mut(devices, lambda d: d["devices"][0]["admission"].update(
+            nat_pools=["203.0.113.192/29", "203.0.113.192/30"]))),
+        ("devices", "NAT pools overlap two devices", mut(devices, lambda d: d["devices"][1]["admission"].update(
+            nat_pools=["203.0.113.192/32"]))),
+        ("devices", "overlap with different groups", mut(devices, lambda d: (
+            d["devices"][0]["admission"].update(shared_nat_pool_group="group-a"),
+            d["devices"][1]["admission"].update(nat_pools=["203.0.113.192/32"], shared_nat_pool_group="group-b")))),
+        ("devices", "subscriber range too broad", mut(devices, lambda d: d["devices"][0]["admission"].update(
+            subscriber_ranges=["0.0.0.0/0"]))),
+        ("devices", "skew out of range", mut(devices, lambda d: d["devices"][0]["admission"].update(
+            clock_skew_tolerance_seconds=90000))),
+        ("devices", "EPS threshold zero", mut(devices, lambda d: d["devices"][0]["admission"].update(expected_eps_max=0))),
         ("platform", "acks=1", mut(platform, lambda d: d["kafka"]["producer"].update(acks="1"))),
         ("platform", "auto commit", mut(platform, lambda d: d["kafka"]["consumer"].update(enable_auto_commit=True))),
         ("platform", "window 10 min", mut(platform, lambda d: d["segments"].update(window_minutes=10))),
@@ -182,7 +243,24 @@ def self_test() -> int:
             failed += 1
         print(f"  self-test {kind:8} {name:30} -> {status}")
     print(f"self-test: {len(cases) - failed}/{len(cases)} broken configs rejected")
-    return 1 if failed else 0
+
+    # Valid variants must stay accepted, so the rules cannot pass by rejecting everything.
+    accepted = [
+        ("explicitly shared NAT pool", mut(devices, lambda d: (
+            d["devices"][0]["admission"].update(shared_nat_pool_group="group-a"),
+            d["devices"][1]["admission"].update(nat_pools=["203.0.113.192/32"], shared_nat_pool_group="group-a")))),
+        ("no subscriber ranges", mut(devices, lambda d: d["devices"][0]["admission"].update(subscriber_ranges=[]))),
+        ("IPv6 NAT pool", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["2001:db8:1::/48"]))),
+        ("no EPS threshold", mut(devices, lambda d: d["devices"][0]["admission"].update(expected_eps_max=None))),
+    ]
+    wrongly_rejected = 0
+    for name, doc in accepted:
+        errs = validate(doc, schemas["devices"], "devices")
+        if errs:
+            wrongly_rejected += 1
+        print(f"  self-test devices  {name:30} -> {'REJECTED (BUG): ' + errs[0] if errs else 'accepted'}")
+    print(f"self-test: {len(accepted) - wrongly_rejected}/{len(accepted)} valid variants accepted")
+    return 1 if failed or wrongly_rejected else 0
 
 
 def main() -> int:

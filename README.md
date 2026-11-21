@@ -63,7 +63,7 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `docs/schema/canonical-v1.md` | Human-readable schema: every field, rule and example |
 | `docs/architecture/`, `docs/threat-model/` | Architecture overview, STRIDE threat model |
 | `docs/capacity-plan.md`, `docs/open-questions.md`, `docs/phase-plan.md` | Planning |
-| `docs/spec/` | Specification, phase prompts, MikroTik and vendor log formats (anonymized copies) |
+| `docs/spec/` | Specification, phase prompts, MikroTik and vendor log formats, source admission policy (anonymized copies) |
 | `docs/dev-setup.md` | Dev environment setup and pinned tool versions |
 
 ## Running checks

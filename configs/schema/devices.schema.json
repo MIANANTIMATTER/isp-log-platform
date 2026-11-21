@@ -37,6 +37,7 @@
       "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$"
     },
     "ipv6": { "type": "string", "pattern": "^[0-9a-f:]+$", "minLength": 2, "maxLength": 39 },
+    "cidr": { "type": "string", "pattern": "^[0-9A-Fa-f:.]+/[0-9]{1,3}$", "maxLength": 43 },
     "semver": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
     "iana_timezone": { "type": "string", "pattern": "^(UTC|[A-Z][A-Za-z_]+(/[A-Z][A-Za-z0-9_+-]+){1,2})$" },
     "device": {
@@ -44,7 +45,7 @@
       "additionalProperties": false,
       "required": [
         "device_id", "tenant_id", "hostname", "display_name", "vendor", "model", "firmware",
-        "parser", "identity", "transport", "timestamp_policy", "expected_subscribers", "enabled",
+        "parser", "identity", "admission", "transport", "timestamp_policy", "expected_subscribers", "enabled",
         "config_version"
       ],
       "properties": {
@@ -84,6 +85,33 @@
             "reported_name": { "$ref": "#/definitions/nullable_hostname" }
           }
         },
+        "admission": {
+          "description": "Source admission settings (docs/spec/SOURCE_ADMISSION_POLICY.md, ADR 0010).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["nat_pools", "subscriber_ranges", "clock_skew_tolerance_seconds", "expected_eps_max", "shared_nat_pool_group"],
+          "properties": {
+            "nat_pools": {
+              "description": "Public addresses this router may translate to. A NAT IP outside them is quarantined.",
+              "type": "array", "uniqueItems": true, "maxItems": 256,
+              "items": { "$ref": "#/definitions/cidr" }
+            },
+            "subscriber_ranges": {
+              "description": "Optional. A source IP outside these ranges is kept and flagged.",
+              "type": "array", "uniqueItems": true, "maxItems": 256,
+              "items": { "$ref": "#/definitions/cidr" }
+            },
+            "clock_skew_tolerance_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+            "expected_eps_max": {
+              "description": "Alert threshold only. Traffic is never dropped because of rate.",
+              "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }]
+            },
+            "shared_nat_pool_group": {
+              "description": "Devices with the same non-null group may have overlapping NAT pools.",
+              "anyOf": [{ "$ref": "#/definitions/id" }, { "type": "null" }]
+            }
+          }
+        },
         "transport": {
           "type": "object",
           "additionalProperties": false,
@@ -96,13 +124,12 @@
         "timestamp_policy": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["format", "timezone", "on_missing_timezone", "year_source", "clock_skew_tolerance_seconds"],
+          "required": ["format", "timezone", "on_missing_timezone", "year_source"],
           "properties": {
             "format": { "enum": ["rfc3164", "rfc5424", "unknown"] },
             "timezone": { "anyOf": [{ "$ref": "#/definitions/iana_timezone" }, { "type": "null" }] },
             "on_missing_timezone": { "enum": ["use_device_timezone", "quarantine"] },
-            "year_source": { "enum": ["receive_time"] },
-            "clock_skew_tolerance_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 }
+            "year_source": { "enum": ["receive_time"] }
           },
           "if": { "properties": { "on_missing_timezone": { "const": "use_device_timezone" } } },
           "then": { "properties": { "timezone": { "$ref": "#/definitions/iana_timezone" } } }
@@ -115,7 +142,8 @@
       "then": {
         "properties": {
           "parser": { "type": "object" },
-          "identity": { "properties": { "reported_name": { "$ref": "#/definitions/hostname" } } }
+          "identity": { "properties": { "reported_name": { "$ref": "#/definitions/hostname" } } },
+          "admission": { "properties": { "nat_pools": { "minItems": 1 } } }
         }
       }
     }

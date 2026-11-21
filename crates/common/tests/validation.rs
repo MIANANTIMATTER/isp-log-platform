@@ -582,8 +582,27 @@ fn quarantine_rules() {
     unknown.vendor = Vendor::Unspecified as i32;
     assert_eq!(validate_quarantine(&unknown, &limits), Ok(()));
     let mut no_envelope = unknown.clone();
+    no_envelope.reason = QuarantineReason::InvalidEnvelope as i32;
     no_envelope.source_address.clear();
     assert_eq!(validate_quarantine(&no_envelope, &limits), Ok(()));
+
+    // Admission reasons that keep the resolved device (ADR 0010).
+    for reason in [
+        QuarantineReason::NatPoolMismatch,
+        QuarantineReason::ClockSkew,
+    ] {
+        let mut q = base.clone();
+        q.reason = reason as i32;
+        assert_eq!(validate_quarantine(&q, &limits), Ok(()), "{reason:?}");
+    }
+    let mut disabled = base.clone();
+    disabled.reason = QuarantineReason::DeviceDisabled as i32;
+    disabled.parser_id.clear();
+    disabled.parser_version.clear();
+    assert_eq!(validate_quarantine(&disabled, &limits), Ok(()));
+    let mut invalid_field = base.clone();
+    invalid_field.reason = QuarantineReason::InvalidField as i32;
+    assert_eq!(validate_quarantine(&invalid_field, &limits), Ok(()));
 
     let check = |q: QuarantineRecord, want: (&str, Rule)| {
         let got = validate_quarantine(&q, &limits).expect_err("must be rejected");
@@ -640,6 +659,30 @@ fn quarantine_rules() {
         m(|q| q.tenant_id = "tenant-example".into(), &unknown),
         ("tenant_id", Rule::MustBeAbsent),
     );
+
+    check(
+        m(|q| q.source_address.clear(), &unknown),
+        ("source_address", Rule::Required),
+    );
+    check(
+        m(|q| q.tenant_id = "tenant-example".into(), &no_envelope),
+        ("tenant_id", Rule::MustBeAbsent),
+    );
+    for reason in [
+        QuarantineReason::DeviceDisabled,
+        QuarantineReason::NatPoolMismatch,
+        QuarantineReason::ClockSkew,
+    ] {
+        let mut q = base.clone();
+        q.reason = reason as i32;
+        q.device_id.clear();
+        q.parser_id.clear();
+        q.parser_version.clear();
+        check(q, ("device_id", Rule::Required));
+    }
+    let mut half_parser = disabled.clone();
+    half_parser.parser_id = "mikrotik-firewall-nat".into();
+    check(half_parser, ("parser_id", Rule::Inconsistent));
 
     let large = quarantine(TOO_LARGE);
     check(
@@ -742,6 +785,9 @@ fn violations_are_bounded_and_map_to_quarantine_reasons() {
         Rule::Inconsistent.quarantine_reason(),
         QuarantineReason::MalformedSyntax
     );
+    for rule in [Rule::OutOfRange, Rule::InvalidEnum, Rule::InvalidFormat] {
+        assert_eq!(rule.quarantine_reason(), QuarantineReason::InvalidField);
+    }
 }
 
 /// Corrupted wire bytes must never make decoding or validation panic.

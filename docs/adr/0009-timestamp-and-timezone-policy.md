@@ -29,7 +29,9 @@ time they are anchored to. Spec 5.4 requires quarantining ambiguous timestamps r
 5. **Invalid values** (e.g. `Nov 31 25:61:00`) -> `INVALID_TIMESTAMP`.
 6. **Skew:** if `event_time_utc` is later than `receive_time_utc` by more than the device's
    `clock_skew_tolerance_seconds` (default 300), flag `EVENT_TIME_IN_FUTURE`. If it is earlier by
-   more than `ingest.allowed_lateness_seconds`, flag `LATE_ARRIVAL` (ADR 0011). Flags never drop.
+   more than `ingest.allowed_lateness_seconds`, flag `LATE_ARRIVAL` (ADR 0011). The parser only
+   sets these flags. **From step 1.6 the admission stage applies the owner's clock rule** (ADR 0010
+   rule 9): records outside the allowed skew and late window are quarantined as `CLOCK_SKEW`.
 7. **Precision:** stored at second precision when the source has seconds only; sub-second precision
    is kept when the source provides it.
 8. **Long-term:** configure routers/collector to emit RFC 5424 with full date and offset, and keep

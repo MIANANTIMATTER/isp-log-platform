@@ -102,7 +102,12 @@ impl Rule {
             Self::InvalidPort => QuarantineReason::InvalidPort,
             Self::InvalidTimestamp => QuarantineReason::InvalidTimestamp,
             Self::TooLong => QuarantineReason::FieldTooLong,
-            _ => QuarantineReason::MalformedSyntax,
+            Self::OutOfRange | Self::InvalidEnum | Self::InvalidFormat => {
+                QuarantineReason::InvalidField
+            }
+            Self::Required | Self::MustBeAbsent | Self::Inconsistent => {
+                QuarantineReason::MalformedSyntax
+            }
         }
     }
 }
@@ -672,8 +677,7 @@ pub fn validate_quarantine(
     check_ident(&mut r, "collector_id", &q.collector_id);
 
     let reason = required_enum(&mut r, "reason", q.reason, QuarantineReason::Unspecified);
-    let unknown_device = reason == Some(QuarantineReason::UnknownDevice);
-    check_quarantine_identity(&mut r, q, unknown_device);
+    check_quarantine_identity(&mut r, q, reason);
 
     if q.reason_detail.len() > MAX_REASON_DETAIL_BYTES {
         r.add("reason_detail", Rule::TooLong);
@@ -685,8 +689,16 @@ pub fn validate_quarantine(
     r.finish()
 }
 
-fn check_quarantine_identity(r: &mut Report, q: &QuarantineRecord, unknown_device: bool) {
-    if unknown_device {
+fn check_quarantine_identity(
+    r: &mut Report,
+    q: &QuarantineRecord,
+    reason: Option<QuarantineReason>,
+) {
+    use QuarantineReason as R;
+
+    // These two are rejected before any tenant or device can be trusted (ADR 0010).
+    let unresolved = matches!(reason, Some(R::UnknownDevice | R::InvalidEnvelope));
+    if unresolved {
         for (field, value) in [
             ("tenant_id", &q.tenant_id),
             ("device_id", &q.device_id),
@@ -701,19 +713,30 @@ fn check_quarantine_identity(r: &mut Report, q: &QuarantineRecord, unknown_devic
     } else {
         check_ident(r, "tenant_id", &q.tenant_id);
         required_enum(r, "vendor", q.vendor, Vendor::Unspecified);
-        if q.source_address.is_empty() {
+    }
+
+    // Only a broken envelope may have no usable source address.
+    if q.source_address.is_empty() {
+        if reason != Some(R::InvalidEnvelope) {
             r.add("source_address", Rule::Required);
         }
-    }
-    if !q.source_address.is_empty() && canonical_ip(&q.source_address).is_none() {
+    } else if canonical_ip(&q.source_address).is_none() {
         r.add("source_address", Rule::InvalidIp);
     }
 
-    // The device and its parser are known together, or not at all.
-    if q.device_id.is_empty() != q.parser_id.is_empty()
-        || q.parser_id.is_empty() != q.parser_version.is_empty()
-    {
+    let device_required = matches!(
+        reason,
+        Some(R::DeviceDisabled | R::NatPoolMismatch | R::ClockSkew)
+    );
+    if device_required && q.device_id.is_empty() {
+        r.add("device_id", Rule::Required);
+    }
+    // A disabled placeholder device may have no parser assigned yet.
+    if reason != Some(R::DeviceDisabled) && q.device_id.is_empty() != q.parser_id.is_empty() {
         r.add("device_id", Rule::Inconsistent);
+    }
+    if q.parser_id.is_empty() != q.parser_version.is_empty() {
+        r.add("parser_id", Rule::Inconsistent);
     }
     if !q.device_id.is_empty() {
         check_ident(r, "device_id", &q.device_id);

@@ -208,6 +208,23 @@ def main() -> int:
         if fid.startswith("malformed/") and exp["events"]:
             errors.append(f"{fid}: malformed fixtures must not produce events")
 
+    # Golden NAT events must be admissible under the example inventory's NAT pools (ADR 0010).
+    inventory = yaml.safe_load((ROOT / manifest["devices"]).read_text(encoding="utf-8"))
+    pools = {
+        d["device_id"]: [ipaddress.ip_network(n) for n in d["admission"]["nat_pools"]]
+        for d in inventory["devices"]
+    }
+    for f in fixtures:
+        path = FX / f["expected"]
+        if not path.is_file():
+            continue
+        for ev in json.loads(path.read_text(encoding="utf-8")).get("events", []):
+            device, public = ev.get("device_id"), ev.get("public_ip")
+            if device not in pools:
+                errors.append(f"{f['id']}: event device {device!r} is not in the inventory")
+            elif public and not any(ipaddress.ip_address(public) in n for n in pools[device]):
+                errors.append(f"{f['id']}: NAT IP {public} is outside the NAT pools of {device}")
+
     # 3. coverage
     missing_listed = {m["case"]: m.get("reason", "") for m in manifest.get("missing", [])}
     for case in sorted(REQUIRED_CASES):

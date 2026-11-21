@@ -25,7 +25,7 @@ credentials and keys, device inventory.
 
 | # | Area | STRIDE | Threat | Control (spec / ADR) | Residual risk / status |
 |---|---|---|---|---|---|
-| T1 | Device ingress | S | UDP source address spoofing injects fake NAT records attributed to a real router | Firewall allowlist of device sources and ports; separate ingress zone; anti-spoofing (uRPF) at the network edge; prefer TCP/TLS, mTLS where supported (10.1); counters per device | **UDP cannot be authenticated.** Documented residual risk while RouterOS logging is UDP (D-03) |
+| T1 | Device ingress | S | UDP source address spoofing injects fake NAT records attributed to a real router | Layered source admission (firewall and rsyslog allowlists, IP + router name, NAT-pool check; `SOURCE_ADMISSION_POLICY.md`); separate ingress zone; anti-spoofing (uRPF) at the network edge; prefer TCP/TLS, mTLS where supported (10.1); counters per device | **UDP cannot be authenticated.** Documented residual risk while RouterOS logging is UDP (D-03) |
 | T2 | Device ingress | S | A router claims another router's name in its syslog tag | Device = (source, reported name) from inventory; all devices behind a source share one tenant; mismatch -> quarantine (ADR 0010) | Only possible between devices sharing one source address, and only within one tenant |
 | T3 | Device ingress | D | Oversized messages / floods exhaust memory | `ingest.max_message_bytes`; bounded receive buffers; rate counters per source; back-pressure; quarantine payload cap (10.3) | Floods can still cause collector-side drops of UDP; they are counted and alerted |
 | T4 | Parser | D | Parser DoS: pathological input, catastrophic regex backtracking, huge allocations | Token parser (no backtracking regex), bounded field lengths, fuzz + property tests, per-record time/alloc limits (5.4, 10.3) | Fuzzing is a Phase 1 acceptance test |
@@ -61,6 +61,8 @@ credentials and keys, device inventory.
 | T29 | Shared host | D | The platform starves rsyslog or fills the archive disk, damaging the current evidence store | Separate volumes or quotas, systemd `MemoryMax`/`CPUQuota`, disk alerts, simple rollback (ADR 0014) | Must be proven under load in the pilot |
 | T30 | Shared host | E/I | One compromised service reaches every data store, because zones are not physically separate (spec 10.1) | Per-service accounts, systemd sandboxing, SELinux enforcing, `ReadWritePaths`, management-network-only UI | Larger blast radius than multi-server; accepted risk |
 | T31 | Availability | D | Server, power or RAID failure stops collection and search | UPS, RAID, hardware alerts, off-server backups, tested restores (ADR 0014) | **No HA**; UDP logs during an outage are lost |
+| T32 | CGNAT integrity | S/T | A forged or misconfigured record claims a public NAT IP the router does not own, producing a wrong subscriber in a lookup answer | NAT-pool admission check: quarantine `NAT_POOL_MISMATCH`, alert on any mismatch; such records are never searchable (ADR 0010) | A spoofer that also knows the router's name and pool can still pass over UDP (T1) |
+| T33 | Admission rollout | D | An incomplete allowlist silently cuts off real routers | Discover, monitor, enforce in the platform, then L1/L2 last with owner approval and rollback; silent-device alerts (ADR 0010 rule 10) | Requires a complete inventory (D-25) |
 
 ## Open security questions
 

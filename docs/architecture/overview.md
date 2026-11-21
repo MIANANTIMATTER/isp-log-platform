@@ -68,6 +68,14 @@ Data plane, storage, query/control plane and UI remain separate services (spec 1
 - Every event, segment path, catalog row, export and audit record carries `tenant_id`; the API
   resolves the tenant from the authenticated user, never from request parameters alone.
 
+## Source admission (owner requirement)
+
+A line becomes searchable only if every layer passes: **L1** firewall and **L2** rsyslog allowlists,
+then **L3** identity, **L4** assigned-parser format and **L5** content checks. The key L5 check is
+that the NAT IP belongs to that router's configured pools. L1/L2 failures are blocked and counted;
+L3-L5 failures are quarantined with a reason and never deleted. See
+[`SOURCE_ADMISSION_POLICY.md`](../spec/SOURCE_ADMISSION_POLICY.md) and ADR 0010.
+
 ## Failure model (spec 11.3)
 
 | Failure | Required behaviour | Mechanism |
