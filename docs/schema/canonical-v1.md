@@ -7,6 +7,9 @@
 - **Executable examples:** `tests/fixtures/**/*.expected.json` (proto3 JSON, proto field names).
   `cargo test` loads every one of them strictly and checks the rules in this document.
 
+> **Pending extension:** per-session and port-block events, the BNG vendor and `UNKNOWN_DEVICE` are
+> proposed in ADR 0016 and implemented in Phase 1 step 1.1.
+
 ## 1. Records
 
 | Message | Produced when | Count rule |
@@ -26,7 +29,7 @@ Proto3 cannot express "required"; the rule is enforced by the parser and by `cra
 | Field | Type | Req | Absent allowed | Validation | Example |
 |---|---|---|---|---|---|
 | `tenant_id` | string | yes | no | inventory tenant id `^[a-z][a-z0-9-]{1,62}$`; from trusted source only (ADR 0010) | `tenant-example` |
-| `event_id` | string | yes | no | `= ingest_ref.stream + "@" + ingest_ref.position`; unique; never a payload hash (ADR 0008) | `kafka:raw.syslog.v1/3@1844674` |
+| `event_id` | string | yes | no | `= ingest_ref.stream + "@" + ingest_ref.position`; unique; never a payload hash (ADR 0008) | `kafka:raw.syslog:<topic-id>/3@1844674` |
 | `schema_version` | uint32 | yes | no | `= 1` | `1` |
 
 ### Time
@@ -119,7 +122,7 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 |---|---|---|---|---|---|
 | `raw_message` | string | yes | no | the full original record, byte-for-byte | `Nov 19 00:20:00 EXAMPLE-BRAS-R2 ...` |
 | `raw_archive_ref` | string | no | yes | durable pointer to raw evidence when `raw_message` is not the evidence | |
-| `ingest_ref` | `IngestRef` | yes | no | `stream` + `position` (section 4) | `{stream: "kafka:raw.syslog.v1/3", position: "1844674"}` |
+| `ingest_ref` | `IngestRef` | yes | no | `stream` + `position` (section 4) | `{stream: "kafka:raw.syslog:<topic-id>/3", position: "1844674"}` |
 
 ### Quality
 
@@ -164,7 +167,7 @@ conversion is lossless and done in exactly one place (the segment writer).
 
 | Ingest path | `stream` | `position` |
 |---|---|---|
-| Kafka | `kafka:<topic>/<partition>` | offset |
+| Kafka | `kafka:<topic>:<topic-incarnation>/<partition>` | offset |
 | File archive import | `file:<archive path>` | byte offset of the line start |
 | Test fixtures | `fixture:<path under tests/fixtures>` | byte offset of the line start |
 

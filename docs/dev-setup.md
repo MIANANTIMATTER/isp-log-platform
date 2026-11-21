@@ -180,6 +180,23 @@ The key, the overrides file and `mapping.json` contain or reveal real values: ne
 (`.gitignore` blocks the usual names). `make check-fixtures` runs an IPv4 + IPv6 PII guard over
 committed files.
 
+## Docker (dev Kafka and PostgreSQL, ADR 0015)
+
+Docker Desktop on Windows with WSL integration enabled for the `Ubuntu` distro.
+
+| Component | Version / pin |
+|---|---|
+| Docker client and engine | 29.6.2 |
+| Docker Compose | 5.3.1 |
+| Kafka image | `apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7` |
+| PostgreSQL image | `postgres:18.7@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a` |
+
+Setup: in Docker Desktop, open **Settings -> Resources -> WSL Integration** and enable `Ubuntu`, then
+open a **new** terminal or reload the VS Code window so your shell gets the `docker` group. Check
+with `docker version`. Docker Desktop does not auto-start here, so start it before integration
+tests. The Compose file arrives in the Phase 1 step that first needs it; `make check` does not need
+Docker.
+
 ## CI
 
 `.github/workflows/ci.yml` installs the same pinned versions (Rust from `rust-toolchain.toml`,

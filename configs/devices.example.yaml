@@ -16,8 +16,12 @@
 #     (DEVICE_IDENTITY_MISMATCH). Unknown source addresses are rejected by the collector allowlist.
 #
 # Topology (spec 2.2 example): 1 tenant, 4 routers with about 400 subscribers each. The four
-# MikroTik routers below mirror the anonymized real sample. Cisco and Huawei entries are listed but
-# DISABLED: no parser exists until real samples are collected (docs/open-questions.md).
+# MikroTik routers below mirror the anonymized real sample. BNG, Cisco and Huawei entries are listed
+# but DISABLED: no parser exists until real samples are collected (docs/open-questions.md).
+#
+# Live input arrives through the existing rsyslog on this host. source_addresses are the router
+# addresses rsyslog reports as fromhost-ip, never the local forward's 127.0.0.1 (ADR 0010).
+# Copy to configs/devices.yaml for a real deployment; that file is git-ignored.
 
 config_version: 1
 
@@ -165,7 +169,32 @@ devices:
     config_version: 1
 
   # Placeholders for the mixed-vendor topology. Disabled until real anonymized samples exist and a
-  # parser adapter is written (spec 15, Phase 3). Do NOT invent Cisco/Huawei log syntax.
+  # parser adapter is written (spec 15, Phase 3). Do NOT invent BNG/Cisco/Huawei log syntax.
+  - device_id: dev-bng-01
+    tenant_id: tenant-example
+    hostname: EXAMPLE-BNG-01
+    display_name: BNG (placeholder, platform to be confirmed)
+    vendor: bng
+    model: null
+    firmware: null
+    parser: null
+    identity:
+      source_addresses: [192.0.2.23]
+      tls_identity: null
+      reported_name: null
+    transport:
+      protocol: udp                 # pending D-03
+      port: 514
+    timestamp_policy:
+      format: unknown
+      timezone: null
+      on_missing_timezone: quarantine
+      year_source: receive_time
+      clock_skew_tolerance_seconds: 300
+    expected_subscribers: 400
+    enabled: false
+    config_version: 1
+
   - device_id: dev-cisco-01
     tenant_id: tenant-example
     hostname: EXAMPLE-CISCO-01

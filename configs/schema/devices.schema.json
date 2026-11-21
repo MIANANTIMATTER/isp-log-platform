@@ -52,7 +52,7 @@
         "tenant_id": { "$ref": "#/definitions/id" },
         "hostname": { "$ref": "#/definitions/hostname" },
         "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "vendor": { "enum": ["mikrotik", "cisco", "huawei", "other"] },
+        "vendor": { "enum": ["mikrotik", "bng", "cisco", "huawei", "other"] },
         "model": { "type": ["string", "null"], "maxLength": 64 },
         "firmware": { "type": ["string", "null"], "maxLength": 64 },
         "parser": {

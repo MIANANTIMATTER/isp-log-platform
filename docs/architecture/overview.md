@@ -3,26 +3,27 @@
 Source: spec sections 3, 4, 6, 7 and 11. Decisions: `docs/adr/`. Status: Phase 0 (design only;
 nothing below is deployed yet).
 
-## Data flow
+## Data flow (single Rocky Linux 9 server, ADR 0014)
 
 ```
- ROUTERS (MikroTik first; Cisco, Huawei later)          one parser adapter per vendor/format
-   | syslog: TCP/TLS preferred, UDP only where required (RouterOS: see D-03)
+ ROUTERS (MikroTik first; BNG, Cisco, Huawei later)     one parser adapter per vendor/format
+   | text syslog to :514 (allowlisted router addresses; transport per router: D-03)
    v
- COLLECTOR (Vector evaluated; rsyslog/syslog-ng alternatives)
-   | - allowlist: only inventory source addresses / certificates
-   | - attaches trusted context: source_address, collector_id, receive_time_utc
-   | - never blocks on disk/DB; bounded buffer; counts received/accepted/rejected
+ RSYSLOG (existing) ---------------------------> <log-archive>/YYYY/MM/DD/HH/MM.log
+   | forwarded copy, own bounded disk-assisted       current evidence store; never blocked
+   | queue; carries fromhost-ip + receive time
    v
- KAFKA  raw.syslog.v1   (acks=all, RF 3, min.insync 2, idempotent producer; ADR 0003)
-   |                        \__ raw records retained for replay (and raw archive)
+ VECTOR on 127.0.0.1:5514 (restricted to the rsyslog account)
+   | attaches collector_id and the trusted envelope; bounded disk buffer
    v
- RUST PARSER WORKERS
-   | resolve device from (source, reported name) -> tenant, vendor, parser   (ADR 0010)
+ KAFKA raw.syslog   (single KRaft node, loopback, acks=all, idempotent producer; ADR 0003)
+   v
+ RUST INGEST WORKERS
+   | resolve device from (fromhost-ip, reported router name) -> tenant, vendor, parser (ADR 0010)
    | syslog envelope -> timestamp policy (ADR 0009) -> vendor adapter -> validation
-   |-----------------------------------------------> QuarantineRecord -> quarantine.v1
+   |-----------------------------------------------> QuarantineRecord -> quarantine.events
    v                                                 (original bytes + reason, never dropped)
- KAFKA  canonical.v1    (CanonicalEvent, Protobuf; ADR 0004)
+ KAFKA normalized.events   (CanonicalEvent, Protobuf; ADR 0004)
    v
  RUST SEGMENT WRITERS
    | event-time window (1/5/15 min) + size rotation (ADR 0007), late segments (ADR 0011)
@@ -34,28 +35,34 @@ nothing below is deployed yet).
    v
  GO API (auth, tenant isolation, validation, limits, audit, bounded CSV export) -> WEB UI
 
+ RECOVERY: forward drops or lost Kafka data are detected by reconciliation against the archive
+           and backfilled from it (steps 1.8, 1.10)
  OPERATIONS: Prometheus metrics (Phase 1) | Grafana dashboards + alerts (Phase 2)
              OpenTelemetry traces | structured JSON logs | systemd + Ansible
 ```
+
+The multi-server layout in `docs/deployment/production-plan.md` is the future scale-out path.
 
 ## Components
 
 | Component | Responsibility | Scales by | State |
 |---|---|---|---|
-| Collector | Receive syslog, allowlist, attach trusted context, produce to Kafka | more collectors behind per-device routing | stateless (bounded buffer) |
-| Kafka | Durable decoupling, burst absorption, replay | brokers / partitions | replicated log |
+| rsyslog (existing) | Receive syslog on :514, write the archive, forward a copy | not scaled by this platform | archive files, bounded forward queue |
+| Collector (Vector) | Receive the local forward, attach the envelope, produce to Kafka | more collectors in the multi-node path | bounded disk buffer |
+| Kafka | Durable decoupling, burst absorption, replay | partitions now; brokers in the multi-node path | single-copy log (ADR 0014) |
 | Parser workers | Device resolution, envelope + timestamp, vendor adapters, validation, quarantine | consumer-group members | stateless (offsets in Kafka) |
 | Segment writers | Windowing, sorting, Parquet/Zstd, checksums, publication, index | writer shards | in-progress files, catalog |
 | Catalog (PostgreSQL) | Segments, devices, parsers, users, audit, exports, retention jobs | vertical + replicas | authoritative metadata |
 | Query engine | Pruned, selective reads; exact filters | instances | stateless |
 | Go API / UI | AuthN/Z, tenant enforcement, search, export lifecycle, audit | instances | sessions, export jobs |
 
-Data plane, storage, query/control plane and UI scale independently (spec 1.2).
+Data plane, storage, query/control plane and UI remain separate services (spec 1.2). On one host they share hardware, so systemd limits protect rsyslog and ingestion.
 
 ## Tenancy (ADR 0010)
 
-- The tenant comes **only** from the transport source (address or certificate) in device inventory.
-  All devices behind one source address belong to one tenant.
+- The tenant comes **only** from the transport source in device inventory. On the live path that is
+  rsyslog's `fromhost-ip`, never Vector's `127.0.0.1` peer. All devices behind one source address
+  belong to one tenant. Unknown senders are quarantined as `UNKNOWN_DEVICE`.
 - The device comes from `(source address, reported router name)`; a mismatch is quarantined, not
   guessed.
 - Every event, segment path, catalog row, export and audit record carries `tenant_id`; the API
@@ -65,8 +72,9 @@ Data plane, storage, query/control plane and UI scale independently (spec 1.2).
 
 | Failure | Required behaviour | Mechanism |
 |---|---|---|
-| Collector restart/loss | Reconnect; gaps visible | TCP senders retry; per-device counters; UDP loss acknowledged as residual risk |
-| Kafka broker loss | No acknowledged data lost | RF 3, min ISR 2, acks=all, no unclean election |
+| Collector restart/loss | rsyslog keeps writing files; gaps visible | Forward queue, per-device counters, reconciliation and backfill from the archive |
+| Forward queue full | File writing continues; the forward drops | Drops counted and alerted, then backfilled from the archive |
+| Kafka restart/loss | Clean restart loses nothing; power or disk loss can lose acknowledged records | One copy (accepted risk, ADR 0014), RAID, flush policy, reconciliation and backfill from the archive |
 | Parser crash | Replay, no silent offset advance | Offsets committed only after output is durable |
 | Writer crash mid-file | Partial file never searchable | In-progress dir, rename after validation, catalog commit last, restart reconciliation |
 | Disk full | Back-pressure + alert, no RAM growth | `min_free_space_percent`, bounded queues |
@@ -82,8 +90,9 @@ up. Identity is per delivery (ADR 0008), so counts can be reconciled exactly.
 ## Phase 1 input (D-12)
 
 Phase 1 is built and tested on **log files** in the rsyslog archive format, replayed through the
-same parser path (`file:<path>@<byte offset>` ingest refs, ADR 0008). The live collector is
-connected and tested only after the rest of the system is complete.
+same parser path (`file:<path>@<byte offset>` ingest refs, ADR 0008). The rsyslog forward is written
+and tested locally in step 1.8, but applied to the real server only after the pilot passes, and
+then in shadow mode.
 
 ## What exists today (Phase 0)
 

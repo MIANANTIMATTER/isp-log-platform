@@ -1,7 +1,8 @@
 # ADR 0010: Tenancy and device identity from trusted identity only
 
 - **Status:** Proposed. D-11 answered 2026-11-20: the header hostname is a name the ISP assigns
-  itself and is not needed; the router name in the tag is what identifies the router.
+  itself and is not needed; the router name in the tag is what identifies the router. Revised
+  2026-11-21 for the rsyslog -> Vector path (ADR 0014).
 - **Date:** 2026-11-20
 
 ## Context
@@ -18,8 +19,10 @@ the design keeps the `(source, router name)` pair.
 ## Decision
 
 1. **Tenant** is resolved from the **transport source only**: the source address (or mTLS
-   certificate identity) must be in the device inventory. Unknown sources are rejected at the
-   collector allowlist and counted.
+   certificate identity) must be in the device inventory. The host firewall allows only router
+   addresses on :514. A sender that still reaches the pipeline but is not in inventory is
+   **quarantined** as `UNKNOWN_DEVICE` (ADR 0016) with an empty `tenant_id`, stored under
+   `quarantine/tenant=_unassigned/` and visible to platform administrators only. Never guessed.
 2. **All devices behind the same source address belong to the same tenant** (enforced by
    `scripts/validate_configs.py`). This makes the tenant trustworthy even when the router name is a
    payload claim.
@@ -41,6 +44,12 @@ the design keeps the `(source, router name)` pair.
    for the resolved device. This is only safe because the archive is written by the ISP's own
    log server; files of unknown origin must not be ingested this way.
 
+8. **Live input through the local rsyslog forward (ADR 0014).** Vector sees every connection as
+   `127.0.0.1`, so its peer address **must not** be used as the source. The rsyslog forward template
+   carries rsyslog's own `fromhost-ip` and receive time in a fixed envelope, and that value becomes
+   `source_address`. This is trusted only because port 5514 is loopback-only and restricted to the
+   rsyslog service account (step 1.8). A forwarded record without a valid envelope is quarantined.
+
 ## Alternatives
 
 - **Trust `tenant_id` or hostname from the payload.** Rejected by the spec.
@@ -55,5 +64,7 @@ the design keeps the `(source, router name)` pair.
 - A device that shares a source address with others could mislabel them **within its own tenant**,
   but cannot cross tenants. With one device per source address this risk disappears.
   This residual risk is listed in the threat model.
+- Any process able to write to port 5514 could forge a source address, so that restriction is a
+  security requirement (threat T27).
 - Inventory must list the reported name for each router; renaming a router without updating
   inventory sends its records to quarantine (visible, not lost).

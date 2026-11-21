@@ -1,14 +1,19 @@
 # Platform configuration - EXAMPLE ONLY.
 #
+# Models the owner's production target: ONE Rocky Linux 9 server (ADR 0014), with Kafka and
+# PostgreSQL on loopback. The disk layout follows docs/deployment/single-server-plan.md section 3.
+#
 # No secrets in this file, ever: credentials are referenced by *_file paths (root-owned, 0600) or
-# environment variable names, never inline. Hostnames use the reserved .invalid TLD.
+# environment variable names, never inline. Copy to configs/platform.yaml for a real deployment;
+# that file is git-ignored.
 #
 # Validated by configs/schema/platform.schema.json (`make validate-configs`).
 # Values marked "benchmark" are starting points to be tuned with measurements (spec 13), not
 # guarantees. Values marked "pending" wait for a decision in docs/open-questions.md.
 
 config_version: 1
-environment: development           # development | staging | production
+environment: production            # development | staging | production
+deployment: single_host            # single_host (ADR 0014) | multi_node (future scale-out)
 
 ingest:
   collector_id: collector-dev-01
@@ -26,23 +31,18 @@ queues:                            # every queue is bounded (spec 1.2)
 
 kafka:                             # ADR 0003
   bootstrap_servers:
-    - kafka-1.example.invalid:9093
-    - kafka-2.example.invalid:9093
-    - kafka-3.example.invalid:9093
+    - 127.0.0.1:9092               # single KRaft node, loopback only
   security:
-    protocol: ssl                  # ssl | sasl_ssl | plaintext (plaintext: development only)
-    ca_file: /etc/isp-log/tls/ca.pem
-    cert_file: /etc/isp-log/tls/client.pem
-    key_file: /etc/isp-log/tls/client.key
+    protocol: plaintext            # ssl | sasl_ssl | plaintext (plaintext: loopback only)
   topics:
-    raw: raw.syslog.v1
-    canonical: canonical.v1
-    quarantine: quarantine.v1
+    raw: raw.syslog
+    normalized: normalized.events
+    quarantine: quarantine.events
   partitions: 12                   # benchmark; key = device_id (see ADR 0003)
-  replication_factor: 3
-  min_insync_replicas: 2
+  replication_factor: 1            # one copy on one host: accepted risk, ADR 0014
+  min_insync_replicas: 1
   unclean_leader_election: false
-  retention_hours: 72              # outage/backlog absorption; size per capacity plan
+  retention_hours: 24              # size for the real Kafka volume (capacity plan section 4)
   producer:
     acks: all
     enable_idempotence: true
@@ -69,20 +69,21 @@ retention:                         # pending D-04 / D-08: 90 days is a planning 
   raw_archive_days: 90
   quarantine_days: 90
   audit_days: 365
-  kafka_hours: 72
+  kafka_hours: 24                  # must equal kafka.retention_hours
 
 storage:
-  data_root: /srv/isp-log/data           # normalized Parquet + sidecar indexes
-  inprogress_dir: /srv/isp-log/data/.inprogress   # MUST be on the same filesystem as data_root
-  raw_root: /srv/isp-log/raw
-  quarantine_root: /srv/isp-log/quarantine
+  data_root: /data/parquet               # normalized Parquet + sidecar indexes
+  inprogress_dir: /data/parquet/.inprogress   # MUST be on the same filesystem as data_root
+  raw_root: /data/raw
+  quarantine_root: /data/quarantine
+  # All of these must be on different volumes from the existing rsyslog archive (ADR 0014).
   min_free_space_percent: 15       # below this: backpressure + alert, never RAM growth
 
 catalog:                           # ADR 0006: metadata only
-  host: catalog.example.invalid
+  host: 127.0.0.1
   port: 5432
   database: isp_log_catalog
   user: isp_log_writer
   password_file: /etc/isp-log/secrets/catalog-password   # file contents never in git
-  sslmode: verify-full
+  sslmode: disable                 # allowed on loopback only; otherwise verify-full/verify-ca
   max_connections: 16

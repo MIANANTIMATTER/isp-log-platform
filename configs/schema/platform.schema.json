@@ -5,96 +5,279 @@
   "description": "Validates configs/platform*.yaml. No secret values are allowed: credentials are referenced by *_file paths only.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["config_version", "environment", "ingest", "queues", "kafka", "segments", "retention", "storage", "catalog"],
+  "required": [
+    "config_version",
+    "environment",
+    "deployment",
+    "ingest",
+    "queues",
+    "kafka",
+    "segments",
+    "retention",
+    "storage",
+    "catalog"
+  ],
   "definitions": {
-    "abs_path": { "type": "string", "pattern": "^/[A-Za-z0-9._/-]+$" },
-    "pos_int": { "type": "integer", "minimum": 1 },
-    "topic": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,248}$" }
+    "abs_path": {
+      "type": "string",
+      "pattern": "^/[A-Za-z0-9._/-]+$"
+    },
+    "pos_int": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "topic": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,248}$"
+    }
   },
   "properties": {
-    "config_version": { "type": "integer", "minimum": 1 },
-    "environment": { "enum": ["development", "staging", "production"] },
+    "config_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "environment": {
+      "enum": [
+        "development",
+        "staging",
+        "production"
+      ]
+    },
+    "deployment": {
+      "enum": [
+        "single_host",
+        "multi_node"
+      ]
+    },
     "ingest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["collector_id", "max_message_bytes", "quarantine_payload_limit_bytes", "allowed_lateness_seconds", "receive_buffer_events"],
+      "required": [
+        "collector_id",
+        "max_message_bytes",
+        "quarantine_payload_limit_bytes",
+        "allowed_lateness_seconds",
+        "receive_buffer_events"
+      ],
       "properties": {
-        "collector_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
-        "max_message_bytes": { "type": "integer", "minimum": 1024, "maximum": 1048576 },
-        "quarantine_payload_limit_bytes": { "type": "integer", "minimum": 256, "maximum": 1048576 },
-        "allowed_lateness_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
-        "receive_buffer_events": { "$ref": "#/definitions/pos_int" }
+        "collector_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,62}$"
+        },
+        "max_message_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576
+        },
+        "quarantine_payload_limit_bytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 1048576
+        },
+        "allowed_lateness_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400
+        },
+        "receive_buffer_events": {
+          "$ref": "#/definitions/pos_int"
+        }
       }
     },
     "queues": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["parser_input_capacity", "writer_input_capacity", "quarantine_capacity", "max_batch_events", "max_batch_bytes"],
+      "required": [
+        "parser_input_capacity",
+        "writer_input_capacity",
+        "quarantine_capacity",
+        "max_batch_events",
+        "max_batch_bytes"
+      ],
       "properties": {
-        "parser_input_capacity": { "type": "integer", "minimum": 1, "maximum": 10000000 },
-        "writer_input_capacity": { "type": "integer", "minimum": 1, "maximum": 10000000 },
-        "quarantine_capacity": { "type": "integer", "minimum": 1, "maximum": 10000000 },
-        "max_batch_events": { "type": "integer", "minimum": 1, "maximum": 10000000 },
-        "max_batch_bytes": { "type": "integer", "minimum": 1024, "maximum": 1073741824 }
+        "parser_input_capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "writer_input_capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "quarantine_capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "max_batch_events": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "max_batch_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1073741824
+        }
       }
     },
     "kafka": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["bootstrap_servers", "security", "topics", "partitions", "replication_factor", "min_insync_replicas", "unclean_leader_election", "retention_hours", "producer", "consumer"],
+      "required": [
+        "bootstrap_servers",
+        "security",
+        "topics",
+        "partitions",
+        "replication_factor",
+        "min_insync_replicas",
+        "unclean_leader_election",
+        "retention_hours",
+        "producer",
+        "consumer"
+      ],
       "properties": {
         "bootstrap_servers": {
-          "type": "array", "minItems": 1, "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^[A-Za-z0-9.-]+:[0-9]{1,5}$" }
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9.-]+:[0-9]{1,5}$"
+          }
         },
         "security": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["protocol"],
+          "required": [
+            "protocol"
+          ],
           "properties": {
-            "protocol": { "enum": ["ssl", "sasl_ssl", "plaintext"] },
-            "ca_file": { "$ref": "#/definitions/abs_path" },
-            "cert_file": { "$ref": "#/definitions/abs_path" },
-            "key_file": { "$ref": "#/definitions/abs_path" },
-            "sasl_password_file": { "$ref": "#/definitions/abs_path" }
+            "protocol": {
+              "enum": [
+                "ssl",
+                "sasl_ssl",
+                "plaintext"
+              ]
+            },
+            "ca_file": {
+              "$ref": "#/definitions/abs_path"
+            },
+            "cert_file": {
+              "$ref": "#/definitions/abs_path"
+            },
+            "key_file": {
+              "$ref": "#/definitions/abs_path"
+            },
+            "sasl_password_file": {
+              "$ref": "#/definitions/abs_path"
+            }
           }
         },
         "topics": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["raw", "canonical", "quarantine"],
+          "required": [
+            "raw",
+            "normalized",
+            "quarantine"
+          ],
           "properties": {
-            "raw": { "$ref": "#/definitions/topic" },
-            "canonical": { "$ref": "#/definitions/topic" },
-            "quarantine": { "$ref": "#/definitions/topic" }
+            "raw": {
+              "$ref": "#/definitions/topic"
+            },
+            "normalized": {
+              "$ref": "#/definitions/topic"
+            },
+            "quarantine": {
+              "$ref": "#/definitions/topic"
+            }
           }
         },
-        "partitions": { "type": "integer", "minimum": 1, "maximum": 10000 },
-        "replication_factor": { "type": "integer", "minimum": 1, "maximum": 7 },
-        "min_insync_replicas": { "type": "integer", "minimum": 1, "maximum": 7 },
-        "unclean_leader_election": { "const": false },
-        "retention_hours": { "type": "integer", "minimum": 1 },
+        "partitions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "replication_factor": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "min_insync_replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "unclean_leader_election": {
+          "const": false
+        },
+        "retention_hours": {
+          "type": "integer",
+          "minimum": 1
+        },
         "producer": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["acks", "enable_idempotence", "max_in_flight_requests", "compression", "linger_ms"],
+          "required": [
+            "acks",
+            "enable_idempotence",
+            "max_in_flight_requests",
+            "compression",
+            "linger_ms"
+          ],
           "properties": {
-            "acks": { "const": "all" },
-            "enable_idempotence": { "const": true },
-            "max_in_flight_requests": { "type": "integer", "minimum": 1, "maximum": 5 },
-            "compression": { "enum": ["zstd", "lz4", "none"] },
-            "linger_ms": { "type": "integer", "minimum": 0, "maximum": 1000 }
+            "acks": {
+              "const": "all"
+            },
+            "enable_idempotence": {
+              "const": true
+            },
+            "max_in_flight_requests": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5
+            },
+            "compression": {
+              "enum": [
+                "zstd",
+                "lz4",
+                "none"
+              ]
+            },
+            "linger_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            }
           }
         },
         "consumer": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["group_id", "enable_auto_commit", "commit_policy", "isolation_level"],
+          "required": [
+            "group_id",
+            "enable_auto_commit",
+            "commit_policy",
+            "isolation_level"
+          ],
           "properties": {
-            "group_id": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,62}$" },
-            "enable_auto_commit": { "const": false },
-            "commit_policy": { "const": "after_durable_write" },
-            "isolation_level": { "enum": ["read_committed"] }
+            "group_id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9._-]{1,62}$"
+            },
+            "enable_auto_commit": {
+              "const": false
+            },
+            "commit_policy": {
+              "const": "after_durable_write"
+            },
+            "isolation_level": {
+              "enum": [
+                "read_committed"
+              ]
+            }
           }
         }
       }
@@ -102,56 +285,168 @@
     "segments": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["window_minutes", "target_file_size_mib", "max_file_size_mib", "zstd_level", "row_group_target_mib", "sort_keys", "writer_shards"],
+      "required": [
+        "window_minutes",
+        "target_file_size_mib",
+        "max_file_size_mib",
+        "zstd_level",
+        "row_group_target_mib",
+        "sort_keys",
+        "writer_shards"
+      ],
       "properties": {
-        "window_minutes": { "enum": [1, 5, 15] },
-        "target_file_size_mib": { "type": "integer", "minimum": 16, "maximum": 2048 },
-        "max_file_size_mib": { "type": "integer", "minimum": 16, "maximum": 4096 },
-        "zstd_level": { "type": "integer", "minimum": 1, "maximum": 22 },
-        "row_group_target_mib": { "type": "integer", "minimum": 1, "maximum": 1024 },
-        "sort_keys": {
-          "type": "array", "minItems": 1, "uniqueItems": true,
-          "items": { "enum": ["event_time_utc", "public_ip", "public_port", "protocol", "device_id"] }
+        "window_minutes": {
+          "enum": [
+            1,
+            5,
+            15
+          ]
         },
-        "writer_shards": { "type": "integer", "minimum": 1, "maximum": 1024 }
+        "target_file_size_mib": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 2048
+        },
+        "max_file_size_mib": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096
+        },
+        "zstd_level": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 22
+        },
+        "row_group_target_mib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "sort_keys": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "event_time_utc",
+              "public_ip",
+              "public_port",
+              "protocol",
+              "device_id"
+            ]
+          }
+        },
+        "writer_shards": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        }
       }
     },
     "retention": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["normalized_days", "raw_archive_days", "quarantine_days", "audit_days", "kafka_hours"],
+      "required": [
+        "normalized_days",
+        "raw_archive_days",
+        "quarantine_days",
+        "audit_days",
+        "kafka_hours"
+      ],
       "properties": {
-        "normalized_days": { "$ref": "#/definitions/pos_int" },
-        "raw_archive_days": { "$ref": "#/definitions/pos_int" },
-        "quarantine_days": { "$ref": "#/definitions/pos_int" },
-        "audit_days": { "$ref": "#/definitions/pos_int" },
-        "kafka_hours": { "$ref": "#/definitions/pos_int" }
+        "normalized_days": {
+          "$ref": "#/definitions/pos_int"
+        },
+        "raw_archive_days": {
+          "$ref": "#/definitions/pos_int"
+        },
+        "quarantine_days": {
+          "$ref": "#/definitions/pos_int"
+        },
+        "audit_days": {
+          "$ref": "#/definitions/pos_int"
+        },
+        "kafka_hours": {
+          "$ref": "#/definitions/pos_int"
+        }
       }
     },
     "storage": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["data_root", "inprogress_dir", "raw_root", "quarantine_root", "min_free_space_percent"],
+      "required": [
+        "data_root",
+        "inprogress_dir",
+        "raw_root",
+        "quarantine_root",
+        "min_free_space_percent"
+      ],
       "properties": {
-        "data_root": { "$ref": "#/definitions/abs_path" },
-        "inprogress_dir": { "$ref": "#/definitions/abs_path" },
-        "raw_root": { "$ref": "#/definitions/abs_path" },
-        "quarantine_root": { "$ref": "#/definitions/abs_path" },
-        "min_free_space_percent": { "type": "integer", "minimum": 1, "maximum": 90 }
+        "data_root": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "inprogress_dir": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "raw_root": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "quarantine_root": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "min_free_space_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90
+        }
       }
     },
     "catalog": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["host", "port", "database", "user", "password_file", "sslmode", "max_connections"],
+      "required": [
+        "host",
+        "port",
+        "database",
+        "user",
+        "password_file",
+        "sslmode",
+        "max_connections"
+      ],
       "properties": {
-        "host": { "type": "string", "pattern": "^[A-Za-z0-9.-]+$" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "database": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
-        "user": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
-        "password_file": { "$ref": "#/definitions/abs_path" },
-        "sslmode": { "enum": ["verify-full", "verify-ca", "require", "disable"] },
-        "max_connections": { "type": "integer", "minimum": 1, "maximum": 1000 }
+        "host": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9.-]+$"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "database": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$"
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$"
+        },
+        "password_file": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "sslmode": {
+          "enum": [
+            "verify-full",
+            "verify-ca",
+            "require",
+            "disable"
+          ]
+        },
+        "max_connections": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
       }
     }
   }

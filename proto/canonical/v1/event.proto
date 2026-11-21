@@ -192,7 +192,7 @@ message QuarantineRecord {
 
 // Position of a record in its ingest stream.
 message IngestRef {
-  // Stream identity, e.g. "kafka:raw.syslog/3" (topic/partition), "file:<archive path>",
+  // Stream identity, e.g. "kafka:raw.syslog:<topic-id>/3" (ADR 0008), "file:<archive path>",
   // or "fixture:<path relative to tests/fixtures>".
   string stream = 1;
   // Offset within the stream: Kafka offset, or byte offset of the line start in a file.

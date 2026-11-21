@@ -1,6 +1,6 @@
 # Threat model (STRIDE, Phase 0)
 
-Scope: the architecture in `docs/architecture/overview.md`. Controls refer to spec section 10
+Scope: the single-server architecture in `docs/architecture/overview.md` (ADR 0014). Controls refer to spec section 10
 (10.1 network/transport, 10.2 identity/access, 10.3 secrets/encryption/appsec, 10.4 audit/host) and
 to ADRs. Status: proposed; to be revisited at the end of each phase.
 
@@ -16,7 +16,7 @@ credentials and keys, device inventory.
 ## Trust boundaries
 
 1. Routers -> collector / log archive (untrusted network input, often UDP).
-2. Collector -> Kafka -> parsers -> writers (internal data plane).
+2. rsyslog -> Vector on loopback -> Kafka -> workers -> writers (internal data plane on one host).
 3. Writers/query -> storage and catalog.
 4. Users -> API/UI (authenticated, multi-tenant).
 5. Operators -> hosts (SSH, config, backups).
@@ -30,8 +30,8 @@ credentials and keys, device inventory.
 | T3 | Device ingress | D | Oversized messages / floods exhaust memory | `ingest.max_message_bytes`; bounded receive buffers; rate counters per source; back-pressure; quarantine payload cap (10.3) | Floods can still cause collector-side drops of UDP; they are counted and alerted |
 | T4 | Parser | D | Parser DoS: pathological input, catastrophic regex backtracking, huge allocations | Token parser (no backtracking regex), bounded field lengths, fuzz + property tests, per-record time/alloc limits (5.4, 10.3) | Fuzzing is a Phase 1 acceptance test |
 | T5 | Parser | T | Malformed or invalid UTF-8 input corrupts records | Strict validation; invalid -> quarantine with original bytes; never "fixed up" silently | |
-| T6 | Kafka | T/I | Access to topics reads or injects records | TLS + client certificates (`kafka.security`), ACLs per service principal, separate broker/data-plane zone (10.1) | Phase 1 dev may run plaintext on localhost only (schema blocks plaintext in production) |
-| T7 | Kafka | D | Broker disk full / ISR loss | Retention sized per capacity plan; alerts on disk, under-replicated partitions; `min.insync.replicas=2` (ADR 0003) | |
+| T6 | Kafka | T/I | Access to topics reads or injects records | Loopback-only listener, firewalld, dedicated service accounts, SELinux; TLS + ACLs in the multi-node path (10.1, ADR 0014). The validator rejects plaintext off loopback | A local process with enough privilege can still reach the broker; see T27 and T30 |
+| T7 | Kafka | D | Broker disk full or single-copy loss | Separate volume, retention sized per capacity plan, disk alerts; archive reconciliation and backfill (ADR 0003, 0014) | Acknowledged records can be lost on power or disk failure until backfilled |
 | T8 | Storage | T | Segment files modified or replaced after publication | SHA-256 in catalog, verified on read/restore; immutable files; dedicated service accounts; filesystem permissions (6.4, 10.4) | Root on the storage host can still tamper; mitigated by checksums + off-host backups |
 | T9 | Storage | I | Disk or backup theft exposes subscriber mappings | LUKS volume encryption; encrypted backups with separately protected keys (10.3) | |
 | T10 | Storage | D | Disk full stops writers | `min_free_space_percent` back-pressure + alert; retention jobs (11.1) | |
@@ -51,6 +51,16 @@ credentials and keys, device inventory.
 | T24 | Test data | I | Real subscriber data committed as fixtures | Anonymizer runs outside the repo; mapping and key never committed; human review; CI PII guard (`scripts/check_fixtures.py`) | The guard checks IPs only; names rely on review + anonymizer |
 | T25 | Hosts | E | Service compromise escalates to root | Dedicated non-root accounts, systemd hardening, patching, named SSH accounts (10.4) | |
 | T26 | Supply chain | T | Malicious or vulnerable dependency or CI action | Pinned versions (Cargo.lock, hash-pinned Python, actions by tag), cargo-deny advisories + licenses (10.4) | Actions are pinned by tag, not commit SHA (consider SHA pinning) |
+
+### Added for the single-server design (ADR 0014)
+
+| # | Area | STRIDE | Threat | Control (spec / ADR) | Residual risk / status |
+|---|---|---|---|---|---|
+| T27 | Local forward | S/T | A local process connects to `127.0.0.1:5514` and forges records with any source address, gaining a false device or tenant identity | Port restricted to the rsyslog service account (owner-match firewall rule and/or SELinux), envelope validation, dedicated accounts (ADR 0010, step 1.8) | Root remains trusted |
+| T28 | Forward queue | D/R | Vector/Kafka outage fills the queue and forwarded logs are dropped, leaving evidence gaps in the platform | Bounded queue, drop counters and alerts, reconciliation and backfill from the archive (steps 1.8, 1.10) | Search is incomplete until backfilled |
+| T29 | Shared host | D | The platform starves rsyslog or fills the archive disk, damaging the current evidence store | Separate volumes or quotas, systemd `MemoryMax`/`CPUQuota`, disk alerts, simple rollback (ADR 0014) | Must be proven under load in the pilot |
+| T30 | Shared host | E/I | One compromised service reaches every data store, because zones are not physically separate (spec 10.1) | Per-service accounts, systemd sandboxing, SELinux enforcing, `ReadWritePaths`, management-network-only UI | Larger blast radius than multi-server; accepted risk |
+| T31 | Availability | D | Server, power or RAID failure stops collection and search | UPS, RAID, hardware alerts, off-server backups, tested restores (ADR 0014) | **No HA**; UDP logs during an outage are lost |
 
 ## Open security questions
 

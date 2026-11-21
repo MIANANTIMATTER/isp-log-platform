@@ -30,7 +30,7 @@ require a versioned Protobuf contract with a schema registry and compatibility r
 - **Schema registry:** Kafka records carry the schema identity. Phase 1 uses a minimal registry
   (the `proto/` module at a git tag + a `schema_version` field, with a file-descriptor set
   published as a build artifact). A networked registry (e.g. Buf Schema Registry self-hosted or
-  an Apicurio/Confluent-compatible registry) is evaluated in Phase 1 step 5; choosing one is
+  an Apicurio/Confluent-compatible registry) is evaluated in Phase 1 step 1.7; choosing one is
   recorded in a follow-up ADR.
 - **IP representation:** canonical text (IPv4 dotted quad; IPv6 RFC 5952), never IPv4-mapped IPv6.
   See `docs/schema/canonical-v1.md` section 3 for the justification. Storage uses a derived

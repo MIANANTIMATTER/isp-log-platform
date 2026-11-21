@@ -93,21 +93,34 @@ total_capacity = normalized_retained + raw_archive_retained + quarantine_retaine
 Every input on the right-hand side is either a decision (retention, replicas, headroom) or a
 measurement (rates, ratios, fractions, overheads). Section 5 says how to measure them.
 
-**Example, purely to show the arithmetic** (scenario A; assumed ratios 10:1 normalized, 10:1 raw
-archive; 90-day retention for both; 72 h Kafka at RF 3 with 4:1 producer compression; 5% index
-overhead; no extra storage replicas; 20% headroom):
+**Example, purely to show the arithmetic** (single server, scenario A; assumed ratios 10:1
+normalized, 10:1 raw archive; 90-day retention for both; 24 h Kafka at RF 1 with 4:1 producer
+compression, raw topic only; 5% index overhead; no extra storage replicas; 20% headroom):
 
 | Term | Value |
 |---|---|
 | normalized_retained | 2.88 TB ÷ 10 x 90 = 25.92 TB |
 | raw_archive_retained | 2.88 TB ÷ 10 x 90 = 25.92 TB |
 | index overhead | 25.92 TB x 0.05 ≈ 1.30 TB |
-| kafka_backlog | 33.33 MB/s x 3,600 x 72 x 3 ÷ 4 ≈ 6.48 TB (25.92 TB uncompressed) |
+| kafka_backlog | 33.33 MB/s x 3,600 x 24 x 1 ÷ 4 ≈ 0.72 TB (2.88 TB uncompressed) |
 | compaction/recovery (2 days normalized) | ≈ 0.58 TB |
-| subtotal | ≈ 60.2 TB |
-| + 20% headroom | **≈ 72 TB** before backups |
+| subtotal | ≈ 54.4 TB |
+| + 20% headroom | **≈ 65 TB** before backups |
 
 Do not use this as a hardware order; it changes by an order of magnitude with the ratios.
+
+### Single-server notes (ADR 0014)
+
+- **Shared disk I/O:** the host writes the rsyslog files, Kafka segments, Parquet and PostgreSQL WAL
+  at the same time. Measure them together, on separate volumes, under the real load.
+- **Kafka:** retaining `normalized.events` as long as `raw.syslog` adds its compressed size on top of
+  the example above. Retention must be set from the real `/var/lib/kafka` volume.
+- **Forward queue:** the planned 50 GB rsyslog queue holds about **25 minutes** at 2 GB/min, or about
+  **12.5 minutes** at 4 GB/min, before compression or framing overhead. A longer outage needs
+  backfill from the archive.
+- **Raw evidence (D-08, D-20):** if the existing rsyslog archive stays the raw evidence store, do not
+  count `raw_archive_retained` twice. Storing `raw_message` in every Parquet row may significantly
+  increase normalized size; step 1.4 measures it both ways.
 
 ## 5. Measurement method
 

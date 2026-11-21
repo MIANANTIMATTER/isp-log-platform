@@ -12,11 +12,14 @@ MikroTik log format: [docs/spec/MIKROTIK_LOG_FORMAT.md](docs/spec/MIKROTIK_LOG_F
 ## Architecture
 
 ```
-routers (MikroTik, Cisco, Huawei...) --syslog--> collector --> Kafka raw.syslog.v1
+routers (MikroTik, BNG, Cisco, Huawei) --syslog--> rsyslog :514 --> existing log archive
+                                                       | forwarded copy
+                                                       v
+                                         Vector 127.0.0.1:5514 --> Kafka raw.syslog
                                                                    |
                        Rust parser workers (1 adapter per vendor) <-+
-                         |-- valid ------> Kafka canonical.v1 --> Rust segment writers
-                         '-- invalid ----> Kafka quarantine.v1      | Parquet + Zstd, checksum,
+                         |-- valid ------> Kafka normalized.events --> Rust segment writers
+                         '-- invalid ----> Kafka quarantine.events  | Parquet + Zstd, checksum,
                                            (original bytes kept)    | atomic publish, sidecar index
                                                                     v
                          PostgreSQL catalog (metadata only) <-- searchable only after commit
@@ -24,8 +27,8 @@ routers (MikroTik, Cisco, Huawei...) --syslog--> collector --> Kafka raw.syslog.
                          Go API + web UI <-- DataFusion/Arrow selective query
 ```
 
-The collector attaches a trusted device and tenant identity, then writes to a replicated Kafka
-buffer. Rust parser workers normalize valid records into a versioned Protobuf canonical event;
+Production is **one Rocky Linux 9 server** (ADR 0014). The existing rsyslog keeps writing its files
+and forwards a copy to the collector, which writes to a single-node Kafka buffer. Rust parser workers normalize valid records into a versioned Protobuf canonical event;
 anything that fails goes to quarantine and nothing is silently dropped. Segment writers batch events
 by event-time window into Parquet files compressed with Zstandard. Each file is published
 atomically with a checksum and a rebuildable sidecar index, and registered in a PostgreSQL catalog
@@ -37,8 +40,8 @@ only the needed row groups. Details: [docs/architecture/overview.md](docs/archit
 | Phase | Scope | Status |
 |-------|-------|--------|
 | Step 0 | Dev environment + empty repository foundation | ✅ Done |
-| Phase 0 | Requirements freeze: canonical schema v1, ADRs, fixtures, configs, capacity plan, threat model | 🟡 Delivered, **awaiting owner review** |
-| Phase 1 | Durable ingestion, first parser (MikroTik), segment writer, catalog | ⬜ Not started (needs approval) |
+| Phase 0 | Requirements freeze: canonical schema v1, ADRs, fixtures, configs, capacity plan, threat model | 🟡 Delivered; remaining gaps tracked in the phase plan |
+| Phase 1 | Durable ingestion, first parser (MikroTik), segment writer, catalog | 🟡 **Step 1.0 (gate)** |
 | Phase 2 | CGNAT search, sidecar index, minimal API/UI, CSV export | ⬜ Not started |
 | Phase 3 | Multi-vendor parsers and production hardening | ⬜ Not started |
 | Phase 4 | Scale-out and product-grade capabilities | ⬜ Not started |
@@ -55,11 +58,12 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `configs/*.example.yaml`, `configs/schema/` | Example device inventory and platform config, with JSON Schemas |
 | `tests/fixtures/` | Golden fixtures: raw inputs (`.log`) and expected outputs (`.expected.json`), `manifest.yaml` |
 | `scripts/` | Helper tooling: config validation, fixture checks + PII guard, MikroTik anonymizer, corpus statistics |
-| `docs/adr/` | Architecture Decision Records 0001-0013 |
+| `docs/adr/` | Architecture Decision Records 0001-0016 |
+| `docs/deployment/` | Single-server plan (current) and multi-server production plan (future) |
 | `docs/schema/canonical-v1.md` | Human-readable schema: every field, rule and example |
 | `docs/architecture/`, `docs/threat-model/` | Architecture overview, STRIDE threat model |
 | `docs/capacity-plan.md`, `docs/open-questions.md`, `docs/phase-plan.md` | Planning |
-| `docs/spec/` | Specification, Phase 0 prompt, MikroTik log format (anonymized copies) |
+| `docs/spec/` | Specification, phase prompts, MikroTik and vendor log formats (anonymized copies) |
 | `docs/dev-setup.md` | Dev environment setup and pinned tool versions |
 
 ## Running checks

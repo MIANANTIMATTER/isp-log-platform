@@ -68,16 +68,40 @@ def cross_check_devices(doc: dict) -> list[str]:
     return errors
 
 
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def cross_check_platform(doc: dict) -> list[str]:
     errors = []
     k = doc["kafka"]
+    brokers_loopback = all(is_loopback(b.rsplit(":", 1)[0]) for b in k["bootstrap_servers"])
+    catalog = doc["catalog"]
     if k["min_insync_replicas"] > k["replication_factor"]:
         errors.append("kafka.min_insync_replicas must be <= replication_factor")
-    if doc["environment"] == "production":
+    if k["retention_hours"] != doc["retention"]["kafka_hours"]:
+        errors.append("kafka.retention_hours must equal retention.kafka_hours")
+    if k["security"]["protocol"] == "plaintext" and not brokers_loopback:
+        errors.append("plaintext Kafka is allowed on loopback only")
+    if catalog["sslmode"] not in ("verify-full", "verify-ca") and not is_loopback(catalog["host"]):
+        errors.append("catalog must use sslmode verify-full or verify-ca unless it is on loopback")
+    if doc["deployment"] == "single_host":  # ADR 0014
+        if len(k["bootstrap_servers"]) != 1 or not brokers_loopback:
+            errors.append("single_host requires exactly one Kafka broker on loopback")
+        if k["replication_factor"] != 1 or k["min_insync_replicas"] != 1:
+            errors.append("single_host requires kafka replication_factor = 1 and min_insync_replicas = 1")
+        if not is_loopback(catalog["host"]):
+            errors.append("single_host requires the catalog on loopback")
+    elif doc["environment"] == "production":
         if k["replication_factor"] < 3 or k["min_insync_replicas"] < 2:
-            errors.append("production requires kafka replication_factor >= 3 and min_insync_replicas >= 2")
+            errors.append("multi_node production requires kafka replication_factor >= 3 and min_insync_replicas >= 2")
         if k["security"]["protocol"] == "plaintext":
-            errors.append("production must not use plaintext Kafka")
+            errors.append("multi_node production must not use plaintext Kafka")
     s = doc["segments"]
     if s["target_file_size_mib"] > s["max_file_size_mib"]:
         errors.append("segments.target_file_size_mib must be <= max_file_size_mib")
@@ -132,8 +156,22 @@ def self_test() -> int:
         ("platform", "unclean election", mut(platform, lambda d: d["kafka"].update(unclean_leader_election=True))),
         ("platform", "target > max", mut(platform, lambda d: d["segments"].update(target_file_size_mib=600))),
         ("platform", "inprogress elsewhere", mut(platform, lambda d: d["storage"].update(inprogress_dir="/tmp/x"))),
-        ("platform", "prod with rf=1", mut(platform, lambda d: (d.update(environment="production"),
-                                                             d["kafka"].update(replication_factor=1, min_insync_replicas=1)))),
+        ("platform", "multi-node prod rf=1", mut(platform, lambda d: d.update(deployment="multi_node"))),
+        ("platform", "multi-node prod plaintext", mut(platform, lambda d: (
+            d.update(deployment="multi_node"),
+            d["kafka"].update(replication_factor=3, min_insync_replicas=2,
+                              bootstrap_servers=["k1.invalid:9092", "k2.invalid:9092", "k3.invalid:9092"])))),
+        ("platform", "single-host rf=3", mut(platform, lambda d: d["kafka"].update(replication_factor=3))),
+        ("platform", "single-host two brokers", mut(platform, lambda d: d["kafka"].update(
+            bootstrap_servers=["127.0.0.1:9092", "127.0.0.1:9093"]))),
+        ("platform", "single-host remote broker", mut(platform, lambda d: (
+            d["kafka"].update(bootstrap_servers=["kafka.invalid:9093"]),
+            d["kafka"]["security"].update(protocol="ssl")))),
+        ("platform", "plaintext off loopback", mut(platform, lambda d: d["kafka"].update(
+            bootstrap_servers=["192.0.2.10:9092"]))),
+        ("platform", "catalog remote no TLS", mut(platform, lambda d: d["catalog"].update(host="catalog.invalid"))),
+        ("platform", "retention mismatch", mut(platform, lambda d: d["retention"].update(kafka_hours=72))),
+        ("platform", "unknown deployment", mut(platform, lambda d: d.update(deployment="cluster"))),
     ]
     schemas = {kind: ROOT / schema for _, schema, kind in PAIRS}
     failed = 0

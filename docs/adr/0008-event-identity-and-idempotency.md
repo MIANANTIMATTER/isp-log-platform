@@ -1,6 +1,6 @@
 # ADR 0008: Event identity and idempotency
 
-- **Status:** Proposed
+- **Status:** Proposed. Revised 2026-11-21: Kafka identity includes the topic incarnation.
 - **Date:** 2026-11-20
 
 ## Context
@@ -14,7 +14,10 @@ rebalances and replays must not create duplicates.
 
 - Identity comes from **where a record was delivered**, never from what it contains:
   `event_id = "<ingest_ref.stream>@<ingest_ref.position>"`, where
-  - Kafka: `stream = "kafka:<topic>/<partition>"`, `position = <offset>`;
+  - Kafka: `stream = "kafka:<topic>:<topic-incarnation>/<partition>"`, `position = <offset>`.
+    Offsets restart at 0 if a topic is recreated (a realistic recovery step on one node), so the
+    incarnation keeps old and new ids distinct. It is the Kafka topic ID; if the Rust client cannot
+    read it (checked in step 1.7), it is an epoch registered in the catalog;
   - file archive import: `stream = "file:<archive path>"`, `position = <byte offset of line>`;
   - fixtures: `stream = "fixture:<path>"`, `position = <byte offset>`.
 - `QuarantineRecord.quarantine_id` uses the same format. One input record produces exactly one

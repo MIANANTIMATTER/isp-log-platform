@@ -44,6 +44,10 @@ desktop.ini
 !.vscode/settings.json
 
 # --- Real-data safety net: anonymizer secrets/mappings and raw samples never enter git ---
+# Real configs contain real router IPs and names; only *.example.yaml is committed.
+configs/*.yaml
+configs/*.yml
+!configs/*.example.yaml
 .anon-key
 *.anon-key
 anon-overrides.json
