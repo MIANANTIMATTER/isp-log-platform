@@ -20,6 +20,10 @@ FUZZ_TOOLCHAIN ?= nightly-2026-11-01
 FUZZ_SECONDS ?= 60
 FUZZ_CORPUS := fuzz/corpus/parse_record
 
+# Static build for the Rocky Linux 9 server.
+STATIC_TARGET := x86_64-unknown-linux-musl
+STATIC_BIN := target/$(STATIC_TARGET)/release/isp-parse
+
 # Shell snippets (evaluated inside recipes, not at parse time).
 #   rust_members : succeeds if the Cargo workspace has at least one member crate
 #   proto_files  : succeeds if there is at least one .proto file under proto/
@@ -27,7 +31,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench fuzz-smoke validate-configs check-fixtures
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -67,6 +71,12 @@ test: ## Run all tests (proto compiles; every expected fixture satisfies the sch
 
 bench: ## Measure parser throughput (lines per second on one core)
 	@cargo bench -p parser-mikrotik --bench parse
+
+build-static: ## Build the static isp-parse binary for Rocky Linux 9
+	@cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse
+	@file $(STATIC_BIN) | grep -Eq 'static-pie linked|statically linked'
+	@echo "==> static binary: $(STATIC_BIN)"
+	@sha256sum $(STATIC_BIN)
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)

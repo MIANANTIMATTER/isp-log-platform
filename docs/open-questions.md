@@ -35,6 +35,7 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | D-26 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
 | D-27 | Approval to enforce L1/L2 on the production server | Owner | Final rollout only | Not enforced until unknown senders reach zero and a rollback command is ready |
 | D-28 | `chrono` (RustSec: unmaintained) is still pulled in indirectly by `pbjson-types`, which handles proto3 JSON timestamps. Platform time logic uses `jiff` | Engineering | Nothing now; review before production | Keep tracking; replace `pbjson-types` or upgrade when it drops `chrono` |
+| D-29 | The static musl binary is slower than glibc in allocation-heavy parsing. Does the production worker need a faster allocator? | Engineering | Step 1.9 throughput | Benchmark on the real server before adding a dependency |
 
 ## Missing inputs to collect
 

@@ -30,7 +30,7 @@ Project dependencies (pinned in the repo, installed per checkout):
 | jiff / jiff-tzdb | **0.2.39 / 0.1.9** | `Cargo.toml`, `Cargo.lock` | Time conversion with a timezone database bundled into the binary. `chrono` is not used directly because RustSec lists it as unmaintained |
 | proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
 | criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
-| serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads YAML fixtures in tests only |
+| serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
 | libfuzzer-sys | **0.4.13** | `fuzz/Cargo.toml`, `fuzz/Cargo.lock` | Fuzz target only |
 | PyYAML | **6.0.3** (cp314 manylinux x86_64 wheel) | `scripts/requirements.txt` (sha256) | YAML loading in helper scripts |
 | fastjsonschema | **2.22.3** | `scripts/requirements.txt` (sha256) | JSON Schema validation (pure Python, no compiled deps) |
@@ -185,6 +185,19 @@ The key, the overrides file and `mapping.json` contain or reveal real values: ne
 (`.gitignore` blocks the usual names). `make check-fixtures` runs an IPv4 + IPv6 PII guard over
 committed files.
 
+## Static binary for Rocky Linux 9
+
+`rust-toolchain.toml` installs the `x86_64-unknown-linux-musl` target, so no sudo or C toolchain is
+needed for the pure-Rust binaries.
+
+```bash
+make build-static   # target/x86_64-unknown-linux-musl/release/isp-parse
+```
+
+Verified on `rockylinux:9.9-minimal@sha256:a406c7ac6e6e07e390e3168ba5ec5a76de7c35e9c8ba23331a78ed684f6c6097`
+as a non-root user, with no network, a read-only root filesystem and read-only input.
+To measure real logs, follow [`docs/runbooks/measure-real-logs.md`](runbooks/measure-real-logs.md).
+
 ## Parser benchmark and fuzzing
 
 ```bash
@@ -203,8 +216,8 @@ Docker Desktop on Windows with WSL integration enabled for the `Ubuntu` distro.
 
 | Component | Version / pin |
 |---|---|
-| Docker client and engine | 29.6.2 |
-| Docker Compose | 5.3.1 |
+| Docker client and engine | 29.9.3 (Docker Desktop updates itself) |
+| Docker Compose | 5.7.0 |
 | Kafka image | `apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7` |
 | PostgreSQL image | `postgres:18.7@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a` |
 

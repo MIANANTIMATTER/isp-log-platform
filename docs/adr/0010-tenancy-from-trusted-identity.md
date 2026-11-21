@@ -42,7 +42,7 @@ the design keeps the `(source, router name)` pair.
    trusted source is then the configured archive itself: each archive location is mapped to exactly
    one tenant in configuration, and the device is resolved by router name within that tenant. An
    unknown router name -> `DEVICE_IDENTITY_MISMATCH`. `source_address` is filled from inventory
-   for the resolved device. This is only safe because the archive is written by the ISP's own
+   for the resolved device, or `127.0.0.1` ("read from the local log server") when no device matched. This is only safe because the archive is written by the ISP's own
    log server; files of unknown origin must not be ingested this way. The L3 `fromhost-ip` check
    **cannot run** on this input. The name, disabled-device and L4/L5 checks still run, and the
    receive time is derived from the archive file's minute so old files are not all flagged as skew.

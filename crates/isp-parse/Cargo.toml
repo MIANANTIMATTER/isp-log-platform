@@ -1,0 +1,26 @@
+[package]
+name = "isp-parse"
+version = "0.1.0"
+description = "Offline, read-only parser for measuring real log files."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "isp_parse"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-parse"
+path = "src/main.rs"
+
+[dependencies]
+common.workspace = true
+jiff.workspace = true
+parser-core.workspace = true
+parser-mikrotik.workspace = true
+pbjson-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true

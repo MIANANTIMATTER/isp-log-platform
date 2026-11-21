@@ -89,6 +89,9 @@ jobs:
           BREAKING_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: make check BREAKING_REF="${BREAKING_REF}"
 
+      - name: Build the static isp-parse binary
+        run: make build-static
+
   fuzz:
     name: parser fuzz smoke
     runs-on: ubuntu-latest

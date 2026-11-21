@@ -25,13 +25,13 @@ files; live traffic is connected only after the system is complete and then runs
 | 1.0 ✅ | Phase 0 gate, gap list, ADRs 0014-0016 | Done |
 | 1.1 ✅ | Schema crate: shared validation, round-trip tests | Done: ADR 0016 implemented; raw-evidence rule relaxed; source-admission quarantine reasons and `SRC_RANGE_UNEXPECTED` flag added |
 | 1.2 ✅ | `parser-core` + `parser-mikrotik` (pure library), proptest, fuzz, benchmark | Done: all golden fixtures reproduced; pinned nightly used for fuzzing only |
-| 1.3 | `isp-parse` offline CLI + real-log runbook | Resolve mixed-router minute files by router name within one tenant; static musl build |
+| 1.3 ✅ | `isp-parse` offline CLI + real-log runbook | Done: mixed-router files resolved by name; static musl binary verified on Rocky Linux 9.9 |
 | 1.4 | Segment writer: Parquet + Zstd, safe publication, late data | Measure compression with and without `raw_message` (D-20) |
 | 1.5 | PostgreSQL catalog and reconciliation | Dev services per ADR 0015 |
 | 1.6 | Device inventory, controlled reload (AT-01), **source admission L3-L5** | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
 | 1.7 | Kafka topics, ingest envelope, single-node durability ADR | Topic incarnation in `event_id`; measured flush policy |
 | 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied) |
-| 1.9 | `ingest-worker`, offsets after durable output | |
+| 1.9 | `ingest-worker`, offsets after durable output | Benchmark the static binary's memory allocator (D-29) |
 | 1.10 | Metrics, health, reconciliation report | Detect gaps against the archive and backfill them; `admission_*` counters and alerts |
 | 1.11 | End-to-end and failure tests | Single-node fault model |
 | 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM; **L1/L2 enforcement and rollback rehearsed on the pilot only** |

@@ -234,10 +234,22 @@ fn quarantine(
     owner: Owner<'_>,
     rejection: Rejection,
 ) -> ParseOutcome {
+    quarantine_with_length(raw, raw.len() as u64, ingest, limits, owner, rejection)
+}
+
+/// `raw` may be only the start of a longer record whose full size is `raw_length`.
+fn quarantine_with_length(
+    raw: &[u8],
+    raw_length: u64,
+    ingest: &IngestContext<'_>,
+    limits: &ParserLimits,
+    owner: Owner<'_>,
+    rejection: Rejection,
+) -> ParseOutcome {
     let kept = raw
         .get(..limits.quarantine_payload_limit_bytes)
         .unwrap_or(raw);
-    let truncated = kept.len() < raw.len();
+    let truncated = (kept.len() as u64) < raw_length;
     let mut detail = rejection.detail;
     detail.truncate(detail.floor_char_boundary(MAX_REASON_DETAIL_BYTES));
     let (device_id, parser_id, parser_version) = owner.device.map_or_else(
@@ -271,9 +283,9 @@ fn quarantine(
         reason_detail: detail,
         raw_payload: kept.to_vec(),
         raw_payload_truncated: truncated,
-        raw_length: raw.len() as u64,
+        raw_length,
         raw_archive_ref: if truncated {
-            format!("{}@{}+{}", ingest.stream, ingest.position, raw.len())
+            format!("{}@{}+{}", ingest.stream, ingest.position, raw_length)
         } else {
             String::new()
         },
@@ -282,6 +294,51 @@ fn quarantine(
             position: ingest.position,
         }),
     }))
+}
+
+/// Quarantines a record too large to hold in memory. `prefix` is its start and `total_len` its
+/// full size. A reader uses this so that one huge line cannot exhaust memory.
+#[must_use]
+pub fn process_oversized(
+    prefix: &[u8],
+    total_len: u64,
+    ingest: &IngestContext<'_>,
+    directory: &dyn DeviceDirectory,
+    limits: &ParserLimits,
+) -> ParseOutcome {
+    let unresolved = Owner {
+        tenant_id: "",
+        vendor: Vendor::Unspecified,
+        device: None,
+    };
+    if !is_canonical_ip(ingest.source_address) || !is_valid_timestamp(&ingest.receive_time_utc) {
+        let rejection = Rejection::new(
+            QuarantineReason::InvalidEnvelope,
+            "source address or receive time is missing or invalid",
+        );
+        return quarantine_with_length(prefix, total_len, ingest, limits, unresolved, rejection);
+    }
+    let Some(source) = directory.source(ingest.source_address) else {
+        let rejection = Rejection::new(
+            QuarantineReason::UnknownDevice,
+            format!("source={}", ingest.source_address),
+        );
+        return quarantine_with_length(prefix, total_len, ingest, limits, unresolved, rejection);
+    };
+    let owner = Owner {
+        tenant_id: source.tenant_id,
+        vendor: source.vendor,
+        device: None,
+    };
+    let detail = format!("length={total_len} limit={}", limits.max_message_bytes);
+    quarantine_with_length(
+        prefix,
+        total_len,
+        ingest,
+        limits,
+        owner,
+        Rejection::new(QuarantineReason::MessageTooLarge, detail),
+    )
 }
 
 /// Removes a collector `message repeated N times: [ ... ]` wrapper. Returns (count, inner body).

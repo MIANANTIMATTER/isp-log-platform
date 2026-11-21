@@ -473,6 +473,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "isp-parse"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "jiff",
+ "parser-core",
+ "parser-mikrotik",
+ "pbjson-types",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+]
+
+[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

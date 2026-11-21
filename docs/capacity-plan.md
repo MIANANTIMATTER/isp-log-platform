@@ -117,6 +117,13 @@ fixture lines, in memory. This measures **parsing and validation only**, with no
 compression or Parquet, on a machine that is not the production server. It is not a capacity
 or throughput claim (spec 13.1).
 
+### Offline tool (`isp-parse`, Step 1.3)
+
+Static musl binary on the same laptop, 1,000,000 repeated anonymized lines (269 MB): **135,000-171,000
+lines/second** on one thread, **about 2-3 MB RSS**. Runs varied noticeably; a glibc build reached
+172,000-254,000. Event JSON output is about **1.8 KB per event, roughly 7x the raw line**. This is
+not a production figure. Measure real files with `docs/runbooks/measure-real-logs.md`.
+
 ### Single-server notes (ADR 0014)
 
 - **Shared disk I/O:** the host writes the rsyslog files, Kafka segments, Parquet and PostgreSQL WAL
@@ -136,6 +143,9 @@ Measure on the existing log server (rsyslog writes one file per minute:
 `<log-archive>/YYYY/MM/DD/HH/MM.log`). Use at least **7 consecutive days** including a weekday
 evening peak. Run read-only commands; keep raw outputs off the repository (they can contain
 hostnames).
+
+**On the server, prefer `isp-parse --measure`** (`docs/runbooks/measure-real-logs.md`): a static
+binary with no dependencies that also reports the parse and quarantine rates.
 
 Shortcut: `scripts/corpus_stats.py` computes 5.1, 5.3, 5.4 and 5.5 in one streaming pass over an
 archive directory (average, busy-hour and peak-minute MB/s and EPS; size percentiles; per-router

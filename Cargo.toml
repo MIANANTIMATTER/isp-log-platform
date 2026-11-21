@@ -2,7 +2,7 @@
 # (spec section 18: do not pre-create empty crates).
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/parser-core", "crates/parser-mikrotik"]
+members = ["crates/common", "crates/isp-parse", "crates/parser-core", "crates/parser-mikrotik"]
 # The fuzz crate needs nightly and has its own workspace (see fuzz/Cargo.toml).
 exclude = ["fuzz"]
 
@@ -24,7 +24,9 @@ serde_json = "=1.0.154"
 jiff = { version = "=0.2.39", default-features = false, features = ["std", "tzdb-bundle-always", "perf-inline"] }
 common = { path = "crates/common" }
 parser-core = { path = "crates/parser-core" }
+parser-mikrotik = { path = "crates/parser-mikrotik" }
+# Inventory loading.
+serde_yaml_ng = "=0.10.0"
 # Test and benchmark tooling only.
 criterion = "=0.8.2"
 proptest = "=1.12.0"
-serde_yaml_ng = "=0.10.0"

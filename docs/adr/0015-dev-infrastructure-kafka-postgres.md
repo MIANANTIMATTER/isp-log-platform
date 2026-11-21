@@ -13,7 +13,7 @@ disposable, and must never become part of production.
 
 ## Decision
 
-Use **Docker Compose** through Docker Desktop's WSL integration (Docker 29.6.2, Compose 5.3.1), with
+Use **Docker Compose** through Docker Desktop's WSL integration (Docker 29.9.3, Compose 5.7.0 at the time of Step 1.3; Docker Desktop updates itself), with
 images pinned by **version tag and digest**:
 
 | Service | Image | Digest | Why this version |

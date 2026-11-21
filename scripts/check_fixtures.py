@@ -12,7 +12,7 @@ Checks:
   3. Coverage: every required case is covered by a fixture or listed under `missing:` with a reason.
   4. Provenance: origin is one of the allowed values; unverified shapes are marked synthetic.
   5. PII guard: no IPv4 or IPv6 address outside documentation / private / reserved ranges appears
-     in tests/fixtures, configs, docs or README.md.
+     in tests/fixtures, configs, docs, README.md or source code.
 
 The proto-level checks (strict JSON -> generated types, field rules) live in crates/common tests.
 Helper tooling only; not part of the data path.
@@ -73,11 +73,16 @@ ALLOWED_NETS6 = [ipaddress.ip_network(n) for n in (
     "fe80::/10", "fc00::/7",                               # link-local, unique-local
     "::1/128", "::/128",
 )]
-# Version strings that look like IPv4 (kernel version etc.).
-NOT_IPS = {"6.18.33.2"}
-PII_SCAN = [FX, ROOT / "configs", ROOT / "docs", ROOT / "README.md"]
+# Exact strings that look like IPv4 but are not host addresses.
+NOT_IPS = {"6.18.33.2", "100.0.0.0"}  # kernel version; 100/8 network constant in the anonymizer
+PII_SCAN = [
+    FX, ROOT / "configs", ROOT / "docs", ROOT / "README.md",
+    ROOT / "crates", ROOT / "scripts", ROOT / "fuzz" / "fuzz_targets",
+]
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
-IPV6 = re.compile(r"(?<![0-9A-Fa-f:])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![0-9A-Fa-f:.])")
+IPV6 = re.compile(r"(?<![\w:])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![\w:.])")
+# In source code, `e::E` style paths look like IPv6. A real address there contains a digit.
+SOURCE_SUFFIXES = {".rs", ".py"}
 
 
 def check_pii(errors: list[str]) -> int:
@@ -98,6 +103,8 @@ def check_pii(errors: list[str]) -> int:
                 if not any(ip in n for n in ALLOWED_NETS):
                     errors.append(f"PII guard: {path.relative_to(ROOT)}: address {s} outside allowed ranges")
             for m in IPV6.finditer(text):
+                if path.suffix in SOURCE_SUFFIXES and not any(c.isdigit() for c in m.group(1)):
+                    continue
                 try:
                     ip6 = ipaddress.IPv6Address(m.group(1))
                 except ValueError:
