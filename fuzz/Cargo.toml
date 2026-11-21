@@ -1,0 +1,28 @@
+# Fuzz targets. A separate workspace because cargo-fuzz needs the pinned nightly toolchain.
+# Run with: make fuzz-smoke
+[package]
+name = "parser-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "LicenseRef-Proprietary"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+common = { path = "../crates/common" }
+jiff = { version = "=0.2.39", default-features = false, features = ["std", "tzdb-bundle-always", "perf-inline"] }
+libfuzzer-sys = "=0.4.13"
+parser-core = { path = "../crates/parser-core" }
+parser-mikrotik = { path = "../crates/parser-mikrotik" }
+pbjson-types = "=0.9.0"
+
+[[bin]]
+name = "parse_record"
+path = "fuzz_targets/parse_record.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

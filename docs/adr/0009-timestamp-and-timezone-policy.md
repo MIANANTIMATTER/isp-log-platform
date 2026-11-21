@@ -21,6 +21,8 @@ time they are anchored to. Spec 5.4 requires quarantining ambiguous timestamps r
    via the tz database) and flag `TIMEZONE_FROM_DEVICE_CONFIG`.
    - If the device has no confirmed timezone (`timezone: null`, `on_missing_timezone: quarantine`),
      the record is quarantined as `AMBIGUOUS_TIMESTAMP`. Never guess.
+   - A local time that occurs twice at a DST change is also `AMBIGUOUS_TIMESTAMP`; one that does
+     not exist is `INVALID_TIMESTAMP`.
    - **Default for the current MikroTik fleet: `Asia/Karachi` (pending confirmation).**
 4. **Missing year:** take the year of `receive_time_utc` converted to the device's timezone, then:
    if event month > receive month + 1 -> year - 1 (Dec record received in Jan); if event month <

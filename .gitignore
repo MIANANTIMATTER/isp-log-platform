@@ -3,6 +3,11 @@
 **/target/
 **/*.rs.bk
 
+# --- Fuzzing output ---
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+
 # --- Go ---
 /bin/
 **/bin/

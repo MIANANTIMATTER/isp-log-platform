@@ -109,6 +109,14 @@ compression, raw topic only; 5% index overhead; no extra storage replicas; 20% h
 
 Do not use this as a hardware order; it changes by an order of magnitude with the ratios.
 
+### Parser benchmark (development machine, Step 1.2)
+
+`make bench`: about **427,000 lines/second on one thread** (95% interval 411,000-442,000).
+Hardware: Intel Core i7-1185G7 laptop, WSL2, Rust 1.100.0 release build, 16 anonymized real
+fixture lines, in memory. This measures **parsing and validation only**, with no I/O, Kafka,
+compression or Parquet, on a machine that is not the production server. It is not a capacity
+or throughput claim (spec 13.1).
+
 ### Single-server notes (ADR 0014)
 
 - **Shared disk I/O:** the host writes the rsyslog files, Kafka segments, Parquet and PostgreSQL WAL

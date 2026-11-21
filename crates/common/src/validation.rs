@@ -673,10 +673,17 @@ pub fn validate_quarantine(
         &q.quarantine_id,
         q.ingest_ref.as_ref(),
     );
-    check_required_time(&mut r, "receive_time_utc", q.receive_time_utc.as_ref());
     check_ident(&mut r, "collector_id", &q.collector_id);
 
     let reason = required_enum(&mut r, "reason", q.reason, QuarantineReason::Unspecified);
+    // A broken envelope may be exactly what lost the receive time.
+    if reason == Some(QuarantineReason::InvalidEnvelope) {
+        if let Some(t) = &q.receive_time_utc {
+            check_time(&mut r, "receive_time_utc", t);
+        }
+    } else {
+        check_required_time(&mut r, "receive_time_utc", q.receive_time_utc.as_ref());
+    }
     check_quarantine_identity(&mut r, q, reason);
 
     if q.reason_detail.len() > MAX_REASON_DETAIL_BYTES {
@@ -865,6 +872,19 @@ fn is_canonical_mac(value: &str) -> bool {
         })
 }
 
+/// True if `value` is a canonical IP address in the contract's text form.
+#[must_use]
+pub fn is_canonical_ip(value: &str) -> bool {
+    canonical_ip(value).is_some()
+}
+
+/// True if `t` is well formed and inside the accepted time range.
+#[must_use]
+pub fn is_valid_timestamp(t: &Timestamp) -> bool {
+    (MIN_TIMESTAMP_SECONDS..MAX_TIMESTAMP_SECONDS).contains(&t.seconds)
+        && (0..=999_999_999).contains(&t.nanos)
+}
+
 /// Parses a canonical address: dotted-quad IPv4, or RFC 5952 IPv6 that is not IPv4-mapped.
 fn canonical_ip(value: &str) -> Option<IpAddr> {
     if !value.contains(':') {
@@ -916,8 +936,7 @@ fn check_required_time(r: &mut Report, field: &'static str, value: Option<&Times
 }
 
 fn check_time(r: &mut Report, field: &'static str, t: &Timestamp) {
-    let in_range = (MIN_TIMESTAMP_SECONDS..MAX_TIMESTAMP_SECONDS).contains(&t.seconds);
-    if !in_range || !(0..=999_999_999).contains(&t.nanos) {
+    if !is_valid_timestamp(t) {
         r.add(field, Rule::InvalidTimestamp);
     }
 }

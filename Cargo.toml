@@ -2,7 +2,9 @@
 # (spec section 18: do not pre-create empty crates).
 [workspace]
 resolver = "2"
-members = ["crates/common"]
+members = ["crates/common", "crates/parser-core", "crates/parser-mikrotik"]
+# The fuzz crate needs nightly and has its own workspace (see fuzz/Cargo.toml).
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"
@@ -19,3 +21,10 @@ pbjson-build = "=0.9.0"
 pbjson-types = "=0.9.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+jiff = { version = "=0.2.39", default-features = false, features = ["std", "tzdb-bundle-always", "perf-inline"] }
+common = { path = "crates/common" }
+parser-core = { path = "crates/parser-core" }
+# Test and benchmark tooling only.
+criterion = "=0.8.2"
+proptest = "=1.12.0"
+serde_yaml_ng = "=0.10.0"

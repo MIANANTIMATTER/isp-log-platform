@@ -1,0 +1,13 @@
+[package]
+name = "parser-core"
+version = "0.1.0"
+description = "Parser trait, registry and shared syslog record pipeline. Pure library, no I/O."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+jiff.workspace = true
+pbjson-types.workspace = true

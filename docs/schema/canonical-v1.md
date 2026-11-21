@@ -212,7 +212,7 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 | `quarantine_id` | string | yes | same format as `event_id` |
 | `tenant_id` | string | yes, except `UNKNOWN_DEVICE` and `INVALID_ENVELOPE` | from the transport source, even when nothing else is known |
 | `schema_version` | uint32 | yes | `1` |
-| `receive_time_utc` | Timestamp | yes | |
+| `receive_time_utc` | Timestamp | yes, except `INVALID_ENVELOPE` | |
 | `device_id` | string | when resolved | required for `DEVICE_DISABLED`, `NAT_POOL_MISMATCH` and `CLOCK_SKEW`; set **together with** `parser_id`/`parser_version`, except that a disabled device may have no parser |
 | `source_address` | string | yes, except `INVALID_ENVELOPE` | canonical IP |
 | `collector_id` | string | yes | |
@@ -230,13 +230,13 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 
 | # | Check | Reason | Fixture |
 |---|---|---|---|
+| 0 | rsyslog envelope missing or invalid | `INVALID_ENVELOPE` | `parser-core` tests |
+| 0 | sender is not in inventory (checked before the content) | `UNKNOWN_DEVICE` | `parser-core` tests |
 | 1 | length 0 | `EMPTY_MESSAGE` | `malformed/empty-message` |
 | 2 | length > `ingest.max_message_bytes` | `MESSAGE_TOO_LARGE` | `malformed/message-too-large` |
 | 3 | not valid UTF-8 | `INVALID_UTF8` | `malformed/invalid-utf8` |
 | 4 | no RFC 5424 / RFC 3164 header | `MISSING_SYSLOG_HEADER` | `malformed/missing-syslog-header` |
-| 5 | rsyslog envelope missing or invalid (live input) | `INVALID_ENVELOPE` | step 1.6 |
-| 5 | sender is not in inventory | `UNKNOWN_DEVICE` | step 1.6 |
-| 5 | all devices at this source are disabled | `DEVICE_DISABLED` | step 1.6 |
+| 5 | all devices at this source are disabled | `DEVICE_DISABLED` | `parser-core` tests |
 | 5 | known source, but `(source, tag)` matches no device | `DEVICE_IDENTITY_MISMATCH` | `malformed/device-identity-mismatch` |
 | 6 | timestamp impossible | `INVALID_TIMESTAMP` | `malformed/invalid-timestamp` |
 | 6 | no offset and no device timezone | `AMBIGUOUS_TIMESTAMP` | `malformed/ambiguous-timestamp` |
@@ -285,6 +285,7 @@ the reference regexes there are a test oracle only.
 | `in:<IN>` | `input_interface` (brackets removed) | `<pppoe-NAME>` -> `subscriber_ref` = trimmed NAME |
 | `out:<OUT>` | `output_interface` | |
 | `packet-mark:<m>` (optional, any position) | `packet_mark` | parse as key/value, not by position |
+| other `key:value` token before `proto` | `extensions["mikrotik.<key>"]` | preserved, never ignored; `-` becomes `_` |
 | `connection-state:<s>,<nat>` | `connection_state`, `nat_type` | `snat` -> `SNAT` + `OUTBOUND` |
 | `src-mac <MAC>,` (optional) | `source_mac` | upper-cased |
 | `proto <P> (<FLAGS>)` | `protocol`, `protocol_number`, `tcp_flags` | flags only for TCP |
@@ -296,8 +297,11 @@ the reference regexes there are a test oracle only.
 | `<PRI>` prefix (wire form) | `extensions["syslog.facility"/"syslog.severity"]` | |
 | src = NAT = dst address | flag `HAIRPIN` | valid, kept |
 
-Not yet mapped (no real samples): dstnat, IPv6, non-`forward` chains. These go to quarantine
-(`UNSUPPORTED_FORMAT` / `MALFORMED_SYNTAX`) until samples exist. They are never dropped.
+Not yet mapped (no real samples): dstnat, IPv6, non-`forward` chains and lines without NAT. These go
+to quarantine as `UNSUPPORTED_FORMAT` until samples exist. They are never dropped.
+
+Known limit: a line cut inside its final `len` digits (`len 1280` -> `len 12`) is still a complete
+line and cannot be detected as truncated. The raw line is kept as evidence.
 
 ## 7. Evolution and compatibility rules
 

@@ -34,6 +34,7 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | D-25 | Exact NAT pools, subscriber ranges and sender IP for **every** router | Owner / ISP network team | Step 1.6 real inventory; enforcement | Discover for 7+ days, stay in monitor mode until the list is complete. Archive lines hold no sender IP, so discovery needs a read-only capture on the server |
 | D-26 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
 | D-27 | Approval to enforce L1/L2 on the production server | Owner | Final rollout only | Not enforced until unknown senders reach zero and a rollback command is ready |
+| D-28 | `chrono` (RustSec: unmaintained) is still pulled in indirectly by `pbjson-types`, which handles proto3 JSON timestamps. Platform time logic uses `jiff` | Engineering | Nothing now; review before production | Keep tracking; replace `pbjson-types` or upgrade when it drops `chrono` |
 
 ## Missing inputs to collect
 

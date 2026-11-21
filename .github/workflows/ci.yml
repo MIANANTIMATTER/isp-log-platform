@@ -20,6 +20,9 @@ env:
   PROTOC_SHA256: "121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278"
   # Must match the interpreter the hashes in scripts/requirements.txt were taken for.
   PYTHON_VERSION: "3.14"
+  # Fuzzing only; production code builds with rust-toolchain.toml.
+  FUZZ_TOOLCHAIN: "nightly-2026-11-01"
+  CARGO_FUZZ_VERSION: "0.13.2"
 
 jobs:
   check:
@@ -85,3 +88,27 @@ jobs:
         env:
           BREAKING_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: make check BREAKING_REF="${BREAKING_REF}"
+
+  fuzz:
+    name: parser fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install protoc
+        run: |
+          curl -fsSLo /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+
+      - name: Install pinned toolchains and cargo-fuzz
+        run: |
+          rustup toolchain install
+          rustup toolchain install "${FUZZ_TOOLCHAIN}" --profile minimal
+          cargo install --locked "cargo-fuzz@${CARGO_FUZZ_VERSION}"
+
+      - name: Fuzz for 60 seconds
+        run: make fuzz-smoke FUZZ_SECONDS=60 FUZZ_TOOLCHAIN="${FUZZ_TOOLCHAIN}"

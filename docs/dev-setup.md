@@ -27,6 +27,11 @@ Project dependencies (pinned in the repo, installed per checkout):
 | prost / prost-build / prost-types / prost-derive | **0.14.4** | `Cargo.toml` (`=`), `Cargo.lock` | Protobuf codegen for `crates/common` |
 | pbjson / pbjson-build / pbjson-types | **0.9.0** | `Cargo.toml`, `Cargo.lock` | proto3 JSON (golden fixtures) |
 | serde / serde_json | **1.0.229 / 1.0.154** | `Cargo.toml`, `Cargo.lock` | JSON in tests |
+| jiff / jiff-tzdb | **0.2.39 / 0.1.9** | `Cargo.toml`, `Cargo.lock` | Time conversion with a timezone database bundled into the binary. `chrono` is not used directly because RustSec lists it as unmaintained |
+| proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
+| criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
+| serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads YAML fixtures in tests only |
+| libfuzzer-sys | **0.4.13** | `fuzz/Cargo.toml`, `fuzz/Cargo.lock` | Fuzz target only |
 | PyYAML | **6.0.3** (cp314 manylinux x86_64 wheel) | `scripts/requirements.txt` (sha256) | YAML loading in helper scripts |
 | fastjsonschema | **2.22.3** | `scripts/requirements.txt` (sha256) | JSON Schema validation (pure Python, no compiled deps) |
 
@@ -179,6 +184,18 @@ case, 1.9M distinct IPs); corpus statistics about 25 s and 25 MB RAM.
 The key, the overrides file and `mapping.json` contain or reveal real values: never commit them
 (`.gitignore` blocks the usual names). `make check-fixtures` runs an IPv4 + IPv6 PII guard over
 committed files.
+
+## Parser benchmark and fuzzing
+
+```bash
+make bench                       # lines per second on one core
+rustup toolchain install nightly-2026-11-01 --profile minimal
+cargo install --locked cargo-fuzz@0.13.2
+make fuzz-smoke FUZZ_SECONDS=60  # seeded from tests/fixtures
+```
+
+The pinned nightly is used **only** for fuzzing. All production code builds with the stable
+toolchain in `rust-toolchain.toml`. A crash is saved under `fuzz/artifacts/` (git-ignored).
 
 ## Docker (dev Kafka and PostgreSQL, ADR 0015)
 

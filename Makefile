@@ -15,6 +15,11 @@ PY   := $(VENV)/bin/python -I
 BREAKING_REF ?= main
 PROTO_BASELINE := proto/canonical/v1/event.proto
 
+# Fuzzing only: production code builds with the stable toolchain in rust-toolchain.toml.
+FUZZ_TOOLCHAIN ?= nightly-2026-11-01
+FUZZ_SECONDS ?= 60
+FUZZ_CORPUS := fuzz/corpus/parse_record
+
 # Shell snippets (evaluated inside recipes, not at parse time).
 #   rust_members : succeeds if the Cargo workspace has at least one member crate
 #   proto_files  : succeeds if there is at least one .proto file under proto/
@@ -22,7 +27,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test validate-configs check-fixtures
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench fuzz-smoke validate-configs check-fixtures
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -59,6 +64,14 @@ buf-breaking: ## Protobuf breaking-change check against BREAKING_REF (default: m
 
 test: ## Run all tests (proto compiles; every expected fixture satisfies the schema rules)
 	@if $(rust_members); then echo "==> cargo test"; cargo test --workspace --all-features; else echo "==> cargo test: skipped (no workspace members yet)"; fi
+
+bench: ## Measure parser throughput (lines per second on one core)
+	@cargo bench -p parser-mikrotik --bench parse
+
+fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
+	@mkdir -p $(FUZZ_CORPUS)
+	@find tests/fixtures -name '*.log' -exec cp -t $(FUZZ_CORPUS) {} +
+	@cargo +$(FUZZ_TOOLCHAIN) fuzz run parse_record $(FUZZ_CORPUS) -- -max_total_time=$(FUZZ_SECONDS) -max_len=16384 -rss_limit_mb=2048 -timeout=5 -print_final_stats=1
 
 validate-configs: ## Validate configs/*.example.yaml against their JSON Schemas (+ self-test)
 	@$(need_venv)
