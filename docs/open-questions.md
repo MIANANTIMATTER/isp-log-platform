@@ -27,7 +27,7 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | D-18 | Production server hardware: CPU, RAM, disks, RAID, network; plus a pilot Rocky 9 VM | Owner / ISP ops | Benchmarks, disk layout, Kafka retention (spec 13) | None; required before performance claims |
 | D-19 | Which IP-representation choice is accepted: canonical text in the contract + 16-byte binary in storage? | Owner (review) | ADR 0004/0005 acceptance | As documented in `docs/schema/canonical-v1.md` section 3 |
 | D-20 | Store the full `raw_message` in every Parquet row, or a reference to the rsyslog archive? | Owner, after step 1.4 measurement | Storage size, evidence policy | Keep `raw_message` until compression is measured both ways |
-| D-21 | Accept the session and port-block schema extension? | Owner (review) | Step 1.1 | Accept ADR 0016 |
+| D-21 | ✅ **Answered 2026-11-21.** The session and port-block schema extension is accepted | Owner | — | Applied: ADR 0016, implemented in step 1.1 |
 | D-22 | When a vendor logs no subscriber name, is a RADIUS/AAA join needed? | Owner | Later search accuracy | Out of scope for now |
 | D-23 | Where do off-server backups go (NAS, another server, external storage)? | Owner / ISP ops | Go-live, restore test | None; required before production |
 | D-24 | How long can the forward be down before backfill is required, and is 50 GB the right queue size? | Owner + engineering | Step 1.8 settings | 50 GB (about 25 min at 2 GB/min), then backfill from the archive |

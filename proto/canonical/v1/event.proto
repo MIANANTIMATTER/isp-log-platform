@@ -134,6 +134,7 @@ message CanonicalEvent {
 
   // ---- Provenance ---------------------------------------------------------------------------
   // The original record text, byte-for-byte (valid UTF-8; invalid UTF-8 goes to quarantine).
+  // A record must have raw_message or raw_archive_ref (ADR 0016).
   string raw_message = 90;
   // Durable reference to the raw evidence (e.g. archive URI + offset). Empty if raw_message is
   // the evidence.
@@ -152,13 +153,29 @@ message CanonicalEvent {
   // Vendor fields with no canonical home. Bounded: at most 16 entries; keys match
   // ^[a-z][a-z0-9_.]{0,63}$; values at most 256 bytes. Promote to a real field via ADR.
   map<string, string> extensions = 110;
+
+  // ---- NAT lifecycle: per-session and port-block sources (ADR 0016) --------------------------
+  // Lifecycle action. Required for NAT_SESSION and NAT_PORT_BLOCK, unspecified otherwise.
+  NatEventAction nat_event_action = 120;
+  // Vendor session id, if logged. At most 128 bytes.
+  optional string session_id = 121;
+  // Active period, if logged. A record with no end time is never treated as ended.
+  google.protobuf.Timestamp session_start_utc = 122;
+  google.protobuf.Timestamp session_end_utc = 123;
+  // Inclusive public port block (0-65535, start <= end). NAT_PORT_BLOCK only; public_port is then
+  // absent and a lookup matches a port within this range during the active period.
+  optional uint32 public_port_start = 124;
+  optional uint32 public_port_end = 125;
+  // VRF or routing instance, if logged. At most 64 bytes.
+  string vrf = 126;
 }
 
 // A record that could not be parsed or validated. Kept with its original payload, never dropped.
 message QuarantineRecord {
   // Same format as CanonicalEvent.event_id.
   string quarantine_id = 1;
-  // Resolved from the trusted transport source; set even when the payload is unusable.
+  // Resolved from the trusted transport source; set even when the payload is unusable. Empty only
+  // for UNKNOWN_DEVICE (stored under the unassigned tenant, ADR 0010).
   string tenant_id = 2;
   uint32 schema_version = 3;
 
@@ -204,6 +221,8 @@ enum Vendor {
   VENDOR_MIKROTIK = 1;
   VENDOR_CISCO = 2;
   VENDOR_HUAWEI = 3;
+  // BNG source until its vendor/platform is confirmed (ADR 0016).
+  VENDOR_BNG = 4;
   VENDOR_OTHER = 99;
 }
 
@@ -213,6 +232,18 @@ enum EventType {
   EVENT_TYPE_NAT_TRANSLATION = 1;
   // A firewall/connection log without translation.
   EVENT_TYPE_FIREWALL_CONNECTION = 2;
+  // One NAT session lifecycle record (ADR 0016).
+  EVENT_TYPE_NAT_SESSION = 3;
+  // One public port-block allocation record (ADR 0016).
+  EVENT_TYPE_NAT_PORT_BLOCK = 4;
+}
+
+// Lifecycle action of a session or port-block record (allocate = CREATE, release = DELETE).
+enum NatEventAction {
+  NAT_EVENT_ACTION_UNSPECIFIED = 0;
+  NAT_EVENT_ACTION_CREATE = 1;
+  NAT_EVENT_ACTION_DELETE = 2;
+  NAT_EVENT_ACTION_UPDATE = 3;
 }
 
 enum EventCategory {
@@ -337,4 +368,6 @@ enum QuarantineReason {
   // Reported router name does not match any device allowed behind this source (ADR 0010).
   QUARANTINE_REASON_DEVICE_IDENTITY_MISMATCH = 13;
   QUARANTINE_REASON_FIELD_TOO_LONG = 14;
+  // The sender is not in device inventory (ADR 0010, ADR 0016).
+  QUARANTINE_REASON_UNKNOWN_DEVICE = 15;
 }

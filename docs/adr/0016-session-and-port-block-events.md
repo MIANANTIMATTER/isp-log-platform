@@ -1,6 +1,6 @@
 # ADR 0016: Schema extension for per-session and port-block NAT events
 
-- **Status:** Proposed. Implemented in Phase 1 step 1.1 after owner review.
+- **Status:** Accepted (approved by the owner on 2026-11-21; implemented in Phase 1 step 1.1)
 - **Date:** 2026-11-21
 
 ## Context
@@ -38,6 +38,15 @@ Validation depends on `event_type`:
 | `destination_ip/port` | required | if logged | if logged |
 | `protocol` | required | required | may be unspecified if not logged |
 | `nat_event_action` | unspecified | required | required |
+
+Further rules fixed during implementation:
+
+- `source_ip` is required for every model. A TCP/UDP session also requires `source_port`.
+- `NAT_PORT_BLOCK` is source NAT only (`nat_type = SNAT`).
+- `connection_state` is required for per-packet records and optional for sessions and port blocks.
+- Session fields and `nat_event_action` must be absent on per-packet records.
+- These checks are **producer-side** (`crates/common/src/validation.rs`). Consumers still tolerate
+  enum values added by newer schema versions.
 
 Other rules:
 

@@ -2,13 +2,11 @@
 
 - **Contract:** [`proto/canonical/v1/event.proto`](../../proto/canonical/v1/event.proto), package
   `canonical.v1`
-- **Status:** Proposed for review (Phase 0). Decisions: ADR 0004 (format and evolution), ADR 0008
-  (identity), ADR 0009 (time), ADR 0010 (tenancy).
+- **Status:** Proposed for review, with the ADR 0016 extension accepted. Decisions: ADR 0004 (format
+  and evolution), ADR 0008 (identity), ADR 0009 (time), ADR 0010 (tenancy), ADR 0016 (event models).
 - **Executable examples:** `tests/fixtures/**/*.expected.json` (proto3 JSON, proto field names).
   `cargo test` loads every one of them strictly and checks the rules in this document.
-
-> **Pending extension:** per-session and port-block events, the BNG vendor and `UNKNOWN_DEVICE` are
-> proposed in ADR 0016 and implemented in Phase 1 step 1.1.
+- **Shared rules:** [`crates/common/src/validation.rs`](../../crates/common/src/validation.rs).
 
 ## 1. Records
 
@@ -19,10 +17,27 @@
 | `IngestRef` | Embedded in both: where the record was read from. | |
 
 "Required" below means: a valid record of that type always has a non-empty / non-default value.
-Proto3 cannot express "required"; the rule is enforced by the parser and by `crates/common/tests`.
+Proto3 cannot express "required"; the rule is enforced by the shared producer-side validation. The
+requirements of network and NAT fields depend on the event model (section 2.1).
 "Absent" means empty string, unset `optional`, empty list, or enum `*_UNSPECIFIED`.
 
 ## 2. `CanonicalEvent` fields
+
+### 2.1 Event models (ADR 0016)
+
+| Rule | `NAT_TRANSLATION` (MikroTik, per packet) | `FIREWALL_CONNECTION` | `NAT_SESSION` | `NAT_PORT_BLOCK` |
+|---|---|---|---|---|
+| `source_ip` | required | required | required | required |
+| `source_port` (TCP/UDP) | required | required | required | if logged |
+| `destination_ip/port` | required | required | if logged | if logged |
+| `protocol` | required | required | required | may be unspecified |
+| `private_ip`, `public_ip` | required | must be absent | required | required |
+| `public_port` (TCP/UDP) | required | must be absent | required | **must be absent** |
+| `public_port_start/end` | absent | absent | absent | **required**, start <= end |
+| `nat_type` | SNAT or DNAT | NONE | SNAT or DNAT | SNAT |
+| `connection_state` | required | required | optional | optional |
+| `nat_event_action` | unspecified | unspecified | required | required |
+| `session_id`, session times | absent | absent | if logged | if logged |
 
 ### Identity
 
@@ -59,7 +74,7 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 
 | Field | Type | Req | Absent allowed | Validation | Example |
 |---|---|---|---|---|---|
-| `event_type` | enum `EventType` | yes | no | `NAT_TRANSLATION` or `FIREWALL_CONNECTION` | `EVENT_TYPE_NAT_TRANSLATION` |
+| `event_type` | enum `EventType` | yes | no | `NAT_TRANSLATION`, `FIREWALL_CONNECTION`, `NAT_SESSION` or `NAT_PORT_BLOCK` | `EVENT_TYPE_NAT_TRANSLATION` |
 | `event_category` | enum `EventCategory` | yes | no | | `EVENT_CATEGORY_NETWORK` |
 | `vendor_event_code` | string | no | yes | vendor message id where one exists (not MikroTik) | |
 | `parser_id` | string | yes | no | `^[a-z][a-z0-9-]{1,62}$` | `mikrotik-firewall-nat` |
@@ -70,12 +85,12 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 | Field | Type | Req | Absent allowed | Validation | Example |
 |---|---|---|---|---|---|
 | `ip_family` | enum `IpFamily` | yes | no | equals the family of every IP field | `IP_FAMILY_IPV4` |
-| `protocol` | enum `Protocol` | yes | no | `PROTOCOL_OTHER` + `protocol_number` for anything else | `PROTOCOL_UDP` |
-| `protocol_number` | optional uint32 | when known | yes | IANA number 0-255 | `17` |
+| `protocol` | enum `Protocol` | yes | port-block records only | `PROTOCOL_OTHER` + `protocol_number` for anything else | `PROTOCOL_UDP` |
+| `protocol_number` | optional uint32 | when known | yes | IANA number 0-255; must match `protocol` | `17` |
 | `source_ip` | string | yes | no | canonical IP (section 3) | `198.18.173.17` |
-| `source_port` | optional uint32 | TCP/UDP | yes for ICMP | 0-65535 | `57144` |
-| `destination_ip` | string | yes | no | canonical IP; private destinations are valid | `198.51.100.1` |
-| `destination_port` | optional uint32 | TCP/UDP | yes for ICMP | 0-65535 | `443` |
+| `source_port` | optional uint32 | see 2.1 | yes for ICMP | 0-65535 | `57144` |
+| `destination_ip` | string | see 2.1 | when not logged | canonical IP; private destinations are valid | `198.51.100.1` |
+| `destination_port` | optional uint32 | see 2.1 | yes for ICMP | 0-65535; needs `destination_ip` | `443` |
 | `icmp_type` / `icmp_code` | optional uint32 | ICMP | yes otherwise | 0-255 | `8` / `0` |
 
 ### NAT: the CGNAT search key is `public_ip + public_port + protocol + event_time_utc`
@@ -93,7 +108,7 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 
 | Field | Type | Req | Absent allowed | Validation | Example |
 |---|---|---|---|---|---|
-| `connection_state` | enum | yes | no | from `connection-state:` | `CONNECTION_STATE_NEW` |
+| `connection_state` | enum | see 2.1 | sessions and port blocks | from `connection-state:` | `CONNECTION_STATE_NEW` |
 | `tcp_flags` | repeated `TcpFlag` | no | yes | TCP only; order as logged; no unknown values | `[TCP_FLAG_ACK, TCP_FLAG_PSH]` |
 | `input_interface` | string | no | yes | as logged; MikroTik `<...>` brackets removed, inner whitespace kept | `pppoe-xanoxy.141 ` |
 | `output_interface` | string | no | yes | as logged | `ether4` |
@@ -120,7 +135,7 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 
 | Field | Type | Req | Absent allowed | Validation | Example |
 |---|---|---|---|---|---|
-| `raw_message` | string | yes | no | the full original record, byte-for-byte | `Nov 19 00:20:00 EXAMPLE-BRAS-R2 ...` |
+| `raw_message` | string | this **or** `raw_archive_ref` | if a reference exists | the full original record, byte-for-byte; at most `ingest.max_message_bytes` | `Nov 19 00:20:00 EXAMPLE-BRAS-R2 ...` |
 | `raw_archive_ref` | string | no | yes | durable pointer to raw evidence when `raw_message` is not the evidence | |
 | `ingest_ref` | `IngestRef` | yes | no | `stream` + `position` (section 4) | `{stream: "kafka:raw.syslog:<topic-id>/3", position: "1844674"}` |
 
@@ -142,6 +157,22 @@ Validation flags: `YEAR_INFERRED`, `TIMEZONE_FROM_DEVICE_CONFIG`, `REPEATED_MESS
 |---|---|---|---|
 | `extensions` | map<string,string> | at most 16 entries; key `^[a-z][a-z0-9_.]{0,63}$`; value at most 256 bytes. Promote frequently used keys to real fields via ADR. | `{"syslog.facility": "16", "syslog.severity": "6"}` |
 
+### NAT lifecycle (per-session and port-block sources)
+
+| Field | Type | Req | Validation | Example |
+|---|---|---|---|---|
+| `nat_event_action` | enum `NatEventAction` | sessions and port blocks | `CREATE`, `DELETE` or `UPDATE` (allocate = `CREATE`, release = `DELETE`) | `NAT_EVENT_ACTION_CREATE` |
+| `session_id` | optional string | if logged | 1-128 bytes | `session-0001` |
+| `session_start_utc`, `session_end_utc` | Timestamp | if logged | start <= end; a record without an end is never treated as ended | `2026-11-18T19:20:00Z` |
+| `public_port_start`, `public_port_end` | optional uint32 | port blocks | inclusive, 0-65535, start <= end | `1024`, `2047` |
+| `vrf` | string | if logged | at most 64 bytes | `vrf-example` |
+
+### General bounds
+
+Timestamps must be from `2000-01-01T00:00:00Z` up to, but not including, `2100-01-01T00:00:00Z`, so
+routers with an unset clock are caught. Ordinary text fields are at most 256 bytes.
+`packet_length` is at most 65,535 for IPv4 and 65,575 for IPv6.
+
 ## 3. IP address representation (one representation for IPv4 and IPv6)
 
 **Contract form: canonical text.** IPv4 as dotted quad without leading zeros (`203.0.113.7`);
@@ -154,7 +185,7 @@ Why text in the contract:
   exports. The golden fixtures are reviewable by people, which matters most while parser
   correctness is being established.
 - Canonicalization is enforced (parse, then re-format, and the result must be identical; tested in
-  `crates/common/tests/fixtures.rs`), which removes the usual text pitfalls (leading zeros, case,
+  `crates/common/src/validation.rs`), which removes the usual text pitfalls (leading zeros, case,
   mapped forms) that would otherwise cause missed lookups.
 
 Why not text in storage: storage and indexes (ADR 0005) use a derived 16-byte binary form so
@@ -178,12 +209,13 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 | Field | Type | Req | Rule |
 |---|---|---|---|
 | `quarantine_id` | string | yes | same format as `event_id` |
-| `tenant_id` | string | yes | from the transport source, even when nothing else is known |
+| `tenant_id` | string | yes, except `UNKNOWN_DEVICE` | from the transport source, even when nothing else is known |
 | `schema_version` | uint32 | yes | `1` |
 | `receive_time_utc` | Timestamp | yes | |
 | `device_id` | string | when resolved | set **together with** `parser_id`/`parser_version` iff the device was resolved |
-| `source_address`, `collector_id` | string | yes | |
-| `vendor` | enum | yes | vendor expected for this source from inventory |
+| `source_address` | string | yes, except `UNKNOWN_DEVICE` without a valid envelope | canonical IP |
+| `collector_id` | string | yes | |
+| `vendor` | enum | yes, except `UNKNOWN_DEVICE` | vendor expected for this source from inventory |
 | `parser_id`, `parser_version` | string | when resolved | |
 | `reason` | enum `QuarantineReason` | yes | never `UNSPECIFIED` |
 | `reason_detail` | string | yes | machine-readable `key=value ...`, at most 512 bytes |
@@ -201,7 +233,8 @@ Two byte-identical lines therefore get two ids (fixture `mikrotik/identical-dupl
 | 2 | length > `ingest.max_message_bytes` | `MESSAGE_TOO_LARGE` | `malformed/message-too-large` |
 | 3 | not valid UTF-8 | `INVALID_UTF8` | `malformed/invalid-utf8` |
 | 4 | no RFC 5424 / RFC 3164 header | `MISSING_SYSLOG_HEADER` | `malformed/missing-syslog-header` |
-| 5 | `(source, tag)` not an enabled device | `DEVICE_IDENTITY_MISMATCH` | `malformed/device-identity-mismatch` |
+| 5 | sender is not in inventory | `UNKNOWN_DEVICE` | (added with the inventory, step 1.6) |
+| 5 | known source, but `(source, tag)` is not an enabled device | `DEVICE_IDENTITY_MISMATCH` | `malformed/device-identity-mismatch` |
 | 6 | timestamp impossible | `INVALID_TIMESTAMP` | `malformed/invalid-timestamp` |
 | 6 | no offset and no device timezone | `AMBIGUOUS_TIMESTAMP` | `malformed/ambiguous-timestamp` |
 | 7 | body is not the vendor's log shape | `UNSUPPORTED_FORMAT` | `malformed/unsupported-format` |

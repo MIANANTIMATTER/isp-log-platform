@@ -22,8 +22,8 @@ files; live traffic is connected only after the system is complete and then runs
 
 | Step | Scope | Gate items assigned from Step 1.0 |
 |---|---|---|
-| 1.0 | Phase 0 gate, gap list, ADRs 0014-0016 | **This step** |
-| 1.1 | Schema crate: shared validation, round-trip tests | Implement ADR 0016; relax the raw-evidence rule |
+| 1.0 ✅ | Phase 0 gate, gap list, ADRs 0014-0016 | Done |
+| 1.1 ✅ | Schema crate: shared validation, round-trip tests | Done: ADR 0016 implemented; raw-evidence rule relaxed |
 | 1.2 | `parser-core` + `parser-mikrotik` (pure library), proptest, fuzz, benchmark | Pinned nightly or equivalent for `cargo fuzz` |
 | 1.3 | `isp-parse` offline CLI + real-log runbook | Resolve mixed-router minute files by router name within one tenant; static musl build |
 | 1.4 | Segment writer: Parquet + Zstd, safe publication, late data | Measure compression with and without `raw_message` (D-20) |
