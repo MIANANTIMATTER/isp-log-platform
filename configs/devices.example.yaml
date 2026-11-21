@@ -47,7 +47,7 @@ devices:
     firmware: "RouterOS 7.x"        # placeholder; record the exact version per router (D-01)
     parser:
       parser_id: mikrotik-firewall-nat
-      parser_version: "0.1.0"
+      parser_version: "0.2.0"
     identity:
       source_addresses: [192.0.2.12]
       tls_identity: null            # certificate subject/SAN when mTLS is available
@@ -79,7 +79,7 @@ devices:
     firmware: "RouterOS 7.x"
     parser:
       parser_id: mikrotik-firewall-nat
-      parser_version: "0.1.0"
+      parser_version: "0.2.0"
     identity:
       source_addresses: [192.0.2.11]
       tls_identity: null
@@ -111,7 +111,7 @@ devices:
     firmware: "RouterOS 7.x"
     parser:
       parser_id: mikrotik-firewall-nat
-      parser_version: "0.1.0"
+      parser_version: "0.2.0"
     identity:
       source_addresses: [192.0.2.13]
       tls_identity: null
@@ -143,7 +143,7 @@ devices:
     firmware: "RouterOS 7.x"
     parser:
       parser_id: mikrotik-firewall-nat
-      parser_version: "0.1.0"
+      parser_version: "0.2.0"
     identity:
       source_addresses: [192.0.2.14]
       tls_identity: null
@@ -177,7 +177,7 @@ devices:
     firmware: "RouterOS 7.x"
     parser:
       parser_id: mikrotik-firewall-nat
-      parser_version: "0.1.0"
+      parser_version: "0.2.0"
     identity:
       source_addresses: [192.0.2.90]
       tls_identity: null

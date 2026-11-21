@@ -71,6 +71,14 @@ BODY:   ^(\S+) (\S+): in:(<[^>]*>|\S+) out:([^,\s]+), (.*?)proto ([A-Z0-9]+)(?: 
 15. **Same flow logged several times** with different `len` values (`xanoxy.141`: 1278 and 110; `Es74-xb`: 1278, 1278, 109). These are separate packets. Keep every one.
 16. **Not seen yet but expected:** ICMP lines have no ports (`proto ICMP (type 8, code 0)`), plus `dstnat`, IPv6, and non-`forward` chains. Unknown shapes go to **quarantine with a reason** and are never discarded.
 
+17. **RouterOS topics in the header (real sample, 2026-11-21):** some routers log
+    `<ip> firewall,info <router>: <router> forward: ...`. A collapsed repeat then reads
+    `firewall,info message repeated N times: [ <router>: <router> forward: ...]`.
+18. **Spaces in the `out:` interface name:** for example `out:uplink 1,`. The name ends at the comma.
+19. **Optional `prio F->T` clause** between the NAT clause and `len`, for example `prio 7->0`.
+20. **Non-router lines in the same file:** the log server's own OS messages, and a stray Ctrl-Z byte
+    after a Windows file copy. These are quarantined and never parsed as NAT records.
+
 ## 4. Timestamp rules (decision needed)
 
 - The log has **no year and no timezone** (RFC3164).

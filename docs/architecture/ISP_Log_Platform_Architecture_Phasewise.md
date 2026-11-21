@@ -298,6 +298,10 @@ Peaks are higher. The target is **≥ 3× peak**, so the system can catch up aft
 
 ---
 
+**Real sample (2026-11-21):** with its dominant flows removed, Parquet compressed 5.55:1 with the raw
+line and 11.74:1 without it, and the raw archive 15.58:1 at Zstd level 6. These replace the synthetic and
+assumed ratios above for planning: option B is about 38.7 TB at 2 GB/min for 90 days. See `docs/measurements/2026-11-21-real-log-sample.md`.
+
 ## 9. How search works
 
 ```text
@@ -443,7 +447,7 @@ Step 0 ──► Phase 0 ──► Phase 1 ────────────�
 | 1.2 | Parser core + **MikroTik parser** | `crates/parser-core`, `crates/parser-mikrotik`, fuzz + property tests | ✅ |
 | 1.3 | `isp-parse` CLI (static, runs on Rocky) | Parse real files read-only, get counts | ✅ |
 | 1.4 | **Segment writer**: Parquet + Zstd, safe publish | `isp-segment`, synthetic: 42k rows/s, 3.8:1 / 9.3:1 | 🟡 code complete, commit pending |
-| **➡️ checkpoint** | **Real-log measurement**: parse rate, quarantine reasons, compression, shard scaling, D-20 decision | Real numbers | ⬜ waits for real logs |
+| **➡️ checkpoint** | **Real-log measurement**: parse rate, quarantine reasons, compression, shard scaling, D-20 decision | First sample done (3 minutes): 99.967% parsed. A busy hour is still needed | 🟡 in progress |
 | 1.5 | PostgreSQL catalog + migrations + reconciliation | Files registered only after publish | ⬜ |
 | 1.6 | Device inventory + **admission L3–L5** (NAT pools, router-name match) + **monitoring fields** (silence minutes, mute, notify) with JSON Schema and defaults | Add/disable router with no code change (AT-01) | ⬜ |
 | 1.7 | Kafka topics, envelope, single-node durability | 3 topics, acks=all, idempotent | ⬜ |
@@ -568,6 +572,7 @@ metrics on /metrics          — NO search, NO UI yet —
 | D-27 | Approval to enforce L1/L2 on the production server | You | Go-live |
 | D-30 | NAT pools, subscriber ranges and sender IP per router (for L3/L5 checks) | Network team | Step 1.6 |
 | D-31 | Late window (proposed 24 h) | You | Step 1.6 |
+| D-32 | Kafka partition key: one router carried 83% of the sample | Engineering + you | Step 1.7 |
 | — | BNG / Cisco / Huawei: platform, version, **sample lines** | Network team | Phase 3 |
 
 ---

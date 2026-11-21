@@ -1,0 +1,117 @@
+{
+  "events": [
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/routeros-topics.log@0",
+      "schema_version": 1,
+      "event_time_utc": "2026-10-31T23:35:00Z",
+      "source_timestamp": "Nov  1 04:35:00",
+      "source_timezone": "Asia/Karachi",
+      "receive_time_utc": "2026-10-31T23:35:01Z",
+      "device_id": "dev-bras-r6",
+      "device_hostname": "EXAMPLE-BRAS-R6",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR2116-12G-4S+",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-BRAS-R6",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.2.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_UDP",
+      "protocol_number": 17,
+      "source_ip": "198.19.212.53",
+      "source_port": 1190,
+      "destination_ip": "198.51.100.20",
+      "destination_port": 3478,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "198.19.212.53",
+      "private_port": 1190,
+      "public_ip": "203.0.113.197",
+      "public_port": 1190,
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "input_interface": "pppoe-p-3bqzhrl-7",
+      "output_interface": "uplink 1",
+      "firewall_chain": "forward",
+      "subscriber_ref": "p-3bqzhrl-7",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE",
+      "packet_length": 80,
+      "repeat_count": 1,
+      "raw_message": "Nov  1 04:35:00 192.0.2.12 firewall,info EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-p-3bqzhrl-7> out:uplink 1, connection-state:new,snat src-mac C7:7F:72:3B:5D:E3, proto UDP, 198.19.212.53:1190->198.51.100.20:3478, NAT (198.19.212.53:1190->203.0.113.197:1190)->198.51.100.20:3478, len 80",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/routeros-topics.log",
+        "position": "0"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [
+        "VALIDATION_FLAG_YEAR_INFERRED",
+        "VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG"
+      ],
+      "source_mac": "C7:7F:72:3B:5D:E3",
+      "extensions": {
+        "syslog.topics": "firewall,info"
+      }
+    },
+    {
+      "tenant_id": "tenant-example",
+      "event_id": "fixture:mikrotik/routeros-topics.log@297",
+      "schema_version": 1,
+      "event_time_utc": "2026-10-31T23:35:00Z",
+      "source_timestamp": "Nov  1 04:35:00",
+      "source_timezone": "Asia/Karachi",
+      "receive_time_utc": "2026-10-31T23:35:01Z",
+      "device_id": "dev-bras-r6",
+      "device_hostname": "EXAMPLE-BRAS-R6",
+      "vendor": "VENDOR_MIKROTIK",
+      "model": "CCR2116-12G-4S+",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "syslog_tag": "EXAMPLE-BRAS-R6",
+      "event_type": "EVENT_TYPE_NAT_TRANSLATION",
+      "event_category": "EVENT_CATEGORY_NETWORK",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.2.0",
+      "ip_family": "IP_FAMILY_IPV4",
+      "protocol": "PROTOCOL_TCP",
+      "protocol_number": 6,
+      "source_ip": "198.19.119.94",
+      "source_port": 44801,
+      "destination_ip": "198.51.100.21",
+      "destination_port": 80,
+      "nat_type": "NAT_TYPE_SNAT",
+      "private_ip": "198.19.119.94",
+      "private_port": 44801,
+      "public_ip": "203.0.113.197",
+      "public_port": 44801,
+      "translation_direction": "TRANSLATION_DIRECTION_OUTBOUND",
+      "connection_state": "CONNECTION_STATE_NEW",
+      "input_interface": "pppoe-i-3haonk",
+      "output_interface": "uplink 1",
+      "firewall_chain": "forward",
+      "subscriber_ref": "i-3haonk",
+      "subscriber_ref_source": "SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE",
+      "packet_length": 44,
+      "repeat_count": 1,
+      "raw_message": "Nov  1 04:35:00 192.0.2.12 firewall,info EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-i-3haonk> out:uplink 1, connection-state:new,snat proto TCP (SYN), 198.19.119.94:44801->198.51.100.21:80, NAT (198.19.119.94:44801->203.0.113.197:44801)->198.51.100.21:80, len 44",
+      "ingest_ref": {
+        "stream": "fixture:mikrotik/routeros-topics.log",
+        "position": "297"
+      },
+      "parse_status": "PARSE_STATUS_OK",
+      "validation_flags": [
+        "VALIDATION_FLAG_YEAR_INFERRED",
+        "VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG"
+      ],
+      "tcp_flags": [
+        "TCP_FLAG_SYN"
+      ],
+      "extensions": {
+        "syslog.topics": "firewall,info"
+      }
+    }
+  ],
+  "quarantined": []
+}

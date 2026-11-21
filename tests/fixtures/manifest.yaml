@@ -331,6 +331,77 @@ fixtures:
 
 # Cases required by docs/spec/PHASE0_PROMPT.md step 5 and MIKROTIK_LOG_FORMAT.md section 6 that have
 # NO fixture yet, because no real sample exists. Never invent vendor syntax to fill these.
+  - id: mikrotik/routeros-topics
+    input: mikrotik/routeros-topics.log
+    expected: mikrotik/routeros-topics.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "rsys.log minute file, firewall,info header form"
+    receive_time_utc: "2026-10-31T23:35:01Z"
+    source_address: 192.0.2.12
+    cases: [routeros-topics, out-interface-space, udp, tcp-syn, src-mac-present, src-mac-absent, double-space]
+    description: "RouterOS topics between host and tag; the out interface name contains a space."
+  - id: mikrotik/routeros-topics-repeated
+    input: mikrotik/routeros-topics-repeated.log
+    expected: mikrotik/routeros-topics-repeated.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "rsys.log minute file, firewall,info header form"
+    receive_time_utc: "2026-10-31T23:35:01Z"
+    source_address: 192.0.2.12
+    cases: [routeros-topics, repeated-message, out-interface-space]
+    description: "Collapsed repeat in the topics form: the tag is inside the wrapper; one row with repeat_count=N."
+  - id: mikrotik/priority-clause
+    input: mikrotik/priority-clause.log
+    expected: mikrotik/priority-clause.expected.json
+    origin: real-anonymized
+    shape_verified: true
+    provenance: "rsys.log minute file, prio clause"
+    receive_time_utc: "2026-10-31T23:35:02Z"
+    source_address: 192.0.2.11
+    cases: [priority-clause, udp, tcp-ack-fin]
+    description: "Optional ', prio F->T' before len, preserved in extensions as mikrotik.prio."
+  - id: malformed/bad-priority
+    input: malformed/bad-priority.log
+    expected: malformed/bad-priority.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "priority-clause line 1 with a broken prio value"
+    receive_time_utc: "2026-10-31T23:35:01Z"
+    source_address: 192.0.2.11
+    cases: [bad-priority]
+    description: "A broken prio clause is quarantined, never ignored."
+  - id: malformed/out-name-missing-comma
+    input: malformed/out-name-missing-comma.log
+    expected: malformed/out-name-missing-comma.expected.json
+    origin: real-anonymized-modified
+    shape_verified: true
+    provenance: "routeros-topics line 1 without the comma after the interface"
+    receive_time_utc: "2026-10-31T23:35:01Z"
+    source_address: 192.0.2.12
+    cases: [out-name-missing-comma]
+    description: "An interface name with spaces cannot swallow the next field."
+  - id: malformed/collector-own-line
+    input: malformed/collector-own-line.log
+    expected: malformed/collector-own-line.expected.json
+    origin: synthetic
+    shape_verified: true
+    provenance: "shape of the log server's own OS lines in rsys.log; wording replaced"
+    receive_time_utc: "2026-10-31T23:35:01Z"
+    source_address: 192.0.2.250
+    cases: [collector-own-line]
+    description: "The log server's own OS messages are in the same file. They are kept and quarantined."
+  - id: malformed/ctrl-z-byte
+    input: malformed/ctrl-z-byte.log
+    expected: malformed/ctrl-z-byte.expected.json
+    origin: real
+    shape_verified: true
+    provenance: "last byte of rsys.log (Windows end-of-file marker, no sensitive data)"
+    receive_time_utc: "2026-10-31T23:35:01Z"
+    source_address: 192.0.2.12
+    cases: [ctrl-z-byte]
+    description: "A stray Ctrl-Z byte left by a Windows file copy is quarantined."
+
 missing:
   - case: dstnat
     reason: "No MikroTik dstnat line in the real sample; exact RouterOS syntax unconfirmed."

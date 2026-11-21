@@ -2,7 +2,8 @@
 
 - **Status:** D-02 **pending measurement**. The project owner is measuring real MB/min and events
   per second (EPS) on the log server. Every number below is arithmetic on assumptions, **not** a
-  sizing or throughput claim (spec 13, 17.1).
+  sizing or throughput claim (spec 13, 17.1). Measured results from the first real sample are in
+  `docs/measurements/2026-11-21-real-log-sample.md`.
 - **Units:** decimal (1 MB = 10^6 bytes, 1 GB = 10^9, 1 TB = 10^12, 1 PB = 10^15). Year = 365 days.
 
 ## 1. The inconsistency in the spec (D-02)
@@ -136,6 +137,14 @@ not a production figure. Measure real files with `docs/runbooks/measure-real-log
 - **Raw evidence (D-08, D-20):** if the existing rsyslog archive stays the raw evidence store, do not
   count `raw_archive_retained` twice. Storing `raw_message` in every Parquet row may significantly
   increase normalized size; step 1.4 measures it both ways.
+
+### First real sample (2026-11-21)
+
+Three minutes, 920,806 lines, average line 273.85 bytes, on the same laptop. At that line size,
+2 GB/min is **121,721 EPS** and 4 GB/min is **243,441 EPS**. Eight writer shards reached about
+197,000 rows/s. With the dominant flows removed, Parquet compressed **5.55:1** with `raw_message` and
+**11.74:1** without it, and the raw archive compressed **15.58:1** at Zstd level 6. This is not a
+sizing figure: the sample is short and one flow dominates two of its minutes. See `docs/measurements/2026-11-21-real-log-sample.md`.
 
 ## 5. Measurement method
 

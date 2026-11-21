@@ -78,7 +78,7 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 | `event_category` | enum `EventCategory` | yes | no | | `EVENT_CATEGORY_NETWORK` |
 | `vendor_event_code` | string | no | yes | vendor message id where one exists (not MikroTik) | |
 | `parser_id` | string | yes | no | `^[a-z][a-z0-9-]{1,62}$` | `mikrotik-firewall-nat` |
-| `parser_version` | string | yes | no | semver | `0.1.0` |
+| `parser_version` | string | yes | no | semver | `0.2.0` |
 
 ### Network: the packet as logged, before translation
 
@@ -271,7 +271,7 @@ schema names cannot be renamed (section 7), so the policy names map to them:
 | `clock_skew` | `CLOCK_SKEW` |
 | `invalid_field` | `INVALID_IP_ADDRESS`, `INVALID_PORT`, `FIELD_TOO_LONG`, `INVALID_FIELD` |
 
-## 6. Vendor mapping: MikroTik (`mikrotik-firewall-nat` 0.1.0)
+## 6. Vendor mapping: MikroTik (`mikrotik-firewall-nat` 0.2.0)
 
 Grammar: `docs/spec/MIKROTIK_LOG_FORMAT.md` section 2. The Phase 1 parser is a **token parser**;
 the reference regexes there are a test oracle only.
@@ -280,10 +280,11 @@ the reference regexes there are a test oracle only.
 |---|---|---|
 | `Mmm D HH:MM:SS` (header) | `source_timestamp`, `event_time_utc` | ADR 0009: year inferred, device timezone |
 | header hostname | (not stored; kept in `raw_message`) | operator-assigned label, not needed (D-11) |
+| RouterOS topics between host and tag (`firewall,info`, optional) | `extensions["syslog.topics"]` | preserved |
 | header tag | `syslog_tag` | must match inventory `reported_name` and the body prefix |
 | `<prefix> <chain>:` | `firewall_chain` | prefix == tag |
 | `in:<IN>` | `input_interface` (brackets removed) | `<pppoe-NAME>` -> `subscriber_ref` = trimmed NAME |
-| `out:<OUT>` | `output_interface` | |
+| `out:<OUT>` | `output_interface` | ends at the comma; may contain single spaces |
 | `packet-mark:<m>` (optional, any position) | `packet_mark` | parse as key/value, not by position |
 | other `key:value` token before `proto` | `extensions["mikrotik.<key>"]` | preserved, never ignored; `-` becomes `_` |
 | `connection-state:<s>,<nat>` | `connection_state`, `nat_type` | `snat` -> `SNAT` + `OUTBOUND` |
@@ -291,6 +292,7 @@ the reference regexes there are a test oracle only.
 | `proto <P> (<FLAGS>)` | `protocol`, `protocol_number`, `tcp_flags` | flags only for TCP |
 | `A:pa->B:pb` | `source_ip/port`, `destination_ip/port` | |
 | `NAT (A:pa->X:px)->B:pb` | `private_ip/port` = A:pa, `public_ip/port` = X:px | inner A:pa and B:pb must equal the packet tuple |
+| `prio F->T` (optional, before `len`) | `extensions["mikrotik.prio"]` | preserved as written |
 | `len N` | `packet_length` | per packet |
 | `message repeated K times: [ ... ]` | `repeat_count` = K | inner body parsed; one record |
 | ICMP: `proto ICMP (type T, code C), A->B, NAT (A->X)->B` | `icmp_type`, `icmp_code`, no ports | **shape unverified**: synthetic fixture only |

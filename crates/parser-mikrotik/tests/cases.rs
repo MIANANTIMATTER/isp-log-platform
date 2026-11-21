@@ -339,3 +339,103 @@ fn truncation_at_every_byte() {
         }
     }
 }
+
+const TOPICS: &str = "Nov 19 00:20:00 192.0.2.12 firewall,info";
+const R6: &str = "EXAMPLE-BRAS-R6";
+
+#[test]
+fn routeros_topics_header_is_read_and_preserved() {
+    let e = accept(&format!(
+        "{TOPICS} {R6}: {R6} forward: in:<pppoe-user1> out:uplink 1, {STATE} proto UDP, {TUPLE}"
+    ));
+    assert_eq!(e.syslog_tag, R6);
+    assert_eq!(e.extensions["syslog.topics"], "firewall,info");
+    assert_eq!(e.output_interface, "uplink 1");
+    assert_eq!(e.repeat_count, 1);
+}
+
+#[test]
+fn collapsed_repeat_with_topics_is_one_row() {
+    let body = format!("{R6} forward: in:<pppoe-user1> out:ether4, {STATE} proto UDP, {TUPLE}");
+    let e = accept(&format!(
+        "{TOPICS} message repeated 3 times: [ {R6}: {body}]"
+    ));
+    assert_eq!(e.repeat_count, 3);
+    assert_eq!(e.syslog_tag, R6);
+    assert_eq!(e.extensions["syslog.topics"], "firewall,info");
+
+    let wrong_tag = format!("{TOPICS} message repeated 3 times: [ OTHER-ROUTER: {body}]");
+    assert_eq!(reject(&wrong_tag).reason(), R::DeviceIdentityMismatch);
+    let wrong_prefix = format!(
+        "{TOPICS} message repeated 3 times: [ {R6}: OTHER-ROUTER forward: in:<pppoe-user1> out:ether4, {STATE} proto UDP, {TUPLE}]"
+    );
+    assert_eq!(reject(&wrong_prefix).reason(), R::DeviceIdentityMismatch);
+}
+
+#[test]
+fn text_that_only_resembles_topics_has_no_header() {
+    let rest =
+        format!("{R6}: {R6} forward: in:<pppoe-user1> out:ether4, {STATE} proto UDP, {TUPLE}");
+    for topics in [
+        "Firewall,Info",
+        "firewall,",
+        ",info",
+        "firewall,,info",
+        "firewall info",
+    ] {
+        let q = reject(&format!("Nov 19 00:20:00 192.0.2.12 {topics} {rest}"));
+        assert_eq!(q.reason(), R::MissingSyslogHeader, "{topics}");
+    }
+    let q = reject(&format!(
+        "{TOPICS} message repeated 3 times: [ no tag here]"
+    ));
+    assert_eq!(q.reason(), R::MissingSyslogHeader);
+}
+
+#[test]
+fn priority_clause_is_preserved() {
+    let tuple = TUPLE.replace(", len 60", ", prio 7->0, len 60");
+    let e = accept(&format!(
+        "{HEAD} in:<pppoe-user1> out:ether4, {STATE} proto UDP, {tuple}"
+    ));
+    assert_eq!(e.extensions["mikrotik.prio"], "7->0");
+    assert_eq!(e.packet_length, Some(60));
+}
+
+#[test]
+fn broken_priority_clause_is_quarantined() {
+    for value in ["7", "7->", "->0", "x->0", "1000->0", "1->2->3", "7=>0"] {
+        let tuple = TUPLE.replace(", len 60", &format!(", prio {value}, len 60"));
+        let q = reject(&format!(
+            "{HEAD} in:<pppoe-user1> out:ether4, {STATE} proto UDP, {tuple}"
+        ));
+        assert_eq!(q.reason(), R::MalformedSyntax, "{value}");
+    }
+    let tuple = TUPLE.replace(", len 60", ", prio 7->0, len 60");
+    let duplicate =
+        format!("{HEAD} in:<pppoe-user1> out:ether4, {STATE} prio:9 proto UDP, {tuple}");
+    assert_eq!(reject(&duplicate).reason(), R::MalformedSyntax);
+}
+
+#[test]
+fn out_interface_may_contain_single_spaces_only() {
+    for name in ["uplink 1", "UP-LINK_2.a b", "a b c"] {
+        let e = accept(&line(&format!("<pppoe-user1> out:{name}"), STATE, "UDP"));
+        assert_eq!(e.output_interface, name);
+    }
+    for name in [
+        "uplink  1",
+        " uplink",
+        "uplink 1 ",
+        "uplink\t1",
+        "uplink 1 connection-state:new",
+    ] {
+        let q = reject(&line(&format!("<pppoe-user1> out:{name}"), STATE, "UDP"));
+        assert_eq!(q.reason(), R::MalformedSyntax, "{name:?}");
+    }
+}
+
+#[test]
+fn stray_ctrl_z_byte_is_quarantined() {
+    assert_eq!(reject("\u{1a}").reason(), R::MissingSyslogHeader);
+}

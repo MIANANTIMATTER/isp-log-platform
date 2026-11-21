@@ -46,6 +46,8 @@ pub struct SyslogHeader<'a> {
     pub time: HeaderTime<'a>,
     /// Hostname field, as reported.
     pub hostname: &'a str,
+    /// RouterOS topics between the hostname and the tag (e.g. `firewall,info`), if present.
+    pub topics: Option<&'a str>,
     /// Tag or RFC 5424 APP-NAME, as reported.
     pub tag: &'a str,
     /// Message after the header.
@@ -97,6 +99,7 @@ fn parse_rfc5424(text: &str) -> Option<SyslogHeader<'_>> {
         pri: Some(pri),
         time: HeaderTime::Rfc5424 { text: time },
         hostname,
+        topics: None,
         tag,
         body: body.strip_prefix('\u{feff}').unwrap_or(body),
     })
@@ -183,10 +186,18 @@ fn parse_rfc3164(text: &str) -> Option<SyslogHeader<'_>> {
     if spaces(&mut c) == 0 {
         return None;
     }
-    let tag = c.take_while(|b| !b.is_ascii_whitespace() && b != b':');
-    if tag.is_empty() || !c.eat(": ") {
+    let first = c.take_while(is_tag_byte);
+    if first.is_empty() {
         return None;
     }
+    let (topics, tag, body) = if c.eat(": ") {
+        (None, first, c.rest())
+    } else if is_topics(first) && c.eat(" ") {
+        let (tag, body) = read_after_topics(&mut c)?;
+        (Some(first), tag, body)
+    } else {
+        return None;
+    };
     Some(SyslogHeader {
         pri,
         time: HeaderTime::Rfc3164 {
@@ -198,7 +209,40 @@ fn parse_rfc3164(text: &str) -> Option<SyslogHeader<'_>> {
             second,
         },
         hostname,
+        topics,
         tag,
-        body: c.rest(),
+        body,
     })
+}
+
+fn is_tag_byte(b: u8) -> bool {
+    !b.is_ascii_whitespace() && b != b':'
+}
+
+/// A RouterOS topic list such as `firewall,info`.
+fn is_topics(token: &str) -> bool {
+    token.contains(',')
+        && token.split(',').all(|topic| {
+            !topic.is_empty()
+                && topic
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Reads the tag and body after a topic list. A collapsed repeat has its tag inside the wrapper:
+/// `firewall,info message repeated N times: [ TAG: TAG forward: ...]`.
+fn read_after_topics<'a>(c: &mut Cursor<'a>) -> Option<(&'a str, &'a str)> {
+    let rest = c.rest();
+    if let Some(wrapped) = rest.strip_prefix("message repeated ") {
+        let (_, inner) = wrapped.split_once(" times: [")?;
+        let inner = inner.strip_prefix(' ').unwrap_or(inner);
+        let (tag, _) = inner.split_once(": ")?;
+        return (!tag.is_empty() && tag.bytes().all(is_tag_byte)).then_some((tag, rest));
+    }
+    let tag = c.take_while(is_tag_byte);
+    if tag.is_empty() || !c.eat(": ") {
+        return None;
+    }
+    Some((tag, c.rest()))
 }

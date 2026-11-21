@@ -418,7 +418,7 @@ fn every_fixture_line_is_accounted_for() {
     ]);
     assert!(o.status.success(), "{o:?}");
     assert!(
-        stdout(&o).contains("files=30 lines_read=49"),
+        stdout(&o).contains("files=37 lines_read=58"),
         "{}",
         stdout(&o)
     );

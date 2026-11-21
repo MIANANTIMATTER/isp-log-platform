@@ -1,0 +1,2 @@
+Nov  1 04:35:00 192.0.2.12 firewall,info EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-p-3bqzhrl-7> out:uplink 1, connection-state:new,snat src-mac C7:7F:72:3B:5D:E3, proto UDP, 198.19.212.53:1190->198.51.100.20:3478, NAT (198.19.212.53:1190->203.0.113.197:1190)->198.51.100.20:3478, len 80
+Nov  1 04:35:00 192.0.2.12 firewall,info EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-i-3haonk> out:uplink 1, connection-state:new,snat proto TCP (SYN), 198.19.119.94:44801->198.51.100.21:80, NAT (198.19.119.94:44801->203.0.113.197:44801)->198.51.100.21:80, len 44

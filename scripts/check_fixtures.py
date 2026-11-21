@@ -50,7 +50,7 @@ REQUIRED_CASES = {
     "repeated-message", "hairpin", "pppoe-space", "pppoe-uppercase", "pppoe-leading-digit",
     "non-rfc1918-subscriber", "non-pppoe-interface", "packet-mark", "src-mac-present", "src-mac-absent",
     "double-space", "private-destination", "same-flow-different-len", "year-rollover", "clock-skew-future",
-    "non-forward-chain",
+    "non-forward-chain", "routeros-topics", "out-interface-space", "priority-clause",
     # malformed
     "truncated", "bad-delimiters", "invalid-port", "invalid-ip", "invalid-utf8", "oversized", "empty",
     "unknown-format", "missing-nat", "missing-header", "invalid-timestamp", "ambiguous-timestamp",

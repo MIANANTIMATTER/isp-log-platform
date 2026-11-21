@@ -1,0 +1,22 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/ctrl-z-byte.log@0",
+      "schema_version": 1,
+      "receive_time_utc": "2026-10-31T23:35:01Z",
+      "tenant_id": "tenant-example",
+      "vendor": "VENDOR_MIKROTIK",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "reason": "QUARANTINE_REASON_MISSING_SYSLOG_HEADER",
+      "reason_detail": "no RFC 3164 or RFC 5424 header",
+      "raw_payload": "Gg==",
+      "raw_length": "1",
+      "ingest_ref": {
+        "stream": "fixture:malformed/ctrl-z-byte.log",
+        "position": "0"
+      }
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/bad-priority.log@0",
+      "schema_version": 1,
+      "receive_time_utc": "2026-10-31T23:35:01Z",
+      "tenant_id": "tenant-example",
+      "vendor": "VENDOR_MIKROTIK",
+      "device_id": "dev-sitea-r36",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.2.0",
+      "source_address": "192.0.2.11",
+      "collector_id": "collector-dev-01",
+      "reason": "QUARANTINE_REASON_MALFORMED_SYNTAX",
+      "reason_detail": "body does not match grammar mikrotik-firewall-nat v0.2",
+      "raw_payload": "Tm92ICAxIDA0OjM1OjAwIFNJVEVfQUxQSEEtQ0NSLTAwMDEgRVhBTVBMRS1TSVRFQS1SMzY6IEVYQU1QTEUtU0lURUEtUjM2IGZvcndhcmQ6IGluOjxwcHBvZS1UZHF5cHFibEZ3c2t0cTgxMjQ+IG91dDpVUExJTktfVkxBTl9BLCBjb25uZWN0aW9uLXN0YXRlOm5ldyxzbmF0IHByb3RvIFVEUCwgMTk4LjE5LjE1LjIyMToxMDUwMC0+MTk4LjUxLjEwMC4xOTo1MDAsIE5BVCAoMTk4LjE5LjE1LjIyMToxMDUwMC0+MjAzLjAuMTEzLjYzOjEwNTAwKS0+MTk4LjUxLjEwMC4xOTo1MDAsIHByaW8gNz0+MCwgbGVuIDMzMg==",
+      "raw_length": "292",
+      "ingest_ref": {
+        "stream": "fixture:malformed/bad-priority.log",
+        "position": "0"
+      }
+    }
+  ]
+}

@@ -36,6 +36,13 @@ files; live traffic is connected only after the system is complete and then runs
 | 1.11 | End-to-end and failure tests | Single-node fault model |
 | 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM; **L1/L2 enforcement and rollback rehearsed on the pilot only**; node_exporter, smartctl/RAID exporter, postgres_exporter, systemd units; dead-man's switch |
 
+### Real-log checkpoint
+
+First sample measured: [`measurements/2026-11-21-real-log-sample.md`](measurements/2026-11-21-real-log-sample.md). Parser 0.2.0 handles
+99.967% of its lines, and the rest are correctly quarantined. A full busy hour is still needed for
+D-02 and to confirm the storage ratios. D-20 has a proposal awaiting the owner's decision, and D-32
+(Kafka partition key) must be settled in Step 1.7.
+
 ### Source admission (owner requirement)
 
 [`docs/spec/SOURCE_ADMISSION_POLICY.md`](spec/SOURCE_ADMISSION_POLICY.md), ADR 0010 rules 9-10.

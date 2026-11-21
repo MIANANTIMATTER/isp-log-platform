@@ -35,7 +35,7 @@ fn golden_fixtures_are_reproduced_exactly() {
     let validation = ValidationLimits::default();
     let manifest = support::load_manifest();
     let root = support::fixtures_root();
-    assert_eq!(manifest.fixtures.len(), 30);
+    assert_eq!(manifest.fixtures.len(), 37);
 
     let mut failures = Vec::new();
     let (mut events, mut quarantined, mut lines) = (0, 0, 0);
@@ -111,5 +111,5 @@ fn golden_fixtures_are_reproduced_exactly() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert_eq!((lines, events, quarantined), (49, 36, 13));
+    assert_eq!((lines, events, quarantined), (58, 41, 17));
 }

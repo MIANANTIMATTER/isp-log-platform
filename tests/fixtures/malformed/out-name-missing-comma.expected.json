@@ -1,0 +1,25 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:malformed/out-name-missing-comma.log@0",
+      "schema_version": 1,
+      "receive_time_utc": "2026-10-31T23:35:01Z",
+      "tenant_id": "tenant-example",
+      "vendor": "VENDOR_MIKROTIK",
+      "device_id": "dev-bras-r6",
+      "parser_id": "mikrotik-firewall-nat",
+      "parser_version": "0.2.0",
+      "source_address": "192.0.2.12",
+      "collector_id": "collector-dev-01",
+      "reason": "QUARANTINE_REASON_MALFORMED_SYNTAX",
+      "reason_detail": "body does not match grammar mikrotik-firewall-nat v0.2",
+      "raw_payload": "Tm92ICAxIDA0OjM1OjAwIDE5Mi4wLjIuMTIgZmlyZXdhbGwsaW5mbyBFWEFNUExFLUJSQVMtUjY6IEVYQU1QTEUtQlJBUy1SNiBmb3J3YXJkOiBpbjo8cHBwb2UtcC0zYnF6aHJsLTc+IG91dDp1cGxpbmsgMSBjb25uZWN0aW9uLXN0YXRlOm5ldyxzbmF0IHNyYy1tYWMgQzc6N0Y6NzI6M0I6NUQ6RTMsIHByb3RvIFVEUCwgMTk4LjE5LjIxMi41MzoxMTkwLT4xOTguNTEuMTAwLjIwOjM0NzgsIE5BVCAoMTk4LjE5LjIxMi41MzoxMTkwLT4yMDMuMC4xMTMuMTk3OjExOTApLT4xOTguNTEuMTAwLjIwOjM0NzgsIGxlbiA4MA==",
+      "raw_length": "295",
+      "ingest_ref": {
+        "stream": "fixture:malformed/out-name-missing-comma.log",
+        "position": "0"
+      }
+    }
+  ]
+}

@@ -11,9 +11,9 @@
       "collector_id": "collector-dev-01",
       "vendor": "VENDOR_MIKROTIK",
       "parser_id": "mikrotik-firewall-nat",
-      "parser_version": "0.1.0",
+      "parser_version": "0.2.0",
       "reason": "QUARANTINE_REASON_MALFORMED_SYNTAX",
-      "reason_detail": "body does not match grammar mikrotik-firewall-nat v0.1",
+      "reason_detail": "body does not match grammar mikrotik-firewall-nat v0.2",
       "raw_payload": "Tm92IDE5IDAwOjIwOjAwIEVYQU1QTEUtQlJBUy1SMiBFWEFNUExFLUJSQVMtUjY6IEVYQU1QTEUtQlJBUy1SNiBmb3J3YXJkOiBpbjo8cHBwb2UteGZuemd6PiBvdXQ6ZXRoZXI0O2Nvbm5lY3Rpb24tc3RhdGU6bmV3LHNuYXQgcHJvdG8gVURQOzE5OC4xOC4xNzMuMTc6NTcxNDQ9PjE5OC41MS4xMDAuMTo0NDM7TkFUICgxOTguMTguMTczLjE3OjU3MTQ0PT4yMDMuMC4xMTMuMTk3OjU3MTQ0KT0+MTk4LjUxLjEwMC4xOjQ0MztsZW4gMTI4MA==",
       "raw_length": "250",
       "ingest_ref": {

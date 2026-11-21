@@ -1,0 +1,1 @@
+Nov  1 04:35:00 192.0.2.12 firewall,info message repeated 2 times: [ EXAMPLE-BRAS-R6: EXAMPLE-BRAS-R6 forward: in:<pppoe-i-45phzka> out:uplink 1, connection-state:new,snat src-mac 3D:FA:A9:F4:D7:01, proto UDP, 198.19.43.26:45489->198.51.100.22:443, NAT (198.19.43.26:45489->203.0.113.197:45489)->198.51.100.22:443, len 1278]

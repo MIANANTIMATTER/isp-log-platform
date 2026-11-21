@@ -11,7 +11,7 @@
       "collector_id": "collector-dev-01",
       "vendor": "VENDOR_MIKROTIK",
       "parser_id": "mikrotik-firewall-nat",
-      "parser_version": "0.1.0",
+      "parser_version": "0.2.0",
       "reason": "QUARANTINE_REASON_AMBIGUOUS_TIMESTAMP",
       "reason_detail": "value=Nov 19 00:20:00 device timezone not configured",
       "raw_payload": "Tm92IDE5IDAwOjIwOjAwIEVYQU1QTEUtTEFCLVI5MCBFWEFNUExFLUxBQi1SOTA6IEVYQU1QTEUtTEFCLVI5MCBmb3J3YXJkOiBpbjo8cHBwb2UteGZuemd6PiBvdXQ6ZXRoZXI0LCBjb25uZWN0aW9uLXN0YXRlOm5ldyxzbmF0IHByb3RvIFVEUCwgMTk4LjE4LjE3My4xNzo1NzE0NC0+MTk4LjUxLjEwMC4xOjQ0MywgTkFUICgxOTguMTguMTczLjE3OjU3MTQ0LT4yMDMuMC4xMTMuMTk3OjU3MTQ0KS0+MTk4LjUxLjEwMC4xOjQ0MywgbGVuIDEyODA=",

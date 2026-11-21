@@ -500,6 +500,14 @@ pub fn process_record(
         Ok(result) => result,
         Err(rejection) => return reject(owner, rejection),
     };
+    // With RouterOS topics, the tag is repeated inside the collapsed-message wrapper.
+    let body = if header.topics.is_some() && header.body.starts_with("message repeated ") {
+        body.strip_prefix(header.tag)
+            .and_then(|inner| inner.strip_prefix(": "))
+            .unwrap_or(body)
+    } else {
+        body
+    };
 
     let mut event = CanonicalEvent {
         tenant_id: device.tenant_id.clone(),
@@ -534,6 +542,11 @@ pub fn process_record(
         event
             .extensions
             .insert("syslog.severity".to_owned(), (pri % 8).to_string());
+    }
+    if let Some(topics) = header.topics {
+        event
+            .extensions
+            .insert("syslog.topics".to_owned(), topics.to_owned());
     }
 
     let input = BodyInput {

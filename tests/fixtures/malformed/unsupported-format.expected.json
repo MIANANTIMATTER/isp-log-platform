@@ -11,7 +11,7 @@
       "collector_id": "collector-dev-01",
       "vendor": "VENDOR_MIKROTIK",
       "parser_id": "mikrotik-firewall-nat",
-      "parser_version": "0.1.0",
+      "parser_version": "0.2.0",
       "reason": "QUARANTINE_REASON_UNSUPPORTED_FORMAT",
       "reason_detail": "body does not match the MikroTik firewall log shape",
       "raw_payload": "Tm92IDE5IDAwOjIwOjAwIEVYQU1QTEUtQlJBUy1SMiBFWEFNUExFLUJSQVMtUjY6IHRoaXMgYm9keSBpcyBub3QgYW55IGtub3duIHZlbmRvciBmb3JtYXQ=",

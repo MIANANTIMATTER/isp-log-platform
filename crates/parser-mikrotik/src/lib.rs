@@ -19,7 +19,7 @@ use parser_core::{BodyInput, Parser, Rejection};
 /// Parser id used by the device inventory.
 pub const PARSER_ID: &str = "mikrotik-firewall-nat";
 /// Version of this adapter.
-pub const PARSER_VERSION: &str = "0.1.0";
+pub const PARSER_VERSION: &str = "0.2.0";
 
 /// The MikroTik firewall NAT adapter.
 #[derive(Debug, Clone, Copy, Default)]
@@ -63,6 +63,7 @@ struct Tuple<'a> {
     destination_port: Option<u32>,
     public_ip: &'a str,
     public_port: Option<u32>,
+    priority: Option<&'a str>,
     packet_length: u32,
 }
 
@@ -152,7 +153,7 @@ fn grammar_failure(input: &BodyInput<'_>) -> Rejection {
     if complete {
         Rejection::new(
             QuarantineReason::MalformedSyntax,
-            "body does not match grammar mikrotik-firewall-nat v0.1",
+            "body does not match grammar mikrotik-firewall-nat v0.2",
         )
     } else {
         truncated(input)
@@ -250,21 +251,59 @@ fn parse_fields<'a>(c: &mut Cursor<'a>, event: &mut CanonicalEvent) -> Parsed<()
             value.to_owned(),
         );
     }
+    if let Some(priority) = tuple.priority
+        && event
+            .extensions
+            .insert("mikrotik.prio".to_owned(), priority.to_owned())
+            .is_some()
+    {
+        return Err(Failure::Grammar);
+    }
     Ok(())
 }
 
-/// `<dynamic name>` keeps inner spaces; a plain name ends at whitespace (or a comma for `out:`).
+/// `<dynamic name>` keeps inner spaces. A plain `in:` name ends at whitespace. A plain `out:` name
+/// ends at the comma and may contain single spaces, as real routers log (`uplink 2`).
 fn read_interface<'a>(c: &mut Cursor<'a>, stop_at_comma: bool) -> Parsed<&'a str> {
     if c.eat("<") {
         let inner = c.take_until(b'>').ok_or(Failure::Grammar)?;
         c.eat(">");
         return Ok(inner);
     }
-    let name = c.take_while(|b| !b.is_ascii_whitespace() && !(stop_at_comma && b == b','));
-    if name.is_empty() {
+    let name = if stop_at_comma {
+        c.take_while(|b| b != b',')
+    } else {
+        c.take_while(|b| !b.is_ascii_whitespace())
+    };
+    if name.is_empty() || (stop_at_comma && !valid_out_name(name)) {
         return Err(Failure::Grammar);
     }
     Ok(name)
+}
+
+/// A name with spaces must be plain words, so a missing comma cannot swallow the next field.
+fn valid_out_name(name: &str) -> bool {
+    !name.bytes().any(|b| b.is_ascii_whitespace())
+        || name.split(' ').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
+/// The optional `, prio A->B` clause between the NAT clause and `len`.
+fn read_priority<'a>(c: &mut Cursor<'a>) -> Parsed<Option<&'a str>> {
+    if !c.eat(", prio ") {
+        return Ok(None);
+    }
+    let value = c.take_while(|b| b.is_ascii_digit() || b == b'-' || b == b'>');
+    let small =
+        |text: &str| (1..=3).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    match value.split_once("->") {
+        Some((from, to)) if small(from) && small(to) => Ok(Some(value)),
+        _ => Err(Failure::Grammar),
+    }
 }
 
 /// Optional tokens before `proto`, in any order. Unknown `key:value` tokens are preserved.
@@ -458,7 +497,7 @@ fn check_port(field: &str, value: Option<&str>) -> Parsed<Option<u32>> {
     }
 }
 
-/// `A:p->B:q, NAT (A:p->X:r)->B:q, len N`, or the same without ports for ICMP.
+/// `A:p->B:q, NAT (A:p->X:r)->B:q[, prio F->T], len N`, or the same without ports for ICMP.
 fn read_tuple<'a>(c: &mut Cursor<'a>, icmp: bool) -> Parsed<Tuple<'a>> {
     let with_port = !icmp;
     let source_ip = read_address(c)?;
@@ -486,6 +525,7 @@ fn read_tuple<'a>(c: &mut Cursor<'a>, icmp: bool) -> Parsed<Tuple<'a>> {
     }
     let nat_destination_ip = read_address(c)?;
     let nat_destination_port = read_port(c, with_port)?;
+    let priority = read_priority(c)?;
     if !c.eat(", len ") {
         return Err(Failure::Grammar);
     }
@@ -528,6 +568,7 @@ fn read_tuple<'a>(c: &mut Cursor<'a>, icmp: bool) -> Parsed<Tuple<'a>> {
         destination_port: destination,
         public_ip,
         public_port: public,
+        priority,
         packet_length,
     })
 }

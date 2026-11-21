@@ -10,7 +10,7 @@ the earlier D-26 is now **D-31**.
 | ID | Question | Owner | Blocks | Proposed default (until answered) |
 |---|---|---|---|---|
 | D-01 | Vendors are **confirmed**: MikroTik, BNG, Cisco, Huawei. Still needed: exact platforms, models, firmware and log families | ISP network team | Parser support matrix; Phase 3 adapters | MikroTik in Phase 1. BNG, Cisco and Huawei wait for real anonymized samples |
-| D-02 | Real input rate: average, busy-hour and burst MB/s and EPS (spec says both 2 and 4 GB/min) | Project owner (**measuring now**) | Hardware sizing, Kafka retention size, partition count, benchmark targets | **Pending measurement.** Plan with both scenarios (`docs/capacity-plan.md`) |
+| D-02 | Real input rate: average, busy-hour and burst MB/s and EPS (spec says both 2 and 4 GB/min) | Project owner (**measuring now**) | Hardware sizing, Kafka retention size, partition count, benchmark targets | **Pending measurement.** A 3-minute real sample showed 31-131 MB/min, far below 2 GB/min, so it cannot size the server. Plan with both scenarios (`docs/capacity-plan.md`) |
 | D-03 | All sources send **text syslog through rsyslog** (confirmed). Still needed: UDP or TCP/TLS from each router to :514 | ISP network team | Spoofing risk (T1), loss guarantees | UDP/514 (documented residual risk); TCP/TLS wherever a device supports it |
 | D-04 | Retention for normalized data, exports and audit; legal/regulatory requirement for CGNAT records | Owner + legal/compliance | Storage size, deletion jobs, export policy | 90 days normalized (planning assumption), audit 365 days |
 | D-05 | Router clock timezone and precision; are routers NTP-synchronized? | ISP network team | Correct `event_time_utc` for every RFC 3164 record | **Asia/Karachi (UTC+5), documented default, not final** (ADR 0009); second precision |
@@ -21,14 +21,14 @@ the earlier D-26 is now **D-31**.
 | D-10 | Sidecar index structure | Engineering (benchmark, Phase 2) | Search latency | Open (ADR 0012) |
 | D-11 | ✅ **Answered 2026-11-20.** The header hostname (e.g. `SITE_ALPHA-CCR-0001`, anonymized) is a name the ISP assigned itself and is not needed. The router is identified by the router name in the tag. | Owner | — | Applied: `syslog_hostname` removed from the schema (field 26 reserved) and from the inventory; device = (source, router name in tag). This overrides the `relay_host` field in `MIKROTIK_LOG_FORMAT.md` section 1 |
 | D-12 | ✅ **Answered 2026-11-20.** Phase 1 is developed and tested on **log files** (rsyslog archive format). **Live syslog is tested only after the system is complete.** | Owner | — | Applied: development uses replayed files and `isp-parse`; the rsyslog forward is tested locally in step 1.8 and reaches the real server only after the pilot, in shadow mode |
-| D-13 | rsyslog repeat suppression (`$RepeatedMsgReduction`) is on and collapses real events into "message repeated N times". Turn it off? | ISP ops | Evidence completeness (N-1 events lose their own record) | **Turn it off.** Meanwhile keep one record with `repeat_count = N` (never N fake rows) |
+| D-13 | rsyslog repeat suppression (`$RepeatedMsgReduction`) is on and collapses real events into "message repeated N times". Turn it off? | ISP ops | Evidence completeness (N-1 events lose their own record; in the real sample 25,782 lines stood for 104,847 events) | **Turn it off.** Meanwhile keep one record with `repeat_count = N` (never N fake rows) |
 | D-14 | Who may see `subscriber_ref` (PPPoE usernames) and full NAT mappings? Masking in UI and exports? | Owner + legal | Role design (Phase 2), export format | Investigator/exporter role only; masked for viewer role |
 | D-15 | Is hairpin/loop traffic (source = NAT = destination) needed in search results? | Owner / investigators | Storage volume | Keep and flag `HAIRPIN`; filter only in UI if asked |
 | D-16 | Schema registry product (Buf Schema Registry, Apicurio, Confluent-compatible, or git tags only) | Engineering | Phase 1 step 1.7 | Git-tagged `proto/` module + `schema_version` field until a registry is chosen |
 | D-17 | ✅ **Answered 2026-11-21.** Free Docker Desktop connected to WSL is used for dev Kafka and PostgreSQL | Owner | — | Applied: ADR 0015, pinned images, development only |
 | D-18 | Production server hardware: CPU, RAM, disks, RAID, network; plus a pilot Rocky 9 VM | Owner / ISP ops | Benchmarks, disk layout, Kafka retention (spec 13) | None; required before performance claims |
 | D-19 | Which IP-representation choice is accepted: canonical text in the contract + 16-byte binary in storage? | Owner (review) | ADR 0004/0005 acceptance | As documented in `docs/schema/canonical-v1.md` section 3 |
-| D-20 | Store the full `raw_message` in every Parquet row, or a reference to the rsyslog archive? | Owner, after step 1.4 measurement | Storage size, evidence policy | Keep `raw_message` until compression is measured both ways |
+| D-20 | Store the full `raw_message` in every Parquet row, or a reference to the rsyslog archive? | Owner (**proposal ready**) | Storage size, evidence policy | **Proposed:** Parquet without `raw_message`, a per-minute Zstd level 6 archive and `raw_archive_ref`: 38.7 TB against 63.3 TB for 90 days at 2 GB/min. Keep `raw_message` until exact-byte retrieval is proven in Steps 1.8-1.9 (`docs/measurements/2026-11-21-real-log-sample.md` section 7) |
 | D-21 | ✅ **Answered 2026-11-21.** The session and port-block schema extension is accepted | Owner | — | Applied: ADR 0016, implemented in step 1.1 |
 | D-22 | When a vendor logs no subscriber name, is a RADIUS/AAA join needed? | Owner | Later search accuracy | Out of scope for now |
 | D-23 | Where do off-server backups go (NAS, another server, external storage)? | Owner / ISP ops | Go-live, restore test | None; required before production |
@@ -40,6 +40,7 @@ the earlier D-26 is now **D-31**.
 | D-29 | The static musl binary is slower than glibc in allocation-heavy parsing. Does the production worker need a faster allocator? | Engineering | Step 1.9 throughput | Benchmark on the real server before adding a dependency |
 | D-30 | Exact NAT pools, subscriber ranges and sender IP for **every** router | Owner / ISP network team | Step 1.6 real inventory; enforcement | Discover for 7+ days, stay in monitor mode until the list is complete. Archive lines hold no sender IP, so discovery needs a read-only capture on the server |
 | D-31 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
+| D-32 | Kafka partition key. In the real sample one router carried 83% of lines, so `device_id` alone limited 8 writer shards to about 133,000 rows/s | Engineering + owner | Step 1.7 topic design | Decide by ADR in Step 1.7. Prefer a key that can spread one large router across partitions, and keep per-device counters |
 
 ## Missing inputs to collect
 
@@ -47,7 +48,7 @@ the earlier D-26 is now **D-31**.
 
 | Needed | Why | Status |
 |---|---|---|
-| MikroTik: more lines across several hours and routers | Only 40 real lines so far (2 minutes, 4 routers) | **~500 MB promised by the owner** |
+| MikroTik: more lines across several hours and routers | 920,806 real lines measured (3 minutes, 5 routers, `docs/measurements/`) | **A full busy hour is still needed** |
 | MikroTik **dstnat** (port-forward) lines | Exact RouterOS syntax unconfirmed; currently quarantined | Missing |
 | MikroTik **ICMP** lines | Shape `proto ICMP (type T, code C)` only partly documented; fixture is synthetic | Missing |
 | MikroTik **IPv6** firewall lines | Address/port notation unconfirmed | Missing |
