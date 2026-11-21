@@ -69,7 +69,7 @@ the design keeps the `(source, router name)` pair.
    **Clock rule.** Ahead of the receive time by more than `admission.clock_skew_tolerance_seconds`:
    `CLOCK_SKEW`. Behind it by no more than the tolerance: normal. Behind it by more than the
    tolerance but inside `ingest.late_window_seconds` (added in step 1.6, proposed default 24 h,
-   D-26): accepted and flagged `LATE_ARRIVAL`. Further behind: `CLOCK_SKEW`.
+   D-31): accepted and flagged `LATE_ARRIVAL`. Further behind: `CLOCK_SKEW`.
 
    Quarantined lines are never deleted. Platform administrators can review and replay them; normal
    users never see them in search.

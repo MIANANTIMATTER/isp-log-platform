@@ -2,6 +2,8 @@
 
 Updated in Phase 1 Step 1.0 (2026-11-21). D-01 to D-10 come from spec section 17; D-11 onward were
 found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets an ADR (or an ADR update) when resolved.
+On 2026-11-21 the owner assigned D-25 and D-26 to alerting, so the earlier D-25 is now **D-30** and
+the earlier D-26 is now **D-31**.
 
 ## Decisions
 
@@ -31,11 +33,13 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | D-22 | When a vendor logs no subscriber name, is a RADIUS/AAA join needed? | Owner | Later search accuracy | Out of scope for now |
 | D-23 | Where do off-server backups go (NAS, another server, external storage)? | Owner / ISP ops | Go-live, restore test | None; required before production |
 | D-24 | How long can the forward be down before backfill is required, and is 50 GB the right queue size? | Owner + engineering | Step 1.8 settings | 50 GB (about 25 min at 2 GB/min), then backfill from the archive |
-| D-25 | Exact NAT pools, subscriber ranges and sender IP for **every** router | Owner / ISP network team | Step 1.6 real inventory; enforcement | Discover for 7+ days, stay in monitor mode until the list is complete. Archive lines hold no sender IP, so discovery needs a read-only capture on the server |
-| D-26 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
+| D-25 | ✅ **Answered 2026-11-21.** Alert channels are **Email + Web UI** | Owner | — | Applied: email through Alertmanager from Step 1.10, tested with a local mail catcher; Web UI alerts in Phase 2 (`docs/spec/MONITORING_ALERTING_SPEC.md`) |
+| D-26 | SMTP details: mail server host and port, TLS or STARTTLS, sender address, username, and recipients per group. The password is a secret and never goes in git | Owner (**pending**) | Real email delivery on the pilot and in production. Development uses Mailpit | Prefer the ISP's own mail server. A Gmail or Office 365 app password also works |
 | D-27 | Approval to enforce L1/L2 on the production server | Owner | Final rollout only | Not enforced until unknown senders reach zero and a rollback command is ready |
 | D-28 | `chrono` (RustSec: unmaintained) is still pulled in indirectly by `pbjson-types`, which handles proto3 JSON timestamps. Platform time logic uses `jiff` | Engineering | Nothing now; review before production | Keep tracking; replace `pbjson-types` or upgrade when it drops `chrono` |
 | D-29 | The static musl binary is slower than glibc in allocation-heavy parsing. Does the production worker need a faster allocator? | Engineering | Step 1.9 throughput | Benchmark on the real server before adding a dependency |
+| D-30 | Exact NAT pools, subscriber ranges and sender IP for **every** router | Owner / ISP network team | Step 1.6 real inventory; enforcement | Discover for 7+ days, stay in monitor mode until the list is complete. Archive lines hold no sender IP, so discovery needs a read-only capture on the server |
+| D-31 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
 
 ## Missing inputs to collect
 
@@ -64,5 +68,6 @@ found during Phase 0 and Step 1.0. "Owner" means who must answer. Each item gets
 | Timezone and NTP configuration of routers | D-05 |
 | Production server and pilot VM details | D-18 |
 | Off-server backup target | D-23 |
-| Sender IP, router name, NAT pools and subscriber ranges per router | D-25 |
+| Sender IP, router name, NAT pools and subscriber ranges per router | D-30 |
+| SMTP server details and alert email recipients per group (no password in any file) | D-26 |
 | Legal retention requirement for CGNAT logs | D-04 |

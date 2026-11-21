@@ -28,13 +28,13 @@ files; live traffic is connected only after the system is complete and then runs
 | 1.3 ✅ | `isp-parse` offline CLI + real-log runbook | Done: mixed-router files resolved by name; static musl binary verified on Rocky Linux 9.9 |
 | 1.4 | Segment writer: Parquet + Zstd, safe publication, late data | Measure compression with and without `raw_message` (D-20) |
 | 1.5 | PostgreSQL catalog and reconciliation | Dev services per ADR 0015 |
-| 1.6 | Device inventory, controlled reload (AT-01), **source admission L3-L5** | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
+| 1.6 | Device inventory, controlled reload (AT-01), **source admission L3-L5**, monitoring fields | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); inventory `monitoring:` fields with JSON Schema and defaults; monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
 | 1.7 | Kafka topics, ingest envelope, single-node durability ADR | Topic incarnation in `event_id`; measured flush policy |
-| 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied) |
+| 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied); Vector per-source-IP counters and last-seen; rsyslog `impstats` |
 | 1.9 | `ingest-worker`, offsets after durable output | Benchmark the static binary's memory allocator (D-29) |
-| 1.10 | Metrics, health, reconciliation report | Detect gaps against the archive and backfill them; `admission_*` counters and alerts |
+| 1.10 | Metrics, health, reconciliation report, **Prometheus + Alertmanager, email alerts** | Detect gaps against the archive and backfill them; all pipeline metrics; `admission_*` counters and alerts; **DeviceSilent, PipelineDown, disk and service rules** tested with `promtool test rules`; **email** tested against a local mail catcher (Mailpit) |
 | 1.11 | End-to-end and failure tests | Single-node fault model |
-| 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM; **L1/L2 enforcement and rollback rehearsed on the pilot only** |
+| 1.12 | Rocky 9 pilot packaging, acceptance table | SELinux, firewalld, systemd limits proven on a pilot VM; **L1/L2 enforcement and rollback rehearsed on the pilot only**; node_exporter, smartctl/RAID exporter, postgres_exporter, systemd units; dead-man's switch |
 
 ### Source admission (owner requirement)
 
@@ -52,11 +52,37 @@ files; live traffic is connected only after the system is complete and then runs
 - **Production enforcement order:** discover senders for 7+ days -> monitor mode -> enforce in the
   platform -> enforce L1/L2 last, only with owner approval and a rollback command ready.
 
+### Monitoring, live logs and alerting (owner requirement)
+
+[`docs/spec/MONITORING_ALERTING_SPEC.md`](spec/MONITORING_ALERTING_SPEC.md) section 6. Alert channels
+are **Email + Web UI** (D-25). Until the Phase 2 UI exists, email is the only channel.
+
+| Phase / step | Monitoring work |
+|---|---|
+| **1.6** | Inventory `monitoring:` fields, JSON Schema and defaults: silence threshold (default 5 min, 1-1440, per device), severity, notify groups, mute |
+| **1.8** | Vector per-source-IP counters and last-seen; rsyslog `impstats` |
+| **1.10** | All pipeline metrics; Prometheus + Alertmanager config; DeviceSilent, PipelineDown, disk and service alert rules with `promtool test rules`; email notifications tested against Mailpit in development |
+| **1.12** | node_exporter, smartctl/RAID exporter, postgres_exporter and systemd units on the pilot VM; dead-man's switch |
+| **2.x** | Web UI Alerts page, bell and banner (active, history, acknowledge, mute; audited); `alert_events` history; Device Status; Live Logs; audited threshold editing; Grafana dashboards |
+| **3.x** | Tuning, a runbook for every alert, backup alerts, rate-drop alerts |
+| **Early win (optional)** | node_exporter, Prometheus, Alertmanager and a read-only per-router silence counter on the server before the platform. **Needs owner approval** and never touches the archive |
+
+- Acceptance tests are in section 7 of the spec. Each is run in the step that delivers the feature.
+- Real email delivery needs the SMTP details (D-26). The SMTP password never goes in git.
+- Alertmanager is a new component on the single server, so Step 1.10 starts with an ADR and pinned
+  versions for it and for Mailpit.
+
+The consolidated view of the system and all phases is
+[`docs/architecture/ISP_Log_Platform_Architecture_Phasewise.md`](architecture/ISP_Log_Platform_Architecture_Phasewise.md).
+If it ever disagrees with this plan, this plan and the Phase 1 prompt win.
+
 ## Phase 2: CGNAT search, index and minimal API/UI
 
 Catalog pruning; sidecar index prototype and benchmark (ADR 0012); DataFusion selective query; Go
 API with auth, tenant authorization, validation, limits, audit and export lifecycle; minimal UI
 (ADR 0013); tests for exact lookup, time tolerance, IPv4/IPv6, TCP/UDP, repeats and late arrivals.
+Web UI monitoring from the owner requirement above: Alerts page, bell, banner, acknowledge, mute,
+`alert_events` history, Device Status, Live Logs and Grafana dashboards.
 
 Exit criteria (spec 15): accuracy (fixture searches return only the expected records), selective
 reads measured, unauthenticated and cross-tenant access denied with audit written, CSV export
@@ -65,7 +91,7 @@ correct and bounded, numeric SLA agreed (D-06) and demonstrated on stated hardwa
 ## Phase 3: multi-vendor and production hardening
 
 Cisco, Huawei and other adapters one at a time, each with real anonymized fixtures and a
-compatibility matrix; retention automation; dashboards, alerts and runbooks; RBAC and access
+compatibility matrix; retention automation; alert tuning, a runbook for every alert, backup and rate-drop alerts; RBAC and access
 reviews; credential and certificate rotation; automated backup/restore drills; a seven-day soak
 with 100+ devices and end-to-end reconciliation (AT-11).
 

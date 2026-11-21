@@ -108,7 +108,7 @@ about the remaining files, so restart it on a smaller input.
 | `top quarantined shapes` | Unknown formats with **all values masked** |
 | `flags: LATE_ARRIVAL`, `EVENT_TIME_IN_FUTURE` | If **most** lines have one of these, the timezone assumption is probably wrong (**D-05**) |
 | `repeated_lines`, `repeated_events` | How many events rsyslog collapsed (**D-13**) |
-| `routers=` | How many distinct router names were seen (**D-25**) |
+| `routers=` | How many distinct router names were seen (**D-30**) |
 
 `--measure` assumes router clocks and archive paths are in `Asia/Karachi`. If that is wrong, use
 `--timezone <zone>` and `--archive-timezone <zone>`.

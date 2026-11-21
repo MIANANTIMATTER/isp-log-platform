@@ -62,7 +62,7 @@ credentials and keys, device inventory.
 | T30 | Shared host | E/I | One compromised service reaches every data store, because zones are not physically separate (spec 10.1) | Per-service accounts, systemd sandboxing, SELinux enforcing, `ReadWritePaths`, management-network-only UI | Larger blast radius than multi-server; accepted risk |
 | T31 | Availability | D | Server, power or RAID failure stops collection and search | UPS, RAID, hardware alerts, off-server backups, tested restores (ADR 0014) | **No HA**; UDP logs during an outage are lost |
 | T32 | CGNAT integrity | S/T | A forged or misconfigured record claims a public NAT IP the router does not own, producing a wrong subscriber in a lookup answer | NAT-pool admission check: quarantine `NAT_POOL_MISMATCH`, alert on any mismatch; such records are never searchable (ADR 0010) | A spoofer that also knows the router's name and pool can still pass over UDP (T1) |
-| T33 | Admission rollout | D | An incomplete allowlist silently cuts off real routers | Discover, monitor, enforce in the platform, then L1/L2 last with owner approval and rollback; silent-device alerts (ADR 0010 rule 10) | Requires a complete inventory (D-25) |
+| T33 | Admission rollout | D | An incomplete allowlist silently cuts off real routers | Discover, monitor, enforce in the platform, then L1/L2 last with owner approval and rollback; silent-device alerts (ADR 0010 rule 10) | Requires a complete inventory (D-30) |
 
 ## Open security questions
 
