@@ -1,0 +1,23 @@
+sent 2400000 seconds 17.9 MB/min 2000
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+--- counters before restart
+isp_forward {'processed': 2400000, 'batchesprocessed': 158569, 'failed': 0, 'suspended': 0, 'suspended.duration': 0, 'resumed': 0}
+isp_forward queue[DA] {'size': 0, 'enqueued': 0, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 0}
+isp_forward queue {'size': 0, 'enqueued': 2400000, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 3037}
+spool: 40 .
+60 ..
+60 .
+4096 ..
+40 isp-forward
+
+spool after stop: 40 .
+60 ..
+
+--- restart recovered 0 more frames (sink 2400000 -> 2400000)
+archive 2400000 unaccounted 0
+internal: 

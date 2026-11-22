@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crate::audit::audit;
 use crate::replay::{replay, verify};
 use crate::{KafkaIoError, KafkaSettings, ensure_topics};
 
@@ -13,6 +14,7 @@ USAGE:
   isp-kafka topics --config platform.yaml [--apply]
   isp-kafka replay --config platform.yaml --inventory devices.yaml --tenant <id> --input <file-or-dir> ...
   isp-kafka verify --config platform.yaml --input <file-or-dir> ...
+  isp-kafka audit  --config platform.yaml --inventory devices.yaml [--input <file-or-dir> ...]
 
 TOPICS:
   Compares the broker with the configuration and only reports. --apply creates missing topics.
@@ -24,6 +26,11 @@ REPLAY:
 
 VERIFY:
   Proves that raw.syslog holds exactly the same lines as the files, in any order.
+
+AUDIT:
+  Reads the whole raw topic and prints one JSON report: valid and invalid envelopes, known and
+  unknown senders, identity mismatches, repeat lines and the events they stand for. With --input,
+  also counts lines missing from the topic and lines the topic holds in excess.
 
 OPTIONS:
   --archive-timezone <iana>  Zone of the archive paths [default: Asia/Karachi]
@@ -57,6 +64,13 @@ pub enum Action {
     /// Compare files with the topic.
     Verify {
         /// Input files or directories.
+        inputs: Vec<PathBuf>,
+    },
+    /// Classify every record in the raw topic.
+    Audit {
+        /// Inventory file.
+        inventory: PathBuf,
+        /// Files to compare with the topic, if any.
         inputs: Vec<PathBuf>,
     },
 }
@@ -102,7 +116,7 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
     match name.as_str() {
         "-h" | "--help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
-        "topics" | "replay" | "verify" => {}
+        "topics" | "replay" | "verify" | "audit" => {}
         other => return Err(usage(format!("unknown command {other}"))),
     }
     let (mut config, mut inventory, mut tenant, mut apply) = (None, None, None, false);
@@ -114,7 +128,9 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
             ("-h" | "--help", _) => return Ok(Command::Help),
             ("--config", _) => config = Some(PathBuf::from(value(&mut it, &flag)?)),
             ("--apply", "topics") => apply = true,
-            ("--inventory", "replay") => inventory = Some(PathBuf::from(value(&mut it, &flag)?)),
+            ("--inventory", "replay" | "audit") => {
+                inventory = Some(PathBuf::from(value(&mut it, &flag)?))
+            }
             ("--tenant", "replay") => {
                 tenant = Some(
                     value(&mut it, &flag)?
@@ -127,12 +143,14 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
                     .into_string()
                     .map_err(|_| usage("--archive-timezone is not valid UTF-8"))?;
             }
-            ("--input", "replay" | "verify") => inputs.push(PathBuf::from(value(&mut it, &flag)?)),
+            ("--input", "replay" | "verify" | "audit") => {
+                inputs.push(PathBuf::from(value(&mut it, &flag)?))
+            }
             _ => return Err(usage(format!("unknown option {flag} for {name}"))),
         }
     }
     let config = config.ok_or_else(|| usage("--config is required"))?;
-    if name != "topics" && inputs.is_empty() {
+    if matches!(name.as_str(), "replay" | "verify") && inputs.is_empty() {
         return Err(usage("at least one --input is required"));
     }
     let action = match name.as_str() {
@@ -142,6 +160,10 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
             tenant: tenant.ok_or_else(|| usage("--tenant is required"))?,
             inputs,
             archive_timezone,
+        },
+        "audit" => Action::Audit {
+            inventory: inventory.ok_or_else(|| usage("--inventory is required"))?,
+            inputs,
         },
         _ => Action::Verify { inputs },
     };
@@ -179,6 +201,10 @@ pub fn run(args: &Args) -> Result<u8, KafkaIoError> {
                 r.seconds,
                 r.fingerprint.lines as f64 / r.seconds.max(0.001),
             );
+            Ok(0)
+        }
+        Action::Audit { inventory, inputs } => {
+            println!("{}", audit(&settings, inventory, inputs)?.to_json());
             Ok(0)
         }
         Action::Verify { inputs } => {

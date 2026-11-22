@@ -1,0 +1,22 @@
+# Lets rsyslog (syslogd_t) connect to Vector's forward port under SELinux enforcing (ADR 0020).
+#
+# NOT installed by anything in this repository. See docs/runbooks/rsyslog-forward.md.
+# Build:   checkmodule -M -m -o isp_forward.mod isp_forward.te
+#          semodule_package -o isp_forward.pp -m isp_forward.mod
+# Install: semodule -i isp_forward.pp
+#          semanage port -a -t isp_forward_port_t -p tcp 5514
+# Remove:  semanage port -d -t isp_forward_port_t -p tcp 5514
+#          semodule -r isp_forward
+
+module isp_forward 1.0;
+
+require {
+    type syslogd_t;
+    attribute port_type;
+    class tcp_socket name_connect;
+}
+
+type isp_forward_port_t;
+typeattribute isp_forward_port_t port_type;
+
+allow syslogd_t isp_forward_port_t:tcp_socket name_connect;

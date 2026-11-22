@@ -1,0 +1,35 @@
+sent 2400000 seconds 27.9 MB/min 1282
+t+    0s delivered=915250 queue={'size': 1034779, 'discarded_full': 118370, 'discarded_nf': 0}
+t+   15s delivered=1561658 queue={'size': 205487, 'discarded_full': 124303, 'discarded_nf': 0}
+t+   31s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+   46s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+   61s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+   77s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+   92s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+  108s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+  123s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+t+  139s delivered=2127989 queue={'size': 682, 'discarded_full': 124303, 'discarded_nf': 0}
+--- rsyslog
+imtcp(514) {'submitted': 2400000}
+isp_forward queue[DA] {'size': 682, 'enqueued': 1372160, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 653993}
+isp_forward queue {'size': 0, 'enqueued': 2400000, 'full': 124303, 'discarded.full': 124303, 'discarded.nf': 0, 'maxqsize': 500000}
+main Q {'size': 0, 'enqueued': 2400000, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 70000}
+isp_forward {'processed': 2400000, 'batchesprocessed': 5675, 'failed': 0, 'suspended': 0, 'suspended.duration': 0, 'resumed': 0}
+--- vector
+component_received_events_total[envelope] 2127989
+component_received_events_total[kafka_raw] 2127989
+component_received_events_total[rsyslog_forward] 2127989
+component_sent_events_total[envelope] 2127989
+component_sent_events_total[kafka_raw] 2127989
+component_sent_events_total[rsyslog_forward] 2127989
+--- disk
+tmpfs           512M  256M  256M  50% /var/lib/rsyslog
+tmpfs           1.5G  558M  943M  38% /archive
+2
+
+--- rsyslog errors (synthetic run)
+grep: /var/log/isp-forward/internal.log: No such file or directory
+grep: /var/log/isp-forward/internal.log: No such file or directory
+
+--- vector log warnings
+--- audit {'records': 2127989, 'missing_lines': 272011, 'extra_lines': 0, 'invalid_envelope': 0}

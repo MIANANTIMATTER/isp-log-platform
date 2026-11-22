@@ -1,0 +1,164 @@
+# Inventory for the forward end-to-end test (ADR 0020). All names and addresses are fictional.
+config_version: 1
+
+tenants:
+  - tenant_id: tenant-e2e
+    display_name: E2E test tenant
+    enabled: true
+
+devices:
+  - device_id: dev-e2e-r1
+    tenant_id: tenant-e2e
+    hostname: EXAMPLE-R1
+    display_name: E2E router 1
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.101], tls_identity: null, reported_name: EXAMPLE-R1 }
+    admission:
+      nat_pools: [203.0.113.0/28]
+      subscriber_ranges: [10.100.0.0/14, 10.104.0.0/14]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 500000
+      shared_nat_pool_group: e2e-pool
+    transport: { protocol: udp, port: 514 }
+    partitioning: { key_buckets: 96 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 100
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-e2e-r2
+    tenant_id: tenant-e2e
+    hostname: EXAMPLE-R2
+    display_name: E2E router 2
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.102], tls_identity: null, reported_name: EXAMPLE-R2 }
+    admission:
+      nat_pools: [203.0.113.0/28]
+      subscriber_ranges: [10.100.0.0/14, 10.104.0.0/14]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 500000
+      shared_nat_pool_group: e2e-pool
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 100
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-e2e-r3
+    tenant_id: tenant-e2e
+    hostname: EXAMPLE-R3
+    display_name: E2E router 3
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.103], tls_identity: null, reported_name: EXAMPLE-R3 }
+    admission:
+      nat_pools: [203.0.113.0/28]
+      subscriber_ranges: [10.100.0.0/14, 10.104.0.0/14]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 500000
+      shared_nat_pool_group: e2e-pool
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 100
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-e2e-r4
+    tenant_id: tenant-e2e
+    hostname: EXAMPLE-R4
+    display_name: E2E router 4
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.104], tls_identity: null, reported_name: EXAMPLE-R4 }
+    admission:
+      nat_pools: [203.0.113.0/28]
+      subscriber_ranges: [10.100.0.0/14, 10.104.0.0/14]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 500000
+      shared_nat_pool_group: e2e-pool
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 100
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-e2e-r5
+    tenant_id: tenant-e2e
+    hostname: EXAMPLE-R5
+    display_name: E2E router 5
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.105], tls_identity: null, reported_name: EXAMPLE-R5 }
+    admission:
+      nat_pools: [203.0.113.0/28]
+      subscriber_ranges: [10.100.0.0/14, 10.104.0.0/14]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 500000
+      shared_nat_pool_group: e2e-pool
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 100
+    enabled: true
+    config_version: 1

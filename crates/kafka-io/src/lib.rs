@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod audit;
 pub mod cli;
 pub mod consumer;
 pub mod key;

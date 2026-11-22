@@ -1,0 +1,28 @@
+#!/usr/sbin/nft -f
+# Port 5514 may only be reached from this host, by the rsyslog service account (ADR 0010, T27).
+# Vector cannot trust a loopback peer address, so the kernel enforces who may connect.
+#
+# NOT applied by anything in this repository. See docs/runbooks/rsyslog-forward.md.
+#
+# RSYSLOG_UID must be the account rsyslogd runs as. Rocky Linux runs it as root (0) by default.
+# In that case this rule blocks every non-root user, but not other root processes.
+
+define RSYSLOG_UID = 0
+
+table inet isp_forward
+delete table inet isp_forward
+
+table inet isp_forward {
+    counter denied_local { }
+    counter denied_remote { }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        tcp dport 5514 meta skuid != $RSYSLOG_UID counter name "denied_local" reject with tcp reset
+    }
+
+    chain input {
+        type filter hook input priority filter; policy accept;
+        tcp dport 5514 iifname != "lo" counter name "denied_remote" drop
+    }
+}

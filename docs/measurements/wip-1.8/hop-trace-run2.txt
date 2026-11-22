@@ -1,0 +1,35 @@
+sent 2400000 seconds 36.0 MB/min 994
+t+    0s delivered=947942 queue={'size': 1048851, 'discarded_full': 196613, 'discarded_nf': 0}
+t+   16s delivered=1618114 queue={'size': 192633, 'discarded_full': 210305, 'discarded_nf': 0}
+t+   31s delivered=2048701 queue={'size': 116, 'discarded_full': 210305, 'discarded_nf': 0}
+t+   46s delivered=2048701 queue={'size': 116, 'discarded_full': 210305, 'discarded_nf': 0}
+t+   61s delivered=2048701 queue={'size': 116, 'discarded_full': 210305, 'discarded_nf': 0}
+t+   77s delivered=2048701 queue={'size': 116, 'discarded_full': 210305, 'discarded_nf': 0}
+t+   92s delivered=2048701 queue={'size': 116, 'discarded_full': 210305, 'discarded_nf': 0}
+t+  107s delivered=2048701 queue={'size': 116, 'discarded_full': 210305, 'discarded_nf': 0}
+--- rsyslog
+imtcp(514) {'submitted': 2400000}
+isp_forward queue[DA] {'size': 116, 'enqueued': 1366016, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 616563}
+isp_forward queue {'size': 0, 'enqueued': 2400000, 'full': 210305, 'discarded.full': 210305, 'discarded.nf': 0, 'maxqsize': 500000}
+main Q {'size': 0, 'enqueued': 2400000, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 70000}
+isp_forward {'processed': 2400000, 'batchesprocessed': 4497, 'failed': 0, 'suspended': 0, 'suspended.duration': 0, 'resumed': 0}
+--- vector
+component_received_events_total[envelope] 2048701
+component_received_events_total[kafka_raw] 2048701
+component_received_events_total[rsyslog_forward] 2048701
+component_sent_events_total[envelope] 2048701
+component_sent_events_total[kafka_raw] 2048701
+component_sent_events_total[rsyslog_forward] 2048701
+--- disk
+tmpfs           512M  256M  256M  50% /var/lib/rsyslog
+tmpfs           1.5G  558M  943M  38% /archive
+2
+
+--- rsyslog errors (synthetic run)
+grep: /var/log/isp-forward/internal.log: No such file or directory
+grep: /var/log/isp-forward/internal.log: No such file or directory
+
+--- vector log warnings
+--- after rsyslog restart: delivered 2048701 -> 2048701
+internal: 
+--- audit {'records': 2048701, 'missing_lines': 351299, 'extra_lines': 0, 'invalid_envelope': 0, 'missing_runs': 239, 'largest_missing_runs': [[1853794, 36065], [2101063, 20239], [1924480, 15549], [2029995, 14762], [1946356, 13734], [2151272, 13468], [2066595, 13217], [1969143, 12246], [2128163, 11827], [1902738, 10091], [2051600, 8518], [2014137, 8302]]}

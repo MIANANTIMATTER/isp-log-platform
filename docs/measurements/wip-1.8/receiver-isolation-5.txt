@@ -1,0 +1,34 @@
+sent 2400000 seconds 33.1 MB/min 1083
+sink=582013 queue={'size': 668449, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=675653 queue={'size': 668449, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=933411 queue={'size': 369441, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+sink=1366340 queue={'size': 0, 'discarded_full': 736549, 'discarded_nf': 0}
+--- counters before restart
+isp_forward {'processed': 2400000, 'batchesprocessed': 6497, 'failed': 0, 'suspended': 0, 'suspended.duration': 0, 'resumed': 0}
+isp_forward queue[DA] {'size': 0, 'enqueued': 1114112, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 668449}
+isp_forward queue {'size': 0, 'enqueued': 2400000, 'full': 736549, 'discarded.full': 736549, 'discarded.nf': 0, 'maxqsize': 500000}
+spool: 80 .
+60 ..
+268427264 isp_forward.00000002
+592 isp_forward.qi
+60 .
+4096 ..
+80 isp-forward
+
+spool after stop: 40 .
+60 ..
+
+--- restart recovered 0 more frames (sink 1366340 -> 1366340)
+archive 2400000 unaccounted 1033660
+internal:       2 N-N-NTN:N:N.N+N:N collector rsyslogd: [origin software="rsyslogd" swVersion="N.N.N-N.elN_N.N" x-pid="N" x-info="https://www.rsyslog.com"] start
+      1 N-N-NTN:N:N.N+N:N collector rsyslogd: [origin software="rsyslogd" swVersion="N.N.N-N.elN_N.N" x-pid="N" x-info="https://www.rsyslog.com"] exiting on signal N.
+      1 N-N-NTN:N:N.N+N:N collector rsyslogd-N: rsyslogd[internal_messages]: N messages lost due to rate-limiting (N allowed within N seconds)
+

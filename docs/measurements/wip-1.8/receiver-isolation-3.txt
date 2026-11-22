@@ -1,0 +1,37 @@
+sent 2400000 seconds 49.9 MB/min 718
+sink=2040271 queue={'size': 354187, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2084648 queue={'size': 317323, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2122756 queue={'size': 268171, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2167304 queue={'size': 229259, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2205753 queue={'size': 190347, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2250636 queue={'size': 151435, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2288573 queue={'size': 100235, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2333117 queue={'size': 63371, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2377993 queue={'size': 24459, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0}
+--- counters before restart
+isp_forward {'processed': 2400000, 'batchesprocessed': 74803, 'failed': 0, 'suspended': 0, 'suspended.duration': 0, 'resumed': 0}
+isp_forward queue[DA] {'size': 0, 'enqueued': 1357824, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 2583}
+isp_forward queue {'size': 0, 'enqueued': 2400000, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 409110}
+spool: 80 .
+60 ..
+87048027 isp_forward.00000004
+587 isp_forward.qi
+60 .
+4096 ..
+80 isp-forward
+
+spool after stop: 40 .
+60 ..
+
+--- restart recovered 0 more frames (sink 2400000 -> 2400000)
+archive 2400000 unaccounted 0
+internal: 

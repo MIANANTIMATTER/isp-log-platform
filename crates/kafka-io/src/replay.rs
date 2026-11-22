@@ -86,7 +86,7 @@ fn receive_time(path: &Path, zone: &TimeZone) -> Result<Timestamp, KafkaIoError>
     })
 }
 
-fn visit_lines(
+pub(crate) fn visit_lines(
     inputs: &[PathBuf],
     keep: usize,
     mut visit: impl FnMut(&Path, &[u8], u64) -> Result<(), KafkaIoError>,

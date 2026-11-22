@@ -8,6 +8,7 @@
 
 pub mod diff;
 pub mod directory;
+pub mod generate;
 pub mod handle;
 pub mod load;
 pub mod metrics;

@@ -1,0 +1,191 @@
+# Vector: receives rsyslog's forward on loopback and produces IngestEnvelope v1 to raw.syslog
+# (ADR 0019, ADR 0020). Not applied by anything in this repository. See docs/runbooks/rsyslog-forward.md.
+#
+# This file uses no environment variables: Vector 0.61 disables them by default, and the flag that
+# enables them can expose secrets. Before deploying, check collector_id, the Kafka address and the
+# file paths below.
+#
+# The identity in an envelope is for routing only. The worker resolves it again from the inventory.
+
+data_dir: /var/lib/vector
+
+api:
+  enabled: false
+
+enrichment_tables:
+  isp_devices:
+    type: file
+    file:
+      path: /etc/vector/isp-devices.csv
+      encoding:
+        type: csv
+        include_headers: true
+    schema:
+      source_address: string
+      reported_name: string
+      device_id: string
+      tenant_id: string
+      key_buckets: integer
+
+sources:
+  rsyslog_forward:
+    type: socket
+    mode: tcp
+    # Loopback only. The firewall limits who may connect (ADR 0010, threat T27).
+    address: 127.0.0.1:5514
+    connection_limit: 16
+    decoding:
+      codec: bytes
+    framing:
+      method: octet_counting
+      octet_counting:
+        # 8 KiB message limit plus room for the envelope prefix.
+        max_length: 9216
+
+  vector_internal:
+    type: internal_metrics
+    scrape_interval_secs: 10
+
+transforms:
+  envelope:
+    type: remap
+    inputs: [rsyslog_forward]
+    # A frame that is not a valid envelope is never dropped. It keeps its bytes, has no source
+    # address, and so becomes INVALID_ENVELOPE in quarantine.
+    # This program must stay infallible: no "!" calls. An aborted remap would drop the event.
+    drop_on_error: false
+    drop_on_abort: false
+    source: |
+      frame = string(.message) ?? ""
+      source = ""
+      receive_time = now()
+      payload = frame
+
+      # The prefix is ASCII, so its byte offsets stay correct if the line has invalid UTF-8.
+      parts = split(frame, " ", limit: 4)
+      if length(parts) == 4 && parts[0] == "v1" {
+        candidate = string(parts[1]) ?? ""
+        stamp = string(parts[2]) ?? ""
+        parsed, parse_error = parse_timestamp(stamp, "%+")
+        rest, slice_error = slice(frame, length(candidate) + length(stamp) + 5)
+        if parse_error == null && slice_error == null && (is_ipv4(candidate) || is_ipv6(candidate)) {
+          source = candidate
+          receive_time = parsed
+          payload = rest
+        }
+      }
+
+      device_id = ""
+      tenant_id = ""
+      buckets = 1
+      if source != "" {
+        rows, lookup_error = find_enrichment_table_records("isp_devices", {"source_address": source})
+        # A shared address cannot be routed by address alone. The worker resolves it.
+        if lookup_error == null && length(rows) == 1 {
+          row = object(rows[0]) ?? {}
+          device_id = string(row.device_id) ?? ""
+          tenant_id = string(row.tenant_id) ?? ""
+          buckets = int(row.key_buckets) ?? 1
+        }
+      }
+
+      # The same key rule as crates/kafka-io/src/key.rs.
+      key = device_id
+      if device_id == "" {
+        key = "unknown/" + to_string(random_int(0, 12))
+      } else if buckets > 1 {
+        key = device_id + "/" + to_string(random_int(0, buckets) ?? 0)
+      }
+
+      . = {
+        "envelope_version": 1,
+        "receive_time_utc": receive_time,
+        "collector_id": "collector-01",
+        "source_address": source,
+        "device_id": device_id,
+        "tenant_id": tenant_id,
+        "raw_payload": payload,
+        "raw_length": length(payload),
+        "partition_key": key
+      }
+
+  per_source_fields:
+    type: remap
+    inputs: [envelope]
+    source: |
+      source = string(.source_address) ?? ""
+      device = string(.device_id) ?? ""
+      if source == "" {
+        source = "invalid"
+      }
+      if device == "" {
+        device = "unknown"
+      }
+      . = {
+        "source_address": source,
+        "device_id": device,
+        "last_seen": to_float(to_unix_timestamp(now()))
+      }
+
+  per_source_metrics:
+    type: log_to_metric
+    inputs: [per_source_fields]
+    metrics:
+      - type: counter
+        field: source_address
+        namespace: isp
+        name: forward_source_lines_total
+        tags:
+          source_address: "{{source_address}}"
+          device_id: "{{device_id}}"
+      - type: gauge
+        field: last_seen
+        namespace: isp
+        name: forward_source_last_seen_seconds
+        tags:
+          source_address: "{{source_address}}"
+          device_id: "{{device_id}}"
+
+  # A flood of forged addresses cannot grow the metrics without bound.
+  per_source_limit:
+    type: tag_cardinality_limit
+    inputs: [per_source_metrics]
+    mode: exact
+    value_limit: 4096
+    limit_exceeded_action: drop_tag
+
+sinks:
+  kafka_raw:
+    type: kafka
+    inputs: [envelope]
+    bootstrap_servers: 127.0.0.1:9092
+    topic: raw.syslog
+    key_field: partition_key
+    compression: zstd
+    # Keep retrying through a broker outage. The disk buffer holds the data meanwhile.
+    message_timeout_ms: 0
+    librdkafka_options:
+      acks: all
+      enable.idempotence: "true"
+      partitioner: murmur2_random
+      message.max.bytes: "1048576"
+    encoding:
+      codec: protobuf
+      protobuf:
+        desc_file: /etc/vector/ingest-envelope.desc
+        message_type: canonical.v1.IngestEnvelope
+      except_fields: [partition_key]
+    # The TCP source cannot acknowledge end to end, so a Vector crash can lose what rsyslog has
+    # already sent and Vector has not yet buffered. Backfill from the archive (ADR 0020).
+    # Bounded. When full, Vector slows its TCP reads and rsyslog's own queue takes over.
+    buffer:
+      type: disk
+      max_size: 10737418240   # 10 GiB. Vector does not accept an environment variable here.
+      when_full: block
+
+  metrics:
+    type: prometheus_exporter
+    inputs: [per_source_limit, vector_internal]
+    address: 127.0.0.1:9598
+    # The silence alert needs the last-seen value of a router that has gone quiet.
+    flush_period_secs: 604800

@@ -1,0 +1,37 @@
+sent 2400000 seconds 35.0 MB/min 1023
+sink=1631851 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=1729645 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=1853710 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=1976296 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2093470 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2178719 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2251337 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2315513 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+sink=2400000 queue={'size': 0, 'discarded_full': 0, 'discarded_nf': 0} spool_used=35M/512M
+--- counters before restart
+isp_forward {'processed': 2400000, 'batchesprocessed': 60674, 'failed': 0, 'suspended': 0, 'suspended.duration': 0, 'resumed': 0}
+isp_forward queue[DA] {'size': 0, 'enqueued': 872448, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 1473}
+isp_forward queue {'size': 0, 'enqueued': 2400000, 'full': 0, 'discarded.full': 0, 'discarded.nf': 0, 'maxqsize': 400874}
+spool: 80 .
+60 ..
+36445070 isp_forward.00000003
+587 isp_forward.qi
+60 .
+4096 ..
+80 isp-forward
+
+PEAK spool MB 35 | accounted: sink 2400000 + discarded 0 + queued 0 =  2400000 | UNEXPLAINED 0
+spool after stop: 40 .
+60 ..
+
+--- restart recovered 0 more frames (sink 2400000 -> 2400000)
+archive 2400000
+internal: 

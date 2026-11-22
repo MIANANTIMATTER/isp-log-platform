@@ -1,0 +1,1 @@
+{"option": "omkafka_direct", "test": "capacity 4gb-min", "lines": 1500000, "delivered": 1500000, "seconds": 8.8, "lines_per_s": 170710, "mb_per_min": 2548, "offered_mb_min": 4000, "discarded": 0, "complete": true, "cpu_cores": {"rsyslog": 1.41, "vector": 0.01, "kafka": 1.89, "sender": 0.35}}

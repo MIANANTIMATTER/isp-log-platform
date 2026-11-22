@@ -1,0 +1,23 @@
+[package]
+name = "replay-tool"
+version = "0.1.0"
+description = "Replays archive files to a syslog port at a chosen speed, and generates synthetic multi-router logs."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "replay_tool"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-replay"
+path = "src/main.rs"
+
+[dependencies]
+inventory.workspace = true
+isp-parse.workspace = true
+parser-core.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
