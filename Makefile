@@ -95,7 +95,8 @@ dev-down: ## Stop development services and keep their data
 
 test-integration: dev-up ## Run catalog and Kafka tests against the development services
 	@set -a; . ./$(DEV_ENV); set +a; cargo test --locked -p catalog --test postgres -- --ignored --test-threads=1
-	@ISP_TEST_KAFKA_KILL='$(DEV_COMPOSE) kill kafka' ISP_TEST_KAFKA_START='$(DEV_COMPOSE) start kafka' \
+	@ISP_TEST_KAFKA_KILL='docker compose -f $(CURDIR)/deploy/dev/compose.yaml kill kafka' \
+		ISP_TEST_KAFKA_START='docker compose -f $(CURDIR)/deploy/dev/compose.yaml start kafka' \
 		cargo test --locked -p kafka-io --test broker -- --ignored --test-threads=1
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
