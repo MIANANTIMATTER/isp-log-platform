@@ -1,0 +1,146 @@
+# Source admission cases, run against tests/fixtures/admission/devices.yaml in both modes.
+# All names and addresses are fictional. `line` is the good line after `replace`, unless overridden.
+#   reason:  the record is quarantined with this reason in both modes
+#   l5:      a content failure: quarantined in enforce mode, kept and flagged in monitor mode
+#   flags:   the record is accepted and carries these flags
+
+receive: "2026-11-18T19:20:01Z"
+good: "Nov 19 00:20:00 EXAMPLE-RELAY EXAMPLE-ADM-R1: EXAMPLE-ADM-R1 forward: in:<pppoe-user1> out:ether4, connection-state:new,snat proto UDP, 198.18.0.5:1000->198.51.100.1:443, NAT (198.18.0.5:1000->203.0.113.197:1000)->198.51.100.1:443, len 60"
+
+cases:
+  # Accepted
+  - id: accepted
+    source: 192.0.2.12
+    flags: []
+  - id: late_inside_window_is_accepted
+    source: 192.0.2.12
+    receive: "2026-11-18T20:20:01Z"
+    flags: [LATE_ARRIVAL]
+  - id: small_clock_drift_is_normal
+    source: 192.0.2.12
+    receive: "2026-11-18T19:17:00Z"
+    flags: []
+  - id: subscriber_outside_ranges_is_kept_and_flagged
+    source: 192.0.2.12
+    replace: [["198.18.0.5", "10.1.2.5"]]
+    flags: [SRC_RANGE_UNEXPECTED]
+
+  # L3 identity
+  - id: unknown_device
+    source: 192.0.2.250
+    reason: UNKNOWN_DEVICE
+  - id: unknown_device_with_unreadable_content
+    source: 192.0.2.250
+    line: "not a log line"
+    reason: UNKNOWN_DEVICE
+  - id: invalid_envelope
+    source: not-an-address
+    reason: INVALID_ENVELOPE
+  - id: device_disabled
+    source: 192.0.2.13
+    replace: [["EXAMPLE-ADM-R1", "EXAMPLE-ADM-OFF"]]
+    reason: DEVICE_DISABLED
+  - id: device_disabled_with_unreadable_header
+    source: 192.0.2.13
+    line: "not a log line"
+    reason: DEVICE_DISABLED
+  - id: identity_mismatch_in_the_tag
+    source: 192.0.2.12
+    replace: [["EXAMPLE-ADM-R1", "EXAMPLE-OTHER"]]
+    reason: DEVICE_IDENTITY_MISMATCH
+  - id: identity_mismatch_in_the_body
+    source: 192.0.2.12
+    replace: [["EXAMPLE-ADM-R1 forward", "EXAMPLE-OTHER forward"]]
+    reason: DEVICE_IDENTITY_MISMATCH
+
+  # L4 format
+  - id: parser_mismatch
+    source: 192.0.2.12
+    line: "Nov 19 00:20:00 EXAMPLE-RELAY EXAMPLE-ADM-R1: %NAT-6-EXAMPLE: a line in another vendor's format"
+    reason: UNSUPPORTED_FORMAT
+  - id: no_parser_assigned
+    source: 192.0.2.14
+    replace: [["EXAMPLE-ADM-R1", "EXAMPLE-ADM-VENDOR"]]
+    reason: NO_PARSER
+  - id: no_parser_with_an_unreadable_vendor_header
+    source: 192.0.2.14
+    line: "%NAT-6-EXAMPLE: a vendor line this platform cannot read yet"
+    reason: NO_PARSER
+  - id: no_parser_for_the_assigned_version
+    source: 192.0.2.16
+    replace: [["EXAMPLE-ADM-R1", "EXAMPLE-ADM-OLD"]]
+    reason: NO_PARSER
+  - id: oversized
+    source: 192.0.2.12
+    size: 9000
+    reason: MESSAGE_TOO_LARGE
+  - id: invalid_encoding
+    source: 192.0.2.12
+    raw_hex: "4e6f76ff"
+    reason: INVALID_UTF8
+  - id: empty_message
+    source: 192.0.2.12
+    line: ""
+    reason: EMPTY_MESSAGE
+  - id: missing_syslog_header
+    source: 192.0.2.12
+    line: "not a log line"
+    reason: MISSING_SYSLOG_HEADER
+  - id: truncated_message
+    source: 192.0.2.12
+    line: "Nov 19 00:20:00 EXAMPLE-RELAY EXAMPLE-ADM-R1: EXAMPLE-ADM-R1 forward: in:<pppoe-user1> out:ether4, connection-state:new,snat proto UDP, 198.18.0.5:1000->198.51"
+    reason: TRUNCATED_MESSAGE
+  - id: malformed_syntax
+    source: 192.0.2.12
+    replace: [["1000->198.51.100.1:443, NAT", "1000=>198.51.100.1:443, NAT"]]
+    reason: MALFORMED_SYNTAX
+  - id: missing_nat_translation
+    source: 192.0.2.12
+    replace: [[", NAT (198.18.0.5:1000->203.0.113.197:1000)->198.51.100.1:443", ""]]
+    reason: MISSING_NAT_TRANSLATION
+  - id: invalid_timestamp
+    source: 192.0.2.12
+    replace: [["Nov 19 00:20:00", "Nov 45 00:20:00"]]
+    reason: INVALID_TIMESTAMP
+  - id: ambiguous_timestamp
+    source: 192.0.2.15
+    replace: [["EXAMPLE-ADM-R1", "EXAMPLE-ADM-NOTZ"], ["203.0.113.197", "203.0.113.225"]]
+    reason: AMBIGUOUS_TIMESTAMP
+
+  # L5 content
+  - id: nat_pool_mismatch
+    source: 192.0.2.12
+    replace: [["203.0.113.197", "203.0.113.99"]]
+    l5: NAT_POOL_MISMATCH
+  - id: nat_ip_of_another_router
+    source: 192.0.2.12
+    replace: [["203.0.113.197", "203.0.113.225"]]
+    l5: NAT_POOL_MISMATCH
+  - id: clock_skew_ahead
+    source: 192.0.2.12
+    receive: "2026-11-18T19:10:00Z"
+    l5: CLOCK_SKEW
+  - id: clock_skew_behind_the_late_window
+    source: 192.0.2.12
+    receive: "2026-11-20T19:20:01Z"
+    l5: CLOCK_SKEW
+  - id: invalid_field_protocol
+    source: 192.0.2.12
+    replace: [["proto UDP", "proto XYZ"]]
+    reason: INVALID_FIELD
+  - id: invalid_field_connection_state
+    source: 192.0.2.12
+    replace: [["connection-state:new", "connection-state:bogus"]]
+    reason: INVALID_FIELD
+  - id: invalid_ip_address
+    source: 192.0.2.12
+    replace: [["198.51.100.1", "198.51.100.999"], ["198.51.100.1", "198.51.100.999"]]
+    reason: INVALID_IP_ADDRESS
+  - id: invalid_port
+    source: 192.0.2.12
+    replace: [["203.0.113.197:1000", "203.0.113.197:70000"]]
+    reason: INVALID_PORT
+  - id: field_too_long
+    source: 192.0.2.12
+    replace: [["connection-state:new", "a0:v a1:v a2:v a3:v a4:v a5:v a6:v a7:v a8:v a9:v b0:v b1:v b2:v b3:v b4:v b5:v b6:v connection-state:new"]]
+    reason: FIELD_TOO_LONG

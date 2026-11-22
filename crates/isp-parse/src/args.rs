@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use jiff::tz::TimeZone;
+use parser_core::admission::AdmissionMode;
 
 use crate::CliError;
 
@@ -31,6 +32,9 @@ OPTIONS:
   --max-output-mib <n>         Cap on all output files together [default: 1024]
   --max-message-bytes <n>      Longest accepted line [default: 8192]
   --allowed-lateness-seconds <n>  Flag lines later than this [default: 300]
+  --admission <monitor|enforce>   Also apply the NAT pool, range and clock checks (needs an inventory)
+  --late-window-seconds <n>       Oldest accepted line with --admission [default: 86400]
+  --metrics-out <path>            Write per-device metrics (contains router names; needs an inventory)
   -h, --help                   Show this help
   -V, --version                Show the version
 
@@ -91,6 +95,12 @@ pub struct Args {
     pub max_message_bytes: usize,
     /// Lateness flag threshold.
     pub allowed_lateness_seconds: i64,
+    /// Content admission, if requested.
+    pub admission: Option<AdmissionMode>,
+    /// Oldest accepted line with `admission`.
+    pub late_window_seconds: i64,
+    /// Per-device metrics output.
+    pub metrics_out: Option<PathBuf>,
 }
 
 /// What the command line asks for.
@@ -150,6 +160,9 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
     let mut max_output_mib: u64 = 1024;
     let mut max_message_bytes: usize = 8192;
     let mut allowed_lateness_seconds: i64 = 300;
+    let mut admission = None;
+    let mut late_window_seconds: i64 = 86_400;
+    let mut metrics_out = None;
 
     while let Some(arg) = it.next() {
         let flag = arg
@@ -179,6 +192,15 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
             "--max-output-mib" => max_output_mib = number(&mut it, flag)?,
             "--max-message-bytes" => max_message_bytes = number(&mut it, flag)?,
             "--allowed-lateness-seconds" => allowed_lateness_seconds = number(&mut it, flag)?,
+            "--admission" => {
+                admission = Some(match text(&mut it, flag)?.as_str() {
+                    "monitor" => AdmissionMode::Monitor,
+                    "enforce" => AdmissionMode::Enforce,
+                    _ => return Err(usage("--admission must be monitor or enforce")),
+                });
+            }
+            "--late-window-seconds" => late_window_seconds = number(&mut it, flag)?,
+            "--metrics-out" => metrics_out = Some(PathBuf::from(value(&mut it, flag)?)),
             other => return Err(usage(format!("unknown argument: {other}"))),
         }
     }
@@ -196,6 +218,14 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
     }
     if max_output_mib == 0 || max_output_mib > 1_048_576 {
         return Err(usage("--max-output-mib must be between 1 and 1048576"));
+    }
+    if !(0..=2_592_000).contains(&late_window_seconds) {
+        return Err(usage("--late-window-seconds is out of range"));
+    }
+    if measure && (admission.is_some() || metrics_out.is_some()) {
+        return Err(usage(
+            "--admission and --metrics-out need an inventory (--device or --tenant)",
+        ));
     }
     check_zone(&archive_timezone, "--archive-timezone")?;
 
@@ -245,5 +275,8 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
         max_output_bytes: max_output_mib * 1024 * 1024,
         max_message_bytes,
         allowed_lateness_seconds,
+        admission,
+        late_window_seconds,
+        metrics_out,
     })))
 }

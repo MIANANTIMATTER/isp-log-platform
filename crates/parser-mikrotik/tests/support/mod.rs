@@ -150,6 +150,7 @@ pub fn load_directory() -> Directory {
                     parser_version,
                     timezone,
                     clock_skew_tolerance_seconds: d.admission.clock_skew_tolerance_seconds,
+                    admission: parser_core::admission::AdmissionPolicy::default(),
                 },
                 addresses: d.identity.source_addresses,
                 reported_name: d.identity.reported_name,

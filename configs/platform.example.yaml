@@ -20,7 +20,20 @@ ingest:
   max_message_bytes: 8192          # larger records -> quarantine MESSAGE_TOO_LARGE
   quarantine_payload_limit_bytes: 8192   # raw bytes kept inline in a QuarantineRecord
   allowed_lateness_seconds: 300    # ADR 0011; beyond this an event is flagged LATE_ARRIVAL
+  late_window_seconds: 86400       # D-31: further behind than this -> CLOCK_SKEW quarantine
   receive_buffer_events: 50000     # bounded; when full -> backpressure, counted, never silent drop
+
+admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
+  # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT
+  #          answer. Use this until the NAT pools and sender IPs are confirmed (D-30).
+  # enforce: such a record is quarantined.
+  mode: monitor
+
+monitoring:                        # docs/spec/MONITORING_ALERTING_SPEC.md
+  default_silence_alert_minutes: 5 # used when a device does not set its own (1-1440)
+  notify_groups:                   # real recipients belong in configs/platform.yaml (D-26)
+    noc: [noc@isp.example]
+    management: [management@isp.example]
 
 queues:                            # every queue is bounded (spec 1.2)
   parser_input_capacity: 10000

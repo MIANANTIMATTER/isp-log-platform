@@ -38,9 +38,11 @@ the earlier D-26 is now **D-31**.
 | D-27 | Approval to enforce L1/L2 on the production server | Owner | Final rollout only | Not enforced until unknown senders reach zero and a rollback command is ready |
 | D-28 | `chrono` (RustSec: unmaintained) is still pulled in indirectly by `pbjson-types`, which handles proto3 JSON timestamps. Platform time logic uses `jiff` | Engineering | Nothing now; review before production | Keep tracking; replace `pbjson-types` or upgrade when it drops `chrono` |
 | D-29 | The static musl binary is slower than glibc in allocation-heavy parsing. Does the production worker need a faster allocator? | Engineering | Step 1.9 throughput | Benchmark on the real server before adding a dependency |
-| D-30 | Exact NAT pools, subscriber ranges and sender IP for **every** router | Owner / ISP network team | Step 1.6 real inventory; enforcement | Discover for 7+ days, stay in monitor mode until the list is complete. Archive lines hold no sender IP, so discovery needs a read-only capture on the server |
+| D-30 | **Sender IP for each of the 5 routers, and confirmation of each candidate NAT pool and subscriber range.** Archive lines hold no sender IP, so the private draft (`~/isp-samples/derived-inventory.yaml`) has placeholders | Owner / ISP network team | Real inventory; `admission.mode: enforce`; L1/L2 lists | Stay in monitor mode. Discover senders for 7+ days with a read-only capture on the server |
 | D-31 | Late window: how far behind its receive time may a record be and still be accepted? | Owner | Step 1.6 clock rule | 24 h, then `CLOCK_SKEW` quarantine |
 | D-32 | Kafka partition key. In the real sample one router carried 83% of lines, so `device_id` alone limited 8 writer shards to about 133,000 rows/s | Engineering + owner | Step 1.7 topic design | Decide by ADR in Step 1.7. Prefer a key that can spread one large router across partitions, and keep per-device counters |
+| D-33 | One router translates 606 sample lines to a **private** address. Is that address a legitimate NAT address? | ISP network team | That router's NAT pool | Left out of the pool, so these lines fail the NAT check |
+| D-34 | 8,308 sample lines on 4 routers have a **public source IP**. Are these static customers, infrastructure or a routing fault? | ISP network team | Subscriber ranges | Left out of the ranges. The lines are kept and flagged |
 
 ## Missing inputs to collect
 

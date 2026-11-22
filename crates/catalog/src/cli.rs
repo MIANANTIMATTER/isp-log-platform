@@ -3,7 +3,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::{CatalogConfig, CatalogError, ReconcileOptions, migrate, reconcile};
+use inventory::{PlatformSettings, load_inventory};
+
+use crate::{CatalogConfig, CatalogError, ReconcileOptions, migrate, reconcile, sync_inventory};
 
 /// Help text.
 pub const USAGE: &str = "isp-catalog: PostgreSQL metadata catalog tools
@@ -11,8 +13,15 @@ pub const USAGE: &str = "isp-catalog: PostgreSQL metadata catalog tools
 USAGE:
   isp-catalog migrate    --config platform.yaml [--user <role> --password-file <path>]
   isp-catalog add-tenant --config platform.yaml --tenant <id> [--user <role> --password-file <path>]
+  isp-catalog load-inventory --config platform.yaml --inventory devices.yaml --actor <name>
+                         [--dry-run] [--user <role> --password-file <path>]
   isp-catalog reconcile  --config platform.yaml [--data-root <dir>] [--apply]
                          [--verify-checksums] [--max-quarantine <n>]
+
+LOAD-INVENTORY:
+  Validates the file, then loads it in one transaction with an audit record of who changed what.
+  A changed file needs a higher config_version. A device removed from the file is retired, never
+  deleted. --dry-run shows the changes and writes nothing.
 
 RECONCILE:
   Without --apply it only reports. With --apply it registers verified segments, moves damaged
@@ -39,6 +48,15 @@ pub enum Action {
     AddTenant(String),
     /// Reconcile disk and catalog.
     Reconcile(ReconcileOptions),
+    /// Load a device inventory.
+    LoadInventory {
+        /// Inventory file.
+        inventory: PathBuf,
+        /// Who is making the change.
+        actor: String,
+        /// Show the changes only.
+        dry_run: bool,
+    },
 }
 
 /// Parsed arguments.
@@ -94,22 +112,30 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CatalogE
     match name.as_str() {
         "-h" | "--help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
-        "migrate" | "add-tenant" | "reconcile" => {}
+        "migrate" | "add-tenant" | "reconcile" | "load-inventory" => {}
         other => return Err(usage(format!("unknown command {other}"))),
     }
     let (mut config, mut user, mut password_file, mut data_root, mut tenant) =
         (None, None, None, None, None);
+    let (mut inventory, mut actor, mut dry_run) = (None, None, false);
     let mut options = ReconcileOptions::default();
     while let Some(flag) = it.next() {
         let flag = flag.to_string_lossy().into_owned();
         match (flag.as_str(), name.as_str()) {
             ("-h" | "--help", _) => return Ok(Command::Help),
             ("--config", _) => config = Some(PathBuf::from(value(&mut it, &flag)?)),
-            ("--user", "migrate" | "add-tenant") => user = Some(text(&mut it, &flag)?),
-            ("--password-file", "migrate" | "add-tenant") => {
+            ("--user", "migrate" | "add-tenant" | "load-inventory") => {
+                user = Some(text(&mut it, &flag)?)
+            }
+            ("--password-file", "migrate" | "add-tenant" | "load-inventory") => {
                 password_file = Some(PathBuf::from(value(&mut it, &flag)?));
             }
             ("--tenant", "add-tenant") => tenant = Some(text(&mut it, &flag)?),
+            ("--inventory", "load-inventory") => {
+                inventory = Some(PathBuf::from(value(&mut it, &flag)?));
+            }
+            ("--actor", "load-inventory") => actor = Some(text(&mut it, &flag)?),
+            ("--dry-run", "load-inventory") => dry_run = true,
             ("--data-root", "reconcile") => data_root = Some(PathBuf::from(value(&mut it, &flag)?)),
             ("--apply", "reconcile") => options.apply = true,
             ("--verify-checksums", "reconcile") => options.verify_checksums = true,
@@ -128,6 +154,11 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CatalogE
     let action = match name.as_str() {
         "migrate" => Action::Migrate,
         "add-tenant" => Action::AddTenant(tenant.ok_or_else(|| usage("--tenant is required"))?),
+        "load-inventory" => Action::LoadInventory {
+            inventory: inventory.ok_or_else(|| usage("--inventory is required"))?,
+            actor: actor.ok_or_else(|| usage("--actor is required"))?,
+            dry_run,
+        },
         _ => Action::Reconcile(options),
     };
     Ok(Command::Run(Args {
@@ -152,6 +183,17 @@ pub fn run(args: &Args) -> Result<u8, CatalogError> {
     if let Some(root) = &args.data_root {
         config.data_root.clone_from(root);
     }
+    // Validate before connecting, so a bad file never touches the database.
+    let loaded = if let Action::LoadInventory { inventory, .. } = &args.action {
+        let settings = PlatformSettings::load(&args.config)
+            .map_err(|e| CatalogError::Config(e.to_string()))?;
+        Some(
+            load_inventory(inventory, &settings)
+                .map_err(|e| CatalogError::Config(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let mut client = config.connect()?;
     match &args.action {
         Action::Migrate => {
@@ -168,6 +210,14 @@ pub fn run(args: &Args) -> Result<u8, CatalogError> {
                 &[tenant],
             )?;
             println!("tenant={tenant} added={added}");
+            Ok(0)
+        }
+        Action::LoadInventory { actor, dry_run, .. } => {
+            let inventory = loaded
+                .as_ref()
+                .ok_or_else(|| CatalogError::Config("inventory was not loaded".to_owned()))?;
+            let report = sync_inventory(&mut client, inventory, actor, *dry_run)?;
+            print!("{}", report.text());
             Ok(0)
         }
         Action::Reconcile(options) => {
@@ -211,6 +261,9 @@ mod tests {
             vec!["add-tenant", "--config", "p"],
             vec!["migrate", "--config", "p", "--user", "u"],
             vec!["reconcile", "--config", "p", "--max-quarantine", "x"],
+            vec!["load-inventory", "--config", "p", "--actor", "a"],
+            vec!["load-inventory", "--config", "p", "--inventory", "d"],
+            vec!["reconcile", "--config", "p", "--dry-run"],
         ] {
             assert!(args(&bad).is_err(), "{bad:?}");
         }

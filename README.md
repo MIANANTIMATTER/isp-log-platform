@@ -41,7 +41,7 @@ only the needed row groups. Details: [docs/architecture/overview.md](docs/archit
 |-------|-------|--------|
 | Step 0 | Dev environment + empty repository foundation | ✅ Done |
 | Phase 0 | Requirements freeze: canonical schema v1, ADRs, fixtures, configs, capacity plan, threat model | 🟡 Delivered; remaining gaps tracked in the phase plan |
-| Phase 1 | Durable ingestion, first parser (MikroTik), segment writer, catalog | 🟡 **Step 1.5 done; next is 1.6 (device inventory)** |
+| Phase 1 | Durable ingestion, first parser (MikroTik), segment writer, catalog | 🟡 **Step 1.6 done; next is 1.7 (Kafka topics)** |
 | Phase 2 | CGNAT search, sidecar index, minimal API/UI, CSV export | ⬜ Not started |
 | Phase 3 | Multi-vendor parsers and production hardening | ⬜ Not started |
 | Phase 4 | Scale-out and product-grade capabilities | ⬜ Not started |
@@ -56,6 +56,7 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `proto/canonical/v1/event.proto` | Canonical event contract (Protobuf) |
 | `crates/common/` | Generated Rust types, shared record validation, and tests over every golden fixture |
 | `crates/isp-parse/` | Offline, read-only CLI that measures real log files |
+| `crates/inventory/` | Validated device inventory, controlled reload and per-device metrics |
 | `crates/catalog/` | PostgreSQL catalog: migrations, segment registration, reconciliation, and the `isp-catalog` CLI |
 | `migrations/` | Versioned catalog schema |
 | `deploy/dev/` | Development PostgreSQL (Compose). Never used in production |

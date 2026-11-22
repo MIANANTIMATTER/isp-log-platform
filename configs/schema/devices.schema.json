@@ -134,14 +134,37 @@
           "if": { "properties": { "on_missing_timezone": { "const": "use_device_timezone" } } },
           "then": { "properties": { "timezone": { "$ref": "#/definitions/iana_timezone" } } }
         },
+        "monitoring": {
+          "description": "Per-device alerting (docs/spec/MONITORING_ALERTING_SPEC.md). Missing values use platform.yaml defaults.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "silence_alert_minutes": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 1440 }, { "type": "null" }] },
+            "severity": { "enum": ["critical", "warning"] },
+            "notify": {
+              "type": "array", "uniqueItems": true, "maxItems": 16,
+              "items": { "$ref": "#/definitions/id" }
+            },
+            "expected_min_eps": { "anyOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "null" }] },
+            "muted_until": {
+              "anyOf": [
+                { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$" },
+                { "type": "null" }
+              ]
+            }
+          }
+        },
         "expected_subscribers": { "type": "integer", "minimum": 0 },
         "enabled": { "type": "boolean" },
         "config_version": { "type": "integer", "minimum": 1 }
       },
-      "if": { "properties": { "enabled": { "const": true } } },
+      "if": {
+        "description": "An enabled device with no parser is allowed: its lines are quarantined as NO_PARSER and replayed later.",
+        "required": ["enabled", "parser"],
+        "properties": { "enabled": { "const": true }, "parser": { "type": "object" } }
+      },
       "then": {
         "properties": {
-          "parser": { "type": "object" },
           "identity": { "properties": { "reported_name": { "$ref": "#/definitions/hostname" } } },
           "admission": { "properties": { "nat_pools": { "minItems": 1 } } }
         }

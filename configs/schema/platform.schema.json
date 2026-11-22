@@ -15,7 +15,9 @@
     "segments",
     "retention",
     "storage",
-    "catalog"
+    "catalog",
+    "admission",
+    "monitoring"
   ],
   "definitions": {
     "abs_path": {
@@ -57,7 +59,8 @@
         "max_message_bytes",
         "quarantine_payload_limit_bytes",
         "allowed_lateness_seconds",
-        "receive_buffer_events"
+        "receive_buffer_events",
+        "late_window_seconds"
       ],
       "properties": {
         "collector_id": {
@@ -81,6 +84,12 @@
         },
         "receive_buffer_events": {
           "$ref": "#/definitions/pos_int"
+        },
+        "late_window_seconds": {
+          "description": "How far behind its receive time a record may be and still be accepted as late (D-31).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2592000
         }
       }
     },
@@ -446,6 +455,55 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1000
+        }
+      }
+    },
+    "admission": {
+      "description": "Source admission (ADR 0010). monitor keeps failed L5 records flagged; enforce quarantines them.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "monitor",
+            "enforce"
+          ]
+        }
+      }
+    },
+    "monitoring": {
+      "description": "Alert defaults and recipients (docs/spec/MONITORING_ALERTING_SPEC.md).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "default_silence_alert_minutes",
+        "notify_groups"
+      ],
+      "properties": {
+        "default_silence_alert_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "notify_groups": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9-]{1,62}$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "maxLength": 254,
+              "pattern": "^[^@\\s]+@[^@\\s]+$"
+            }
+          }
         }
       }
     }

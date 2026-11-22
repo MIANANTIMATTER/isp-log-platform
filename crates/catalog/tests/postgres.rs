@@ -10,7 +10,7 @@ use std::process::Command;
 
 use catalog::{
     CatalogConfig, CatalogError, CatalogSink, Published, ReconcileOptions, RegisterOutcome,
-    migrate, reconcile, register_batch,
+    migrate, reconcile, register_batch, sync_inventory,
 };
 use common::canonical::v1::{CanonicalEvent, QuarantineRecord};
 use postgres::Client;
@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 1));
+    assert_eq!((again.applied, again.version), (0, 2));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (1, 1));
+    assert_eq!((report.applied, report.version), (2, 2));
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=1 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=2 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);
@@ -744,4 +744,305 @@ fn the_cli_runs_the_whole_flow() {
     let clean = run(&["reconcile"]);
     assert_eq!(clean.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&clean.stdout).contains("no findings"));
+}
+
+struct InventoryFile {
+    path: PathBuf,
+    text: String,
+    version: u32,
+    settings: inventory::PlatformSettings,
+}
+
+impl InventoryFile {
+    fn new(db: &TestDb) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = fs::read_to_string(root.join("tests/fixtures/admission/devices.yaml"))
+            .expect("inventory");
+        let path = db.dir.join("devices.yaml");
+        fs::write(&path, &text).expect("write");
+        let settings =
+            inventory::PlatformSettings::load(&root.join("configs/platform.example.yaml"))
+                .expect("platform");
+        Self {
+            path,
+            text,
+            version: 1,
+            settings,
+        }
+    }
+
+    fn change(&mut self, from: &str, to: &str) {
+        assert!(self.text.contains(from), "{from}");
+        self.text = self.text.replacen(from, to, 1);
+        let old = format!("config_version: {}\n\ntenants", self.version);
+        self.version += 1;
+        self.text = self.text.replacen(
+            &old,
+            &format!("config_version: {}\n\ntenants", self.version),
+            1,
+        );
+        fs::write(&self.path, &self.text).expect("write");
+    }
+
+    fn load(&self) -> inventory::Inventory {
+        inventory::load_inventory(&self.path, &self.settings).expect("valid inventory")
+    }
+}
+
+const ACTIVE_ENABLED: &str = "expected_subscribers: 100\n    enabled: true";
+const ACTIVE_DISABLED: &str = "expected_subscribers: 100\n    enabled: false";
+
+fn audit(db: &TestDb, device: &str) -> Vec<(i32, String, Vec<String>, String)> {
+    db.admin()
+        .query(
+            "SELECT config_version, action, changed_fields, actor FROM isp_catalog.device_audit
+             WHERE device_id = $1 ORDER BY audit_id",
+            &[&device],
+        )
+        .expect("audit")
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn at01_inventory_changes_need_no_code_and_are_audited() {
+    let db = TestDb::new("at01");
+    let mut file = InventoryFile::new(&db);
+    let mut client = db.login("catalog_admin");
+
+    let first = sync_inventory(&mut client, &file.load(), "alice", false).expect("load");
+    assert!(first.applied);
+    assert_eq!(
+        (first.devices, first.enabled, first.changes.len()),
+        (5, 4, 5)
+    );
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.devices"), 5);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.inventory_versions"),
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.device_audit"), 5);
+
+    // The same file again changes nothing.
+    let again = sync_inventory(&mut client, &file.load(), "alice", false).expect("again");
+    assert!(!again.applied && again.changes.is_empty());
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.device_audit"), 5);
+
+    // Add a device.
+    let new_device = file
+        .text
+        .split("  - device_id: ")
+        .nth(1)
+        .expect("device")
+        .replace("dev-adm-active", "dev-adm-added")
+        .replace("EXAMPLE-ADM-R1", "EXAMPLE-ADM-ADDED")
+        .replace("192.0.2.12", "192.0.2.77")
+        .replace("203.0.113.192/28", "203.0.113.0/28");
+    let appended = format!("{}\n  - device_id: {new_device}", file.text.trim_end());
+    let tail = file.text.clone();
+    file.change(&tail, &appended);
+    let added = sync_inventory(&mut client, &file.load(), "alice", false).expect("add");
+    assert_eq!(added.changes.len(), 1);
+    assert_eq!(audit(&db, "dev-adm-added")[0].1, "added");
+
+    // Preview writes nothing.
+    file.change(ACTIVE_ENABLED, ACTIVE_DISABLED);
+    let preview = sync_inventory(&mut client, &file.load(), "alice", true).expect("preview");
+    assert!(preview.applied && preview.dry_run);
+    assert_eq!(preview.changes[0].action.as_str(), "disabled");
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.devices WHERE device_id = 'dev-adm-active' AND enabled"),
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.inventory_versions"),
+        2
+    );
+
+    // Disable it for real.
+    sync_inventory(&mut client, &file.load(), "bob", false).expect("disable");
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.devices WHERE device_id = 'dev-adm-active' AND enabled"),
+        0
+    );
+    let history = audit(&db, "dev-adm-active");
+    assert_eq!(
+        (history[1].1.as_str(), history[1].3.as_str()),
+        ("disabled", "bob")
+    );
+
+    // Change a NAT pool and a silence threshold.
+    file.change(ACTIVE_DISABLED, ACTIVE_ENABLED);
+    file.change(
+        "nat_pools: [203.0.113.192/28]",
+        "nat_pools: [203.0.113.192/29]",
+    );
+    sync_inventory(&mut client, &file.load(), "carol", false).expect("pool");
+    let row = client
+        .query_one(
+            "SELECT nat_pools::text[], enabled FROM isp_catalog.devices WHERE device_id = 'dev-adm-active'",
+            &[],
+        )
+        .expect("row");
+    assert_eq!(row.get::<_, Vec<String>>(0), ["203.0.113.192/29"]);
+    assert!(row.get::<_, bool>(1));
+    assert_eq!(audit(&db, "dev-adm-active")[2].1, "enabled");
+    assert!(
+        audit(&db, "dev-adm-active")[2]
+            .2
+            .contains(&"admission.nat_pools".to_owned())
+    );
+
+    file.change("silence_alert_minutes: 5", "silence_alert_minutes: 2");
+    let changed = sync_inventory(&mut client, &file.load(), "carol", false).expect("threshold");
+    assert_eq!(
+        changed.changes[0].fields,
+        ["monitoring.silence_alert_minutes"]
+    );
+    assert_eq!(
+        db.count("SELECT silence_alert_minutes::bigint FROM isp_catalog.devices WHERE device_id = 'dev-adm-active'"),
+        2
+    );
+
+    // A changed file with no new version is refused and changes nothing.
+    let refused_text =
+        file.text
+            .replacen("silence_alert_minutes: 2", "silence_alert_minutes: 3", 1);
+    fs::write(&file.path, &refused_text).expect("write");
+    let refused = sync_inventory(&mut client, &file.load(), "carol", false);
+    assert!(
+        matches!(refused, Err(CatalogError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        db.count("SELECT silence_alert_minutes::bigint FROM isp_catalog.devices WHERE device_id = 'dev-adm-active'"),
+        2
+    );
+    fs::write(&file.path, &file.text).expect("restore");
+
+    // A removed device is retired and keeps its history.
+    let start = file
+        .text
+        .find("  - device_id: dev-adm-off")
+        .expect("device");
+    let end = file
+        .text
+        .find("  - device_id: dev-adm-noparser")
+        .expect("device");
+    let block = file.text[start..end].to_owned();
+    file.change(&block, "");
+    let removed = sync_inventory(&mut client, &file.load(), "dave", false).expect("remove");
+    assert_eq!(removed.changes[0].action.as_str(), "removed");
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.devices WHERE device_id = 'dev-adm-off' AND retired_at IS NOT NULL AND NOT enabled"),
+        1
+    );
+
+    assert!(matches!(
+        sync_inventory(&mut client, &file.load(), "not a valid actor!", false),
+        Err(CatalogError::Usage(_))
+    ));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn inventory_history_is_append_only_and_least_privilege() {
+    let db = TestDb::new("invroles");
+    let file = InventoryFile::new(&db);
+    let mut admin_login = db.login("catalog_admin");
+    sync_inventory(&mut admin_login, &file.load(), "alice", false).expect("load");
+
+    let mut owner = db.admin();
+    for sql in [
+        "UPDATE isp_catalog.inventory_versions SET loaded_by = 'mallory'",
+        "DELETE FROM isp_catalog.inventory_versions",
+        "TRUNCATE isp_catalog.inventory_versions CASCADE",
+        "UPDATE isp_catalog.device_audit SET actor = 'mallory'",
+        "DELETE FROM isp_catalog.device_audit",
+        "TRUNCATE isp_catalog.device_audit",
+    ] {
+        assert!(owner.batch_execute(sql).is_err(), "{sql}");
+    }
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.device_audit"), 5);
+
+    denied(&mut admin_login, "DELETE FROM isp_catalog.devices");
+    denied(&mut admin_login, "DELETE FROM isp_catalog.device_audit");
+    let mut writer = db.login("catalog_writer");
+    for sql in [
+        "SELECT * FROM isp_catalog.devices",
+        "UPDATE isp_catalog.devices SET enabled = false",
+        "SELECT * FROM isp_catalog.device_audit",
+    ] {
+        denied(&mut writer, sql);
+    }
+    let mut reader = db.login("catalog_reader");
+    denied(&mut reader, "SELECT * FROM isp_catalog.devices");
+    denied(&mut reader, "SELECT * FROM isp_catalog.inventory_versions");
+    let mut auditor = db.login("catalog_auditor");
+    auditor
+        .batch_execute("SELECT * FROM isp_catalog.device_audit; SELECT * FROM isp_catalog.devices")
+        .expect("auditor reads history");
+    denied(
+        &mut auditor,
+        "UPDATE isp_catalog.devices SET enabled = false",
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_cli_loads_an_inventory_and_refuses_a_bad_one() {
+    let db = TestDb::new("invcli");
+    let file = InventoryFile::new(&db);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example = fs::read_to_string(root.join("configs/platform.example.yaml")).expect("platform");
+    let platform = example
+        .replacen("  port: 5432\n", &format!("  port: {}\n", pg_port()), 1)
+        .replacen(
+            "database: isp_log_catalog",
+            &format!("database: {}", db.name),
+            1,
+        )
+        .replacen("user: isp_log_writer", &format!("user: {ADMIN}"), 1)
+        .replacen(
+            "/etc/isp-log/secrets/catalog-password",
+            db.password_file.to_str().expect("utf8"),
+            1,
+        );
+    let config = db.dir.join("platform.yaml");
+    fs::write(&config, platform).expect("config");
+    let run = |inventory: &Path, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_isp-catalog"))
+            .args(["load-inventory", "--actor", "alice", "--config"])
+            .arg(&config)
+            .arg("--inventory")
+            .arg(inventory)
+            .args(extra)
+            .output()
+            .expect("run")
+    };
+    let preview = run(&file.path, &["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("status=dry-run"));
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.devices"), 0);
+
+    let applied = run(&file.path, &[]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(String::from_utf8_lossy(&applied.stdout).contains("status=applied devices=5"));
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.devices"), 5);
+
+    let bad = db.dir.join("bad.yaml");
+    fs::write(
+        &bad,
+        file.text
+            .replacen("203.0.113.192/28", "203.0.113.193/28", 1),
+    )
+    .expect("bad");
+    let refused = run(&bad, &[]);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.inventory_versions"),
+        1
+    );
 }

@@ -5,7 +5,7 @@
 
 # ISP Log Platform: Complete Architecture & Phase-wise Plan
 
-**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.5 done)
+**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.6 done)
 
 This document brings together everything decided so far: the original spec, your real log samples, the single-server decision, the admission (authentication) rules, and the progress reports from your coding agent. Read it from top to bottom once. After that, use it as a reference.
 
@@ -411,7 +411,7 @@ There is no HA. If the server is down, collection and search stop and UDP logs s
 ```text
 Step 0 ──► Phase 0 ──► Phase 1 ──────────────► Phase 2 ──────► Phase 3 ──────────► Go-live ──► Phase 4
  setup     design      ingest + parse + store   SEARCH + UI     all vendors +       shadow →     scale /
-  ✅         ✅          🟡 (1.0–1.5 done)        ⬜               production hard.    switch       extras
+  ✅         ✅          🟡 (1.0–1.6 done)        ⬜               production hard.    switch       extras
                                                                   ⬜                   ⬜            ⬜
 ```
 
@@ -449,7 +449,7 @@ Step 0 ──► Phase 0 ──► Phase 1 ────────────�
 | 1.4 | **Segment writer**: Parquet + Zstd, safe publish | `isp-segment`, synthetic: 42k rows/s, 3.8:1 / 9.3:1 | ✅ |
 | **➡️ checkpoint** | **Real-log measurement**: parse rate, quarantine reasons, compression, shard scaling, D-20 decision | First sample done (3 minutes): 99.967% parsed. A busy hour is still needed | 🟡 in progress |
 | 1.5 | PostgreSQL catalog + migrations + reconciliation | Files registered only after publish | ✅ |
-| 1.6 | Device inventory + **admission L3–L5** (NAT pools, router-name match) + **monitoring fields** (silence minutes, mute, notify) with JSON Schema and defaults | Add/disable router with no code change (AT-01) | ⬜ |
+| 1.6 | Device inventory + **admission L3–L5** (NAT pools, router-name match) + **monitoring fields** (silence minutes, mute, notify) with JSON Schema and defaults | Add/disable router with no code change (AT-01) | ✅ |
 | 1.7 | Kafka topics, envelope, single-node durability | 3 topics, acks=all, idempotent | ⬜ |
 | 1.8 | Vector config + rsyslog forward + L1/L2 allowlist generation + per-source counters and last-seen + rsyslog `impstats` | Tested locally, **not** applied to production | ⬜ |
 | 1.9 | Ingest worker (live pipeline) | Kafka → parse → Parquet, offsets after durable write | ⬜ |
@@ -571,7 +571,9 @@ metrics on /metrics          — NO search, NO UI yet —
 | D-25 | ✅ Alert channels decided: **Email + Web UI** | — | — |
 | D-26 | SMTP server details (host, port, TLS, sender) + email recipients per group | You | Step 1.10 |
 | D-27 | Approval to enforce L1/L2 on the production server | You | Go-live |
-| D-30 | NAT pools, subscriber ranges and sender IP per router (for L3/L5 checks) | Network team | Step 1.6 |
+| D-30 | Sender IP per router, and confirmation of the candidate NAT pools and subscriber ranges | Network team | Enforce mode |
+| D-33 | One router translates some lines to a private address: is it legitimate? | Network team | That router's NAT pool |
+| D-34 | Some lines have a public source IP: static customers, infrastructure or a fault? | Network team | Subscriber ranges |
 | D-31 | Late window (proposed 24 h) | You | Step 1.6 |
 | D-32 | Kafka partition key: one router carried 83% of the sample | Engineering + you | Step 1.7 |
 | — | BNG / Cisco / Huawei: platform, version, **sample lines** | Network team | Phase 3 |

@@ -34,6 +34,7 @@ Project dependencies (pinned in the repo, installed per checkout):
 | proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
 | criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
 | postgres | **0.19.14** | `Cargo.toml`, `Cargo.lock` | Catalog client (ADR 0017) |
+| jsonschema | **0.62.0** (no HTTP resolver) | `Cargo.toml`, `Cargo.lock` | Validates the inventory at load time (ADR 0018) |
 | serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
 | libfuzzer-sys | **0.4.13** | `fuzz/Cargo.toml`, `fuzz/Cargo.lock` | Fuzz target only |
 | PyYAML | **6.0.3** (cp314 manylinux x86_64 wheel) | `scripts/requirements.txt` (sha256) | YAML loading in helper scripts |

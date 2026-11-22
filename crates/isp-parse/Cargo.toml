@@ -16,6 +16,7 @@ name = "isp-parse"
 path = "src/main.rs"
 
 [dependencies]
+inventory.workspace = true
 common.workspace = true
 jiff.workspace = true
 parser-core.workspace = true

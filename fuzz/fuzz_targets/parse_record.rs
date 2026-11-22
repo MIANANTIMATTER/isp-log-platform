@@ -41,6 +41,7 @@ static DIRECTORY: LazyLock<AnyDevice> = LazyLock::new(|| {
         parser_version: PARSER_VERSION.into(),
         timezone: TimeZone::get("Asia/Karachi").ok(),
         clock_skew_tolerance_seconds: 300,
+        admission: parser_core::admission::AdmissionPolicy::default(),
     })
 });
 

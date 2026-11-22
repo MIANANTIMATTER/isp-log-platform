@@ -10,11 +10,18 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "catalog",
-    sql: include_str!("../../../migrations/0001_catalog.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "catalog",
+        sql: include_str!("../../../migrations/0001_catalog.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "inventory",
+        sql: include_str!("../../../migrations/0002_inventory.sql"),
+    },
+];
 
 const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);
     CREATE SCHEMA IF NOT EXISTS isp_catalog;

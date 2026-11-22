@@ -17,9 +17,12 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Instant, SystemTime};
 
+use ::inventory::DeviceMetrics;
 use jiff::tz::TimeZone;
+use parser_core::admission::{AdmissionLimits, AdmissionMode};
 use parser_core::{
-    IngestContext, ParseOutcome, ParserLimits, ParserRegistry, process_oversized, process_record,
+    IngestContext, ParseOutcome, ParserLimits, ParserRegistry, process_admitted, process_oversized,
+    process_record,
 };
 use parser_mikrotik::MikrotikParser;
 use pbjson_types::Timestamp;
@@ -75,17 +78,24 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+fn admission_limits(args: &Args) -> AdmissionLimits {
+    AdmissionLimits {
+        mode: args.admission.unwrap_or(AdmissionMode::Enforce),
+        late_window_seconds: args.late_window_seconds,
+    }
+}
+
 fn directory(args: &Args) -> Result<FileDirectory, CliError> {
     match &args.mode {
         Mode::Measure { timezone } => FileDirectory::measure(timezone),
         Mode::Device {
             inventory,
             device_id,
-        } => FileDirectory::load(inventory, Scope::Device(device_id)),
+        } => FileDirectory::load(inventory, Scope::Device(device_id), admission_limits(args)),
         Mode::Tenant {
             inventory,
             tenant_id,
-        } => FileDirectory::load(inventory, Scope::Tenant(tenant_id)),
+        } => FileDirectory::load(inventory, Scope::Tenant(tenant_id), admission_limits(args)),
     }
 }
 
@@ -118,6 +128,8 @@ struct Pipeline<'a> {
     directory: &'a FileDirectory,
     registry: &'a ParserRegistry,
     limits: ParserLimits,
+    admission: Option<AdmissionLimits>,
+    metrics: Option<DeviceMetrics>,
     events: Option<JsonlWriter>,
     quarantine: Option<JsonlWriter>,
     budget: Budget,
@@ -170,6 +182,15 @@ impl Pipeline<'_> {
             };
             let outcome = if info.total_len > self.limits.max_message_bytes as u64 {
                 process_oversized(raw, info.total_len, &ingest, self.directory, &self.limits)
+            } else if let Some(admission) = &self.admission {
+                process_admitted(
+                    raw,
+                    &ingest,
+                    self.directory,
+                    self.registry,
+                    &self.limits,
+                    admission,
+                )
             } else {
                 process_record(raw, &ingest, self.directory, self.registry, &self.limits)
             };
@@ -192,6 +213,9 @@ impl Pipeline<'_> {
                 Err(e) => return Err(e),
             }
             // Counted only after the record is safely handled, so the totals always reconcile.
+            if let Some(metrics) = &self.metrics {
+                metrics.observe(&outcome, &ingest);
+            }
             let with_newline = info.total_len + u64::from(info.terminated);
             self.stats.add_line(info.total_len, with_newline);
             match &outcome {
@@ -233,7 +257,7 @@ pub fn run(args: &Args) -> Result<Report, CliError> {
         .map_err(|_| CliError::Usage("unknown archive timezone".to_owned()))?;
     let files = collect_files(&args.inputs)?;
 
-    let outputs: Vec<&Path> = [&args.out, &args.quarantine, &args.report]
+    let outputs: Vec<&Path> = [&args.out, &args.quarantine, &args.report, &args.metrics_out]
         .into_iter()
         .filter_map(|p| p.as_deref())
         .collect();
@@ -253,6 +277,16 @@ pub fn run(args: &Args) -> Result<Report, CliError> {
         allowed_lateness_seconds: args.allowed_lateness_seconds,
     };
     let report_file = args.report.as_deref().map(create_private).transpose()?;
+    let metrics_file = args
+        .metrics_out
+        .as_deref()
+        .map(create_private)
+        .transpose()?;
+    let metrics = args
+        .metrics_out
+        .as_ref()
+        .and(directory.snapshot())
+        .map(DeviceMetrics::new);
     let events = args.out.as_deref().map(JsonlWriter::create).transpose()?;
     let quarantine = args
         .quarantine
@@ -264,6 +298,8 @@ pub fn run(args: &Args) -> Result<Report, CliError> {
         directory: &directory,
         registry: &registry,
         limits,
+        admission: args.admission.map(|_| admission_limits(args)),
+        metrics,
         events,
         quarantine,
         budget: Budget {
@@ -284,6 +320,7 @@ pub fn run(args: &Args) -> Result<Report, CliError> {
         events,
         quarantine,
         stats,
+        metrics,
         ..
     } = pipeline;
     let events_written = events.map(JsonlWriter::finish).transpose()?;
@@ -296,6 +333,12 @@ pub fn run(args: &Args) -> Result<Report, CliError> {
         stop == Some(Stop::MaxLines),
         stop == Some(Stop::OutputLimit),
     );
+
+    if let (Some(mut file), Some(metrics)) = (metrics_file, metrics) {
+        file.write_all(metrics.render(jiff::Timestamp::now()).as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| CliError::Io(format!("cannot write the metrics: {e}")))?;
+    }
 
     if let Some(mut file) = report_file {
         let json = serde_json::to_vec_pretty(&report)

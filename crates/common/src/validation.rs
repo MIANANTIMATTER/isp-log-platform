@@ -733,13 +733,14 @@ fn check_quarantine_identity(
 
     let device_required = matches!(
         reason,
-        Some(R::DeviceDisabled | R::NatPoolMismatch | R::ClockSkew)
+        Some(R::DeviceDisabled | R::NatPoolMismatch | R::ClockSkew | R::NoParser)
     );
     if device_required && q.device_id.is_empty() {
         r.add("device_id", Rule::Required);
     }
-    // A disabled placeholder device may have no parser assigned yet.
-    if reason != Some(R::DeviceDisabled) && q.device_id.is_empty() != q.parser_id.is_empty() {
+    // A disabled or not-yet-supported device may have no parser assigned.
+    let parser_optional = matches!(reason, Some(R::DeviceDisabled | R::NoParser));
+    if !parser_optional && q.device_id.is_empty() != q.parser_id.is_empty() {
         r.add("device_id", Rule::Inconsistent);
     }
     if q.parser_id.is_empty() != q.parser_version.is_empty() {

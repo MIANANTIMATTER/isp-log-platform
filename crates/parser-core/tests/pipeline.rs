@@ -89,6 +89,7 @@ fn device(id: &str, timezone: Option<TimeZone>, version: &str) -> DeviceContext 
         parser_version: version.into(),
         timezone,
         clock_skew_tolerance_seconds: 300,
+        admission: parser_core::admission::AdmissionPolicy::default(),
     }
 }
 
@@ -220,7 +221,8 @@ fn envelope_and_inventory_reasons() {
     assert!(q.device_id.is_empty() && q.parser_id.is_empty());
 
     let q = quarantined(run(GOOD, OLD_PARSER));
-    assert_eq!(q.reason(), R::UnsupportedFormat);
+    assert_eq!(q.reason(), R::NoParser);
+    assert_eq!(q.device_id, "dev-old");
 }
 
 #[test]

@@ -63,6 +63,9 @@ credentials and keys, device inventory.
 | T31 | Availability | D | Server, power or RAID failure stops collection and search | UPS, RAID, hardware alerts, off-server backups, tested restores (ADR 0014) | **No HA**; UDP logs during an outage are lost |
 | T32 | CGNAT integrity | S/T | A forged or misconfigured record claims a public NAT IP the router does not own, producing a wrong subscriber in a lookup answer | NAT-pool admission check: quarantine `NAT_POOL_MISMATCH`, alert on any mismatch; such records are never searchable (ADR 0010) | A spoofer that also knows the router's name and pool can still pass over UDP (T1) |
 | T33 | Admission rollout | D | An incomplete allowlist silently cuts off real routers | Discover, monitor, enforce in the platform, then L1/L2 last with owner approval and rollback; silent-device alerts (ADR 0010 rule 10) | Requires a complete inventory (D-30) |
+| T34 | Inventory | T/D | A wrong or malicious `devices.yaml` admits a forged router, hides real ones or stops ingestion | Schema and cross-record validation before activation; atomic reload keeps the running version on error; higher `config_version` required; append-only audit of who changed what (ADR 0018) | Someone with write access to the file and the admin role can still make a valid but wrong change |
+| T35 | Metrics | D | Forged senders create unbounded metric series and exhaust memory | Label values come only from the inventory; all other senders share one `unknown` series (ADR 0018) | The `unknown` series hides which sender is noisy; L1/L2 logs show it |
+| T36 | CGNAT integrity | T | A record kept in monitor mode is used for a lookup answer | Flag `ADMISSION_WOULD_QUARANTINE`; no search exists yet; **Phase 2 must filter it and test it** (ADR 0018) | Depends on the Phase 2 filter |
 
 ## Open security questions
 

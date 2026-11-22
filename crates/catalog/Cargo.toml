@@ -16,12 +16,13 @@ name = "isp-catalog"
 path = "src/main.rs"
 
 [dependencies]
+inventory.workspace = true
 postgres.workspace = true
 segment-writer.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 common.workspace = true
-serde_json.workspace = true

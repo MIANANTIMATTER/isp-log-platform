@@ -345,6 +345,9 @@ enum ValidationFlag {
   VALIDATION_FLAG_SUBSCRIBER_REF_TRIMMED = 7;
   // The subscriber source IP is outside the device's configured ranges (kept, flag only).
   VALIDATION_FLAG_SRC_RANGE_UNEXPECTED = 8;
+  // Monitor mode only: this record failed an admission check and would be quarantined in enforce
+  // mode. It must never be used for a CGNAT lookup answer (ADR 0010).
+  VALIDATION_FLAG_ADMISSION_WOULD_QUARANTINE = 9;
 }
 
 enum QuarantineReason {
@@ -383,4 +386,6 @@ enum QuarantineReason {
   QUARANTINE_REASON_CLOCK_SKEW = 19;
   // A field value is invalid and no more specific reason applies (e.g. unknown protocol).
   QUARANTINE_REASON_INVALID_FIELD = 20;
+  // The device is known, but no parser is assigned or available yet. Replayed once one exists.
+  QUARANTINE_REASON_NO_PARSER = 21;
 }

@@ -28,7 +28,7 @@ files; live traffic is connected only after the system is complete and then runs
 | 1.3 ✅ | `isp-parse` offline CLI + real-log runbook | Done: mixed-router files resolved by name; static musl binary verified on Rocky Linux 9.9 |
 | 1.4 ✅ | Segment writer: Parquet + Zstd, safe publication, late data | Done: static binaries verified on Rocky Linux 9.9; real compression measured; D-20 accepted |
 | 1.5 ✅ | PostgreSQL catalog and reconciliation | Done: migrations, least-privilege roles, registration after publication, reconciliation that never deletes (ADR 0017); verified on Rocky Linux 9.9 |
-| 1.6 | Device inventory, controlled reload (AT-01), **source admission L3-L5**, monitoring fields | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); inventory `monitoring:` fields with JSON Schema and defaults; monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
+| 1.6 ✅ | Device inventory, controlled reload (AT-01), **source admission L3-L5**, monitoring fields | Load `admission` (`nat_pools`, `subscriber_ranges`, `reported_name`, clock skew); inventory `monitoring:` fields with JSON Schema and defaults; monitor and enforce modes; `ingest.late_window_seconds`; **a test for every quarantine reason**; admission fixtures; sender-discovery runbook; real inventory stays git-ignored |
 | 1.7 | Kafka topics, ingest envelope, single-node durability ADR | Topic incarnation in `event_id`; measured flush policy |
 | 1.8 | Vector config + rsyslog forward (not applied to production) | Forward carries `fromhost-ip` and receive time; port 5514 restricted to rsyslog; forward drops counted; **generate L1 ipset and L2 rsyslog allowlist from the inventory** (generated and tested, not applied); Vector per-source-IP counters and last-seen; rsyslog `impstats`; **define how a row references its archive line (D-20)** |
 | 1.9 | `ingest-worker`, offsets after durable output | Benchmark the static binary's memory allocator (D-29); **test exact-byte retrieval through `raw_archive_ref`; `raw_message` stays until it passes (D-20)**; commit offsets only after catalog registration and detect overlapping replayed ranges (ADR 0017) |
@@ -90,6 +90,8 @@ API with auth, tenant authorization, validation, limits, audit and export lifecy
 (ADR 0013); tests for exact lookup, time tolerance, IPv4/IPv6, TCP/UDP, repeats and late arrivals.
 Web UI monitoring from the owner requirement above: Alerts page, bell, banner, acknowledge, mute,
 `alert_events` history, Device Status, Live Logs and Grafana dashboards.
+
+**Search must exclude rows flagged `ADMISSION_WOULD_QUARANTINE` and prove it with a test (ADR 0018).**
 
 Exit criteria (spec 15): accuracy (fixture searches return only the expected records), selective
 reads measured, unauthenticated and cross-tenant access denied with audit written, CSV export

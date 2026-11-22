@@ -1,0 +1,139 @@
+# Inventory for the admission tests (crates/inventory/tests). All names and addresses are fictional.
+config_version: 1
+
+tenants:
+  - tenant_id: tenant-admission
+    display_name: Admission test tenant
+    enabled: true
+
+devices:
+  - device_id: dev-adm-active
+    tenant_id: tenant-admission
+    hostname: EXAMPLE-ADM-R1
+    display_name: Active router
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.12], tls_identity: null, reported_name: EXAMPLE-ADM-R1 }
+    admission:
+      nat_pools: [203.0.113.192/28]
+      subscriber_ranges: [198.18.0.0/15]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 5000
+      shared_nat_pool_group: null
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 100
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-adm-off
+    tenant_id: tenant-admission
+    hostname: EXAMPLE-ADM-OFF
+    display_name: Disabled router
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.13], tls_identity: null, reported_name: EXAMPLE-ADM-OFF }
+    admission:
+      nat_pools: [203.0.113.208/28]
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    expected_subscribers: 0
+    enabled: false
+    config_version: 1
+
+  - device_id: dev-adm-noparser
+    tenant_id: tenant-admission
+    hostname: EXAMPLE-ADM-VENDOR
+    display_name: Enabled router with no parser yet
+    vendor: cisco
+    model: null
+    firmware: null
+    parser: null
+    identity: { source_addresses: [192.0.2.14], tls_identity: null, reported_name: null }
+    admission:
+      nat_pools: []
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: unknown
+      timezone: null
+      on_missing_timezone: quarantine
+      year_source: receive_time
+    expected_subscribers: 0
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-adm-notz
+    tenant_id: tenant-admission
+    hostname: EXAMPLE-ADM-NOTZ
+    display_name: Router with no confirmed timezone
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "0.2.0" }
+    identity: { source_addresses: [192.0.2.15], tls_identity: null, reported_name: EXAMPLE-ADM-NOTZ }
+    admission:
+      nat_pools: [203.0.113.224/28]
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: null
+      on_missing_timezone: quarantine
+      year_source: receive_time
+    expected_subscribers: 0
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-adm-oldparser
+    tenant_id: tenant-admission
+    hostname: EXAMPLE-ADM-OLD
+    display_name: Router assigned a parser version that is not installed
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser: { parser_id: mikrotik-firewall-nat, parser_version: "9.9.9" }
+    identity: { source_addresses: [192.0.2.16], tls_identity: null, reported_name: EXAMPLE-ADM-OLD }
+    admission:
+      nat_pools: [203.0.113.240/28]
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
+    transport: { protocol: udp, port: 514 }
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    expected_subscribers: 0
+    enabled: true
+    config_version: 1

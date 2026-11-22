@@ -21,9 +21,17 @@
 #   * admission.subscriber_ranges: optional; a source IP outside them is kept and flagged.
 #   * admission.expected_eps_max: alert threshold only; traffic is never dropped because of rate.
 #   * NAT pools of different devices must not overlap unless both set the same shared_nat_pool_group.
+#   * An enabled device with parser: null is allowed: its lines are quarantined as NO_PARSER and
+#     replayed once a parser exists.
 #
-# Topology (spec 2.2 example): 1 tenant, 4 routers with about 400 subscribers each. The four
-# MikroTik routers below mirror the anonymized real sample. BNG, Cisco and Huawei entries are listed
+# Monitoring (docs/spec/MONITORING_ALERTING_SPEC.md):
+#   * silence_alert_minutes: 1-1440; null uses monitoring.default_silence_alert_minutes in platform.yaml.
+#   * notify: groups defined in platform.yaml. muted_until: no alerts until this time.
+#
+# Every change needs a higher top-level config_version. Load it with `isp-catalog load-inventory`.
+#
+# Topology: the MikroTik routers below mirror the anonymized real samples. Their pool shapes and
+# rounded rates come from real logs; every name and address is fictional. BNG, Cisco and Huawei entries are listed
 # but DISABLED: no parser exists until real samples are collected (docs/open-questions.md).
 #
 # Live input arrives through the existing rsyslog on this host. source_addresses are the router
@@ -53,10 +61,10 @@ devices:
       tls_identity: null            # certificate subject/SAN when mTLS is available
       reported_name: EXAMPLE-BRAS-R6
     admission:
-      nat_pools: [203.0.113.192/29, 203.0.113.200/32]   # .192-.200 is nine addresses: one /29 is not enough
+      nat_pools: [203.0.113.192/28]
       subscriber_ranges: [198.18.0.0/15]
       clock_skew_tolerance_seconds: 300
-      expected_eps_max: 5000
+      expected_eps_max: 25000
       shared_nat_pool_group: null
     transport:
       protocol: udp                 # pending D-03: confirm TCP/TLS support per RouterOS version
@@ -66,6 +74,12 @@ devices:
       timezone: Asia/Karachi        # DOCUMENTED DEFAULT, NOT FINAL (D-05)
       on_missing_timezone: use_device_timezone
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -98,6 +112,12 @@ devices:
       timezone: Asia/Karachi
       on_missing_timezone: use_device_timezone
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -130,6 +150,12 @@ devices:
       timezone: Asia/Karachi
       on_missing_timezone: use_device_timezone
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
     enabled: true
     config_version: 1
@@ -162,7 +188,165 @@ devices:
       timezone: Asia/Karachi
       on_missing_timezone: use_device_timezone
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-node-b
+    tenant_id: tenant-example
+    hostname: EXAMPLE-NODE-B
+    display_name: Node B (example)
+    vendor: mikrotik
+    model: CCR2116-12G-4S+
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.2.0"
+    identity:
+      source_addresses: [192.0.2.31]
+      tls_identity: null
+      reported_name: EXAMPLE-NODE-B
+    admission:
+      nat_pools: [203.0.113.0/29, 203.0.113.16/32, 203.0.113.18/32, 203.0.113.20/32]
+      subscriber_ranges: [100.64.0.0/16, 198.18.0.0/16]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 3500
+      shared_nat_pool_group: null
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 2000
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-node-c
+    tenant_id: tenant-example
+    hostname: EXAMPLE-NODE-C
+    display_name: Node C (example)
+    vendor: mikrotik
+    model: CCR2116-12G-4S+
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.2.0"
+    identity:
+      source_addresses: [192.0.2.32]
+      tls_identity: null
+      reported_name: EXAMPLE-NODE-C
+    admission:
+      nat_pools: [203.0.113.32/31]
+      subscriber_ranges: [100.65.0.0/16, 198.19.0.0/16]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 2500
+      shared_nat_pool_group: null
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 1000
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-node-d
+    tenant_id: tenant-example
+    hostname: EXAMPLE-NODE-D
+    display_name: Node D (example)
+    vendor: mikrotik
+    model: CCR1036-8G-2S+
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.2.0"
+    identity:
+      source_addresses: [192.0.2.33]
+      tls_identity: null
+      reported_name: EXAMPLE-NODE-D
+    admission:
+      nat_pools: [203.0.113.40/30, 203.0.113.50/32, 203.0.113.52/32, 203.0.113.54/32, 203.0.113.56/32, 203.0.113.58/32, 203.0.113.60/32, 203.0.113.66/32]
+      subscriber_ranges: [100.66.0.0/16, 172.16.0.0/16]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 2500
+      shared_nat_pool_group: null
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 2200
+    enabled: true
+    config_version: 1
+
+  - device_id: dev-node-e
+    tenant_id: tenant-example
+    hostname: EXAMPLE-NODE-E
+    display_name: Node E (example)
+    vendor: mikrotik
+    model: CCR1036-8G-2S+
+    firmware: "RouterOS 7.x"
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.2.0"
+    identity:
+      source_addresses: [192.0.2.34]
+      tls_identity: null
+      reported_name: EXAMPLE-NODE-E
+    admission:
+      nat_pools: [203.0.113.100/30, 203.0.113.110/32, 203.0.113.112/32, 203.0.113.114/32]
+      subscriber_ranges: [100.67.0.0/16, 192.168.0.0/16]
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: 800
+      shared_nat_pool_group: null
+    transport:
+      protocol: udp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: Asia/Karachi
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: critical
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 800
     enabled: true
     config_version: 1
 
@@ -196,6 +380,12 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 5
+      severity: warning
+      notify: [noc]
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 0
     enabled: true
     config_version: 1
@@ -228,6 +418,12 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: null
+      severity: warning
+      notify: []
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
     enabled: false
     config_version: 1
@@ -258,6 +454,12 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: null
+      severity: warning
+      notify: []
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
     enabled: false
     config_version: 1
@@ -288,6 +490,12 @@ devices:
       timezone: null
       on_missing_timezone: quarantine
       year_source: receive_time
+    monitoring:
+      silence_alert_minutes: null
+      severity: warning
+      notify: []
+      expected_min_eps: null
+      muted_until: null
     expected_subscribers: 400
     enabled: false
     config_version: 1

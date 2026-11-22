@@ -34,6 +34,8 @@ unused-allowed-license = "allow"
 exceptions = [
   # Public-domain dedication. Used only at compile time: arrow -> ahash -> const-random (ADR 0005).
   { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+  # MIT without the attribution clause. Used by jsonschema -> fluent-uri (ADR 0018).
+  { allow = ["MIT-0"], crate = "borrow-or-share" },
 ]
 
 [licenses.private]

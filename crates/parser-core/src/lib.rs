@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod admission;
 pub mod cursor;
 pub mod envelope;
 pub mod time;
@@ -27,6 +28,7 @@ use common::validation::{
 use jiff::tz::TimeZone;
 use pbjson_types::Timestamp;
 
+use crate::admission::{AdmissionLimits, AdmissionPolicy};
 use crate::cursor::Cursor;
 use crate::envelope::parse_header;
 use crate::time::resolve_event_time;
@@ -88,6 +90,8 @@ pub struct DeviceContext {
     pub timezone: Option<TimeZone>,
     /// Allowed clock skew, in seconds.
     pub clock_skew_tolerance_seconds: i64,
+    /// NAT pools and subscriber ranges for the L5 checks.
+    pub admission: AdmissionPolicy,
 }
 
 /// What the inventory knows about a sender address.
@@ -108,6 +112,8 @@ pub enum DeviceLookup<'a> {
     Disabled(&'a DeviceContext),
     /// The source is known, but the name matches no device behind it.
     Mismatch,
+    /// The reported name is not in the inventory. Used for archive input, which has no sender.
+    Unknown,
 }
 
 /// Device inventory, as seen by the pipeline.
@@ -116,6 +122,11 @@ pub trait DeviceDirectory: Send + Sync {
     fn source(&self, source_address: &str) -> Option<SourceInfo<'_>>;
     /// Matches a known source and the router name it reported.
     fn device(&self, source_address: &str, reported_name: &str) -> DeviceLookup<'_>;
+    /// The only device behind this source, if there is exactly one. It lets a line in a format
+    /// we cannot read yet still be attributed to its device.
+    fn sole_device(&self, _source_address: &str) -> Option<DeviceLookup<'_>> {
+        None
+    }
 }
 
 /// Why a record was not accepted.
@@ -435,6 +446,25 @@ pub fn process_record(
         }
     };
     let Some(header) = parse_header(text) else {
+        let attributed = |device: &'_ DeviceContext, reason, detail: String| {
+            let owner = Owner {
+                tenant_id: &device.tenant_id,
+                vendor: device.vendor,
+                device: Some(device),
+            };
+            quarantine(raw, ingest, limits, owner, Rejection::new(reason, detail))
+        };
+        match directory.sole_device(ingest.source_address) {
+            Some(DeviceLookup::Disabled(device)) => {
+                let detail = format!("device={}", device.device_id);
+                return attributed(device, QuarantineReason::DeviceDisabled, detail);
+            }
+            Some(DeviceLookup::Found(device)) if device.parser_id.is_empty() => {
+                let detail = format!("device={} has no parser assigned", device.device_id);
+                return attributed(device, QuarantineReason::NoParser, detail);
+            }
+            _ => {}
+        }
         return reject(
             known,
             Rejection::new(
@@ -467,6 +497,14 @@ pub fn process_record(
                 Rejection::new(QuarantineReason::DeviceIdentityMismatch, detail),
             );
         }
+        DeviceLookup::Unknown => {
+            // An unknown sender has no trusted tenant (ADR 0010).
+            let detail = format!("reported_name={}", header.tag);
+            return reject(
+                unresolved,
+                Rejection::new(QuarantineReason::UnknownDevice, detail),
+            );
+        }
     };
     let owner = Owner {
         tenant_id: &device.tenant_id,
@@ -477,14 +515,15 @@ pub fn process_record(
     let parser = match registry.get(&device.parser_id) {
         Some(parser) if parser.parser_version() == device.parser_version => parser,
         _ => {
-            let detail = format!(
-                "parser={} version={} not available",
-                device.parser_id, device.parser_version
-            );
-            return reject(
-                owner,
-                Rejection::new(QuarantineReason::UnsupportedFormat, detail),
-            );
+            let detail = if device.parser_id.is_empty() {
+                format!("device={} has no parser assigned", device.device_id)
+            } else {
+                format!(
+                    "parser={} version={} not available",
+                    device.parser_id, device.parser_version
+                )
+            };
+            return reject(owner, Rejection::new(QuarantineReason::NoParser, detail));
         }
     };
 
@@ -580,6 +619,38 @@ pub fn process_record(
         );
     }
     ParseOutcome::Event(Box::new(event))
+}
+
+/// Processes one raw record and applies the content admission checks (layer L5) to it.
+///
+/// Identity and format checks (L3, L4) are in [`process_record`].
+#[must_use]
+pub fn process_admitted(
+    raw: &[u8],
+    ingest: &IngestContext<'_>,
+    directory: &dyn DeviceDirectory,
+    registry: &ParserRegistry,
+    limits: &ParserLimits,
+    admission: &AdmissionLimits,
+) -> ParseOutcome {
+    let event = match process_record(raw, ingest, directory, registry, limits) {
+        ParseOutcome::Event(event) => event,
+        quarantined @ ParseOutcome::Quarantine(_) => return quarantined,
+    };
+    match directory.device(ingest.source_address, &event.syslog_tag) {
+        DeviceLookup::Found(device) => admission::admit(event, ingest, device, limits, admission),
+        // Only reachable if a directory answers differently for the same question.
+        _ => {
+            let owner = Owner {
+                tenant_id: "",
+                vendor: Vendor::Unspecified,
+                device: None,
+            };
+            let detail = format!("reported_name={}", event.syslog_tag);
+            let rejection = Rejection::new(QuarantineReason::DeviceIdentityMismatch, detail);
+            quarantine(raw, ingest, limits, owner, rejection)
+        }
+    }
 }
 
 fn add_common_flags(

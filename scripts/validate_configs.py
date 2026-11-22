@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from datetime import datetime
 import ipaddress
 import json
 import sys
@@ -105,6 +106,20 @@ def cross_check_devices(doc: dict) -> list[str]:
     for addr, tenants in by_source.items():
         if len(tenants) > 1:
             errors.append(f"source address {addr} is shared by several tenants {sorted(tenants)} (ADR 0010 forbids)")
+    for d in doc["devices"]:
+        if d["identity"]["reported_name"] is None:
+            for addr in d["identity"]["source_addresses"]:
+                others = [o["device_id"] for o in doc["devices"] if o is not d and addr in o["identity"]["source_addresses"]]
+                if others:
+                    errors.append(f"{d['device_id']}: shares source {addr} with {others}, so it needs a reported_name")
+        if d["config_version"] > doc["config_version"]:
+            errors.append(f"{d['device_id']}: config_version is newer than the file's")
+        muted = d.get("monitoring", {}).get("muted_until")
+        if muted is not None:
+            try:
+                datetime.fromisoformat(muted)
+            except ValueError:
+                errors.append(f"{d['device_id']}: monitoring.muted_until {muted!r} is not a valid time")
     check_nat_pool_overlaps(doc, pools, errors)
     return errors
 
@@ -158,6 +173,19 @@ def cross_check_platform(doc: dict) -> list[str]:
 CROSS = {"devices": cross_check_devices, "platform": cross_check_platform}
 
 
+def cross_check_both(devices: dict, platform: dict) -> list[str]:
+    errors = []
+    groups = set(platform["monitoring"]["notify_groups"])
+    late_window = platform["ingest"]["late_window_seconds"]
+    for d in devices["devices"]:
+        for group in d.get("monitoring", {}).get("notify", []):
+            if group not in groups:
+                errors.append(f"{d['device_id']}: monitoring.notify group {group!r} is not in platform.yaml")
+        if d["admission"]["clock_skew_tolerance_seconds"] > late_window:
+            errors.append(f"{d['device_id']}: clock skew tolerance is longer than the late window")
+    return errors
+
+
 def validate(doc, schema_path: Path, kind: str) -> list[str]:
     validator = fastjsonschema.compile(json.loads(schema_path.read_text()))
     try:
@@ -181,7 +209,18 @@ def self_test() -> int:
         ("devices", "unknown key", mut(devices, lambda d: d["devices"][0].update(foo=1))),
         ("devices", "port 70000", mut(devices, lambda d: d["devices"][0]["transport"].update(port=70000))),
         ("devices", "duplicate device_id", mut(devices, lambda d: d["devices"].append(copy.deepcopy(d["devices"][0])))),
-        ("devices", "enabled without parser", mut(devices, lambda d: d["devices"][0].update(parser=None))),
+        ("devices", "silence 0 minutes", mut(devices, lambda d: d["devices"][0]["monitoring"].update(silence_alert_minutes=0))),
+        ("devices", "silence 1441 minutes", mut(devices, lambda d: d["devices"][0]["monitoring"].update(silence_alert_minutes=1441))),
+        ("devices", "bad severity", mut(devices, lambda d: d["devices"][0]["monitoring"].update(severity="info"))),
+        ("devices", "min EPS zero", mut(devices, lambda d: d["devices"][0]["monitoring"].update(expected_min_eps=0))),
+        ("devices", "bad mute time", mut(devices, lambda d: d["devices"][0]["monitoring"].update(muted_until="tomorrow"))),
+        ("devices", "impossible mute time", mut(devices, lambda d: d["devices"][0]["monitoring"].update(muted_until="2026-13-40T00:00:00Z"))),
+        ("devices", "monitoring unknown key", mut(devices, lambda d: d["devices"][0]["monitoring"].update(foo=1))),
+        ("devices", "nameless device shares source", mut(devices, lambda d: (
+            d["devices"][0].update(parser=None),
+            d["devices"][0]["identity"].update(reported_name=None),
+            d["devices"][1]["identity"].update(source_addresses=["192.0.2.12"])))),
+        ("devices", "device version above file", mut(devices, lambda d: d["devices"][0].update(config_version=99))),
         ("devices", "unknown tenant", mut(devices, lambda d: d["devices"][0].update(tenant_id="tenant-nope"))),
         ("devices", "bad timezone", mut(devices, lambda d: d["devices"][0]["timestamp_policy"].update(timezone="PKT+5"))),
         ("devices", "tz policy needs tz", mut(devices, lambda d: d["devices"][0]["timestamp_policy"].update(timezone=None))),
@@ -210,6 +249,11 @@ def self_test() -> int:
         ("devices", "skew out of range", mut(devices, lambda d: d["devices"][0]["admission"].update(
             clock_skew_tolerance_seconds=90000))),
         ("devices", "EPS threshold zero", mut(devices, lambda d: d["devices"][0]["admission"].update(expected_eps_max=0))),
+        ("platform", "unknown admission mode", mut(platform, lambda d: d["admission"].update(mode="audit"))),
+        ("platform", "admission missing", mut(platform, lambda d: d.pop("admission"))),
+        ("platform", "default silence 0", mut(platform, lambda d: d["monitoring"].update(default_silence_alert_minutes=0))),
+        ("platform", "bad notify address", mut(platform, lambda d: d["monitoring"]["notify_groups"].update(noc=["not-an-address"]))),
+        ("platform", "late window missing", mut(platform, lambda d: d["ingest"].pop("late_window_seconds"))),
         ("platform", "acks=1", mut(platform, lambda d: d["kafka"]["producer"].update(acks="1"))),
         ("platform", "auto commit", mut(platform, lambda d: d["kafka"]["consumer"].update(enable_auto_commit=True))),
         ("platform", "window 10 min", mut(platform, lambda d: d["segments"].update(window_minutes=10))),
@@ -252,6 +296,12 @@ def self_test() -> int:
         ("no subscriber ranges", mut(devices, lambda d: d["devices"][0]["admission"].update(subscriber_ranges=[]))),
         ("IPv6 NAT pool", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["2001:db8:1::/48"]))),
         ("no EPS threshold", mut(devices, lambda d: d["devices"][0]["admission"].update(expected_eps_max=None))),
+        ("enabled with no parser yet", mut(devices, lambda d: (
+            d["devices"][0].update(parser=None),
+            d["devices"][0]["identity"].update(reported_name=None),
+            d["devices"][0]["admission"].update(nat_pools=[])))),
+        ("no monitoring block", mut(devices, lambda d: d["devices"][0].pop("monitoring"))),
+        ("muted device", mut(devices, lambda d: d["devices"][0]["monitoring"].update(muted_until="2026-11-22T06:00:00+05:00"))),
     ]
     wrongly_rejected = 0
     for name, doc in accepted:
@@ -260,7 +310,16 @@ def self_test() -> int:
             wrongly_rejected += 1
         print(f"  self-test devices  {name:30} -> {'REJECTED (BUG): ' + errs[0] if errs else 'accepted'}")
     print(f"self-test: {len(accepted) - wrongly_rejected}/{len(accepted)} valid variants accepted")
-    return 1 if failed or wrongly_rejected else 0
+    cross_cases = [
+        ("unknown notify group", mut(devices, lambda d: d["devices"][0]["monitoring"].update(notify=["nobody"])), platform),
+        ("skew above late window", devices, mut(platform, lambda d: d["ingest"].update(late_window_seconds=10))),
+    ]
+    missed = 0
+    for name, dev_doc, plat_doc in cross_cases:
+        errs = cross_check_both(dev_doc, plat_doc)
+        missed += not errs
+        print(f"  self-test both     {name:30} -> {'rejected' if errs else 'ACCEPTED (BUG)'}")
+    return 1 if failed or wrongly_rejected or missed else 0
 
 
 def main() -> int:
@@ -278,6 +337,10 @@ def main() -> int:
                 print(f"FAIL {cfg}: {e}")
         else:
             print(f"ok   {cfg} (schema {schema} + cross-checks)")
+    errs = cross_check_both(load_yaml(ROOT / PAIRS[0][0]), load_yaml(ROOT / PAIRS[1][0]))
+    for e in errs:
+        rc = 1
+        print(f"FAIL devices + platform: {e}")
     return rc
 
 

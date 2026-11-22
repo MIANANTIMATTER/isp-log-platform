@@ -3,7 +3,8 @@
 - **Status:** Proposed. D-11 answered 2026-11-20: the header hostname is a name the ISP assigns
   itself and is not needed; the router name in the tag is what identifies the router. Revised
   2026-11-21 for the rsyslog -> Vector path (ADR 0014) and for the owner's **source admission
-  requirement** (`docs/spec/SOURCE_ADMISSION_POLICY.md`, rule 9).
+  requirement** (`docs/spec/SOURCE_ADMISSION_POLICY.md`, rule 9). L3-L5 are implemented in step 1.6
+  (ADR 0018).
 - **Date:** 2026-11-20
 
 ## Context
@@ -59,7 +60,7 @@ the design keeps the `(source, router name)` pair.
    | L1 firewall | Port 514 open only to inventory router IPs | Blocked, counted, rate-limited log | 1.8 generate, 1.12 pilot |
    | L2 rsyslog | Independent allowlist on `fromhost-ip` | Blocked and counted | 1.8 generate, 1.12 pilot |
    | L3 identity | Valid envelope; IP in inventory; device enabled; router name matches | `INVALID_ENVELOPE`, `UNKNOWN_DEVICE`, `DEVICE_DISABLED`, `DEVICE_IDENTITY_MISMATCH` | 1.6 |
-   | L4 format | Parser assigned by inventory, never guessed; size; UTF-8 | `UNSUPPORTED_FORMAT`, parse reasons, `MESSAGE_TOO_LARGE`, `INVALID_UTF8` | 1.2, 1.6 |
+   | L4 format | Parser assigned by inventory, never guessed; size; UTF-8 | `NO_PARSER` (none assigned or installed), `UNSUPPORTED_FORMAT`, parse reasons, `MESSAGE_TOO_LARGE`, `INVALID_UTF8` | 1.2, 1.6 |
    | L5 content | NAT IP inside this device's `admission.nat_pools` | `NAT_POOL_MISMATCH` | 1.6 |
    | L5 content | Source IP inside `admission.subscriber_ranges` (optional) | Kept, flag `SRC_RANGE_UNEXPECTED` | 1.6 |
    | L5 content | Event time vs receive time | `CLOCK_SKEW`, or accepted as late (below) | 1.6 |
@@ -77,6 +78,8 @@ the design keeps the `(source, router name)` pair.
     silently stop collecting from real routers. Order: discover senders for 7+ days -> monitor mode
     (L3-L5 report only, firewall open) until unknown senders reach zero -> enforce in the platform
     -> enforce L1/L2 **last**, with owner approval and a rollback command ready.
+    In monitor mode, an L5 failure is kept with the flag `ADMISSION_WOULD_QUARANTINE`, and search must
+    never use it for a CGNAT answer. L3 and L4 failures are quarantined in both modes (ADR 0018).
 
 ## Alternatives
 

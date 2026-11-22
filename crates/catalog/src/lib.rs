@@ -8,6 +8,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod inventory_sync;
 pub mod migrate;
 pub mod reconcile;
 pub mod register;
@@ -17,6 +18,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 pub use config::CatalogConfig;
+pub use inventory_sync::{SyncReport, sync_inventory};
 pub use migrate::{MigrationReport, migrate};
 pub use reconcile::{ReconcileOptions, ReconcileReport, reconcile};
 pub use register::{CatalogSink, Published, RegisterOutcome, register_batch};

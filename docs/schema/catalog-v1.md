@@ -1,7 +1,7 @@
 # Catalog schema v1
 
 - **Status:** Proposed with ADR 0017; implemented in Phase 1 step 1.5.
-- **Source of truth:** `migrations/0001_catalog.sql`, in the PostgreSQL schema `isp_catalog`.
+- **Source of truth:** `migrations/0001_catalog.sql` and `0002_inventory.sql`, in the PostgreSQL schema `isp_catalog`.
 - **Rule:** the catalog holds metadata only. No log line, subscriber name or per-event address is
   ever stored here. A test checks that no such column exists.
 
@@ -11,7 +11,9 @@
 |---|---|---|
 | `tenants` | Tenant id, status, retention, config version | Must exist before its segments register |
 | `parser_versions` | Parser id, version, vendor, activation state | New versions appear as `observed` |
-| `devices` | Device id, tenant, source IPs, vendor, model, parser, enabled | Loaded in Step 1.6 |
+| `devices` | Device identity, parser, NAT pools, subscriber ranges, clock skew, monitoring settings | Loaded from `devices.yaml`; retired, never deleted |
+| `inventory_versions` | Each loaded `config_version`, checksum, who loaded it and when | Append-only |
+| `device_audit` | Which device changed, which fields, by whom | Append-only |
 | `segments` | One row per Parquet file | See below |
 | `segment_ip_ranges` | Min and max address per IP column per segment | 16-byte values, for pruning |
 | `segment_input_ranges` | Stream and offset range per segment | Used for replay protection |

@@ -149,11 +149,11 @@ fn tenant_mode_resolves_mixed_router_files_by_name() {
     let rejected = quarantined(&q);
     assert_eq!(rejected.len(), 1);
     assert_eq!(validate_quarantine(&rejected[0], &limits), Ok(()));
-    assert_eq!(
-        rejected[0].reason(),
-        QuarantineReason::DeviceIdentityMismatch
+    assert_eq!(rejected[0].reason(), QuarantineReason::UnknownDevice);
+    assert!(
+        rejected[0].tenant_id.is_empty(),
+        "an unknown sender has no tenant"
     );
-    assert_eq!(rejected[0].tenant_id, "tenant-example");
 }
 
 #[test]

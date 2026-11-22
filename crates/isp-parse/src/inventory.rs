@@ -1,65 +1,24 @@
 //! Read-only view of the device inventory for offline parsing.
 //!
 //! Archive lines carry no sender address (ADR 0010, rule 7), so devices are matched by router name.
-//! The full inventory service, with reload and admission checks, is Phase 1 step 1.6.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use common::canonical::v1::Vendor;
+use inventory::{PlatformSettings, Snapshot, load_inventory};
 use jiff::tz::TimeZone;
+use parser_core::admission::{AdmissionLimits, AdmissionPolicy};
 use parser_core::envelope::parse_header;
 use parser_core::{DeviceContext, DeviceDirectory, DeviceLookup, SourceInfo};
 use parser_mikrotik::{PARSER_ID, PARSER_VERSION};
-use serde::Deserialize;
 
 use crate::CliError;
 
 /// Source address used when a line has no matched device. Archive lines have no sender address;
 /// this marks the record as read from the local log server.
 pub const ARCHIVE_SOURCE: &str = "127.0.0.1";
-
-#[derive(Deserialize)]
-struct InventoryFile {
-    devices: Vec<DeviceYaml>,
-}
-
-#[derive(Deserialize)]
-struct DeviceYaml {
-    device_id: String,
-    tenant_id: String,
-    hostname: String,
-    vendor: String,
-    model: Option<String>,
-    parser: Option<ParserYaml>,
-    identity: IdentityYaml,
-    admission: AdmissionYaml,
-    timestamp_policy: TimestampYaml,
-    enabled: bool,
-}
-
-#[derive(Deserialize)]
-struct ParserYaml {
-    parser_id: String,
-    parser_version: String,
-}
-
-#[derive(Deserialize)]
-struct IdentityYaml {
-    source_addresses: Vec<String>,
-    reported_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AdmissionYaml {
-    clock_skew_tolerance_seconds: i64,
-}
-
-#[derive(Deserialize)]
-struct TimestampYaml {
-    timezone: Option<String>,
-    on_missing_timezone: String,
-}
 
 struct Device {
     context: DeviceContext,
@@ -81,18 +40,10 @@ pub struct FileDirectory {
     devices: Vec<Device>,
     by_name: HashMap<String, usize>,
     any_name: bool,
+    single_device: bool,
     tenant_id: String,
     vendor: Vendor,
-}
-
-fn vendor(name: &str) -> Vendor {
-    match name {
-        "mikrotik" => Vendor::Mikrotik,
-        "bng" => Vendor::Bng,
-        "cisco" => Vendor::Cisco,
-        "huawei" => Vendor::Huawei,
-        _ => Vendor::Other,
-    }
+    snapshot: Option<Arc<Snapshot>>,
 }
 
 fn config(message: impl Into<String>) -> CliError {
@@ -119,33 +70,38 @@ impl FileDirectory {
                     parser_version: PARSER_VERSION.to_owned(),
                     timezone: Some(zone),
                     clock_skew_tolerance_seconds: 300,
+                    admission: AdmissionPolicy::default(),
                 },
                 source_address: ARCHIVE_SOURCE.to_owned(),
                 enabled: true,
             }],
             by_name: HashMap::new(),
             any_name: true,
+            single_device: true,
             tenant_id: "tenant-measure".to_owned(),
             vendor: Vendor::Mikrotik,
+            snapshot: None,
         })
     }
 
-    /// Loads the devices in `scope` from an inventory file.
+    /// Loads the devices in `scope` from a validated inventory file.
     ///
     /// # Errors
     /// Fails if the file cannot be read, is invalid, or the scope matches no device.
-    pub fn load(path: &Path, scope: Scope<'_>) -> Result<Self, CliError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| config(format!("cannot read inventory {}: {e}", path.display())))?;
-        let file: InventoryFile = serde_yaml_ng::from_str(&text)
-            .map_err(|e| config(format!("invalid inventory {}: {e}", path.display())))?;
-
-        let selected: Vec<DeviceYaml> = file
+    pub fn load(
+        path: &Path,
+        scope: Scope<'_>,
+        admission: AdmissionLimits,
+    ) -> Result<Self, CliError> {
+        let settings = PlatformSettings::offline(admission);
+        let inventory = load_inventory(path, &settings).map_err(|e| config(e.to_string()))?;
+        let snapshot = Arc::new(Snapshot::new(inventory.clone()));
+        let selected: Vec<inventory::Device> = inventory
             .devices
             .into_iter()
             .filter(|d| match scope {
-                Scope::Device(id) => d.device_id == id,
-                Scope::Tenant(id) => d.tenant_id == id,
+                Scope::Device(id) => d.context.device_id == id,
+                Scope::Tenant(id) => d.context.tenant_id == id,
             })
             .collect();
         let Some(first) = selected.first() else {
@@ -154,27 +110,18 @@ impl FileDirectory {
                 Scope::Tenant(id) => format!("tenant {id} has no devices in the inventory"),
             }));
         };
-        let tenant_id = first.tenant_id.clone();
-        let first_vendor = vendor(&first.vendor);
-        let same_vendor = selected.iter().all(|d| vendor(&d.vendor) == first_vendor);
+        let tenant_id = first.context.tenant_id.clone();
+        let first_vendor = first.context.vendor;
+        let same_vendor = selected.iter().all(|d| d.context.vendor == first_vendor);
 
-        let mut devices = Vec::with_capacity(selected.len());
+        let mut devices: Vec<Device> = Vec::with_capacity(selected.len());
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for d in selected {
             let index = devices.len();
-            if d.enabled && (d.parser.is_none() || d.identity.reported_name.is_none()) {
-                return Err(config(format!(
-                    "enabled device {} needs a parser and reported_name",
-                    d.device_id
-                )));
-            }
-            if let Some(name) = &d.identity.reported_name {
+            if let Some(name) = &d.reported_name {
                 match by_name.get(name).copied() {
                     Some(other) if d.enabled => {
-                        let other_enabled = devices
-                            .get(other)
-                            .is_some_and(|device: &Device| device.enabled);
-                        if other_enabled {
+                        if devices.get(other).is_some_and(|device| device.enabled) {
                             return Err(config(format!(
                                 "two enabled devices report the name {name}"
                             )));
@@ -187,40 +134,13 @@ impl FileDirectory {
                     }
                 }
             }
-            let timezone = if d.timestamp_policy.on_missing_timezone == "quarantine" {
-                None
-            } else {
-                let name = d
-                    .timestamp_policy
-                    .timezone
-                    .as_deref()
-                    .ok_or_else(|| config(format!("device {} has no timezone", d.device_id)))?;
-                Some(TimeZone::get(name).map_err(|_| {
-                    config(format!("device {}: unknown timezone {name}", d.device_id))
-                })?)
-            };
             let source_address = d
-                .identity
                 .source_addresses
                 .first()
                 .cloned()
                 .unwrap_or_else(|| ARCHIVE_SOURCE.to_owned());
-            let (parser_id, parser_version) =
-                d.parser.map_or((String::new(), String::new()), |p| {
-                    (p.parser_id, p.parser_version)
-                });
             devices.push(Device {
-                context: DeviceContext {
-                    tenant_id: d.tenant_id,
-                    device_id: d.device_id,
-                    hostname: d.hostname,
-                    vendor: vendor(&d.vendor),
-                    model: d.model.unwrap_or_default(),
-                    parser_id,
-                    parser_version,
-                    timezone,
-                    clock_skew_tolerance_seconds: d.admission.clock_skew_tolerance_seconds,
-                },
+                context: d.context,
                 source_address,
                 enabled: d.enabled,
             });
@@ -229,13 +149,21 @@ impl FileDirectory {
             devices,
             by_name,
             any_name: false,
+            single_device: matches!(scope, Scope::Device(_)),
             tenant_id,
             vendor: if same_vendor {
                 first_vendor
             } else {
                 Vendor::Other
             },
+            snapshot: Some(snapshot),
         })
+    }
+
+    /// The validated inventory, when one was loaded.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.clone()
     }
 
     /// The source address to record for a line: its device's address, or [`ARCHIVE_SOURCE`].
@@ -280,7 +208,10 @@ impl DeviceDirectory for FileDirectory {
         {
             Some(device) if device.enabled => DeviceLookup::Found(&device.context),
             Some(device) => DeviceLookup::Disabled(&device.context),
-            None => DeviceLookup::Mismatch,
+            // With one chosen device, another name is a contradiction. In a tenant's mixed minute
+            // files it is a sender we do not know.
+            None if self.single_device => DeviceLookup::Mismatch,
+            None => DeviceLookup::Unknown,
         }
     }
 }

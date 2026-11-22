@@ -149,7 +149,8 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 
 Validation flags: `YEAR_INFERRED`, `TIMEZONE_FROM_DEVICE_CONFIG`, `REPEATED_MESSAGE_COLLAPSED`,
 `HAIRPIN` (source = translated = destination address, a valid loop line), `LATE_ARRIVAL`,
-`EVENT_TIME_IN_FUTURE`, `SUBSCRIBER_REF_TRIMMED`, `SRC_RANGE_UNEXPECTED` (source IP outside the
+`EVENT_TIME_IN_FUTURE`, `SUBSCRIBER_REF_TRIMMED`, `ADMISSION_WOULD_QUARANTINE` (monitor mode only; never usable for a CGNAT answer, ADR 0018),
+`SRC_RANGE_UNEXPECTED` (source IP outside the
 device's optional subscriber ranges; the record is kept).
 
 ### Extensions
@@ -264,6 +265,7 @@ schema names cannot be renamed (section 7), so the policy names map to them:
 | `identity_mismatch` | `DEVICE_IDENTITY_MISMATCH` |
 | `invalid_envelope` | `INVALID_ENVELOPE` |
 | `parser_mismatch` | `UNSUPPORTED_FORMAT` |
+| `no_parser` | `NO_PARSER` |
 | `parse_error` | `EMPTY_MESSAGE`, `MISSING_SYSLOG_HEADER`, `TRUNCATED_MESSAGE`, `MALFORMED_SYNTAX`, `MISSING_NAT_TRANSLATION`, `INVALID_TIMESTAMP`, `AMBIGUOUS_TIMESTAMP` |
 | `oversized` | `MESSAGE_TOO_LARGE` |
 | `invalid_encoding` | `INVALID_UTF8` |
