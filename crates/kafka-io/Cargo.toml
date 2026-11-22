@@ -1,0 +1,31 @@
+[package]
+name = "kafka-io"
+version = "0.1.0"
+description = "Kafka topics, the durable producer, and raw-log replay and verification."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "kafka_io"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-kafka"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+common.workspace = true
+futures-executor.workspace = true
+inventory.workspace = true
+isp-parse.workspace = true
+jiff.workspace = true
+kafka-protocol.workspace = true
+parser-core.workspace = true
+pbjson-types.workspace = true
+rdkafka.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true

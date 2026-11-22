@@ -164,6 +164,9 @@ def cross_check_platform(doc: dict) -> list[str]:
     st = doc["storage"]
     if not (st["inprogress_dir"] + "/").startswith(st["data_root"].rstrip("/") + "/"):
         errors.append("storage.inprogress_dir must be inside data_root (same filesystem for atomic rename)")
+    shares = k["retention_shares"]
+    if shares["raw"] + shares["normalized"] + shares["quarantine"] != 100:
+        errors.append("kafka.retention_shares must add up to 100")
     i = doc["ingest"]
     if i["quarantine_payload_limit_bytes"] > i["max_message_bytes"] * 2:
         errors.append("ingest.quarantine_payload_limit_bytes looks unreasonably large vs max_message_bytes")
@@ -254,6 +257,12 @@ def self_test() -> int:
         ("platform", "default silence 0", mut(platform, lambda d: d["monitoring"].update(default_silence_alert_minutes=0))),
         ("platform", "bad notify address", mut(platform, lambda d: d["monitoring"]["notify_groups"].update(noc=["not-an-address"]))),
         ("platform", "late window missing", mut(platform, lambda d: d["ingest"].pop("late_window_seconds"))),
+        ("platform", "shares not 100", mut(platform, lambda d: d["kafka"]["retention_shares"].update(raw=46))),
+        ("platform", "wrong partitioner", mut(platform, lambda d: d["kafka"]["producer"].update(partitioner="random"))),
+        ("platform", "no disk budget", mut(platform, lambda d: d["kafka"].pop("disk_budget_gib"))),
+        ("platform", "unbounded queue", mut(platform, lambda d: d["kafka"]["producer"].update(queue_max_messages=0))),
+        ("devices", "key buckets 0", mut(devices, lambda d: d["devices"][0].update(partitioning={"key_buckets": 0}))),
+        ("devices", "key buckets 257", mut(devices, lambda d: d["devices"][0].update(partitioning={"key_buckets": 257}))),
         ("platform", "acks=1", mut(platform, lambda d: d["kafka"]["producer"].update(acks="1"))),
         ("platform", "auto commit", mut(platform, lambda d: d["kafka"]["consumer"].update(enable_auto_commit=True))),
         ("platform", "window 10 min", mut(platform, lambda d: d["segments"].update(window_minutes=10))),

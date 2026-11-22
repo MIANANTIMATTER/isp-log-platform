@@ -26,7 +26,9 @@ Rules for the Compose file (`deploy/dev/compose.yaml`, PostgreSQL on `127.0.0.1:
 - Ports bind to `127.0.0.1` only. Named volumes; `down -v` resets everything.
 - Memory limits fit the dev machine: Kafka about 1.5 GB, PostgreSQL about 512 MB.
 - Credentials are throwaway dev values from a git-ignored `.env`; none are committed.
-- **Only anonymized data** is loaded. Raw logs from `~/isp-samples` never enter a container.
+- **Only anonymized data** goes into the persistent dev volumes. By owner decision (2026-11-22), real
+  logs from `~/isp-samples` are the test stream, but only through a **throwaway loopback broker with
+  in-memory storage** that is destroyed right after the run.
 - Production settings still live in `configs/platform.example.yaml`. Compose is development only.
 - Tests that need these services are separate from the default `make check`, so it keeps running
   without Docker. They get their own target and CI job.

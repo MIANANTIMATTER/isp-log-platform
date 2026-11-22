@@ -154,6 +154,15 @@
             }
           }
         },
+        "partitioning": {
+          "description": "How this device's records spread across Kafka partitions (ADR 0019). Above 1 spreads a very busy router per line.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key_buckets"],
+          "properties": {
+            "key_buckets": { "type": "integer", "minimum": 1, "maximum": 256 }
+          }
+        },
         "expected_subscribers": { "type": "integer", "minimum": 0 },
         "enabled": { "type": "boolean" },
         "config_version": { "type": "integer", "minimum": 1 }

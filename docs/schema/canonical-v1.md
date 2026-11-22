@@ -273,6 +273,21 @@ schema names cannot be renamed (section 7), so the policy names map to them:
 | `clock_skew` | `CLOCK_SKEW` |
 | `invalid_field` | `INVALID_IP_ADDRESS`, `INVALID_PORT`, `FIELD_TOO_LONG`, `INVALID_FIELD` |
 
+### `IngestEnvelope` (the `raw.syslog` record)
+
+One received line, in Protobuf (ADR 0019). A record that fails these rules is quarantined as
+`INVALID_ENVELOPE`.
+
+| Field | Rule |
+|---|---|
+| `envelope_version` | Must be 1 |
+| `receive_time_utc` | Required, valid timestamp |
+| `collector_id` | Required identifier |
+| `source_address` | Required canonical IP (`fromhost-ip`) |
+| `device_id`, `tenant_id` | Both set or both empty. **Routing only**: the worker resolves identity again |
+| `raw_payload` | Original bytes, at most `ingest.max_message_bytes`. May be invalid UTF-8 |
+| `raw_length` | Original length, at least the payload length |
+
 ## 6. Vendor mapping: MikroTik (`mikrotik-firewall-nat` 0.2.0)
 
 Grammar: `docs/spec/MIKROTIK_LOG_FORMAT.md` section 2. The Phase 1 parser is a **token parser**;

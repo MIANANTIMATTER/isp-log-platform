@@ -839,7 +839,7 @@ fn check_ident(r: &mut Report, field: &'static str, value: &str) {
 }
 
 /// `^[a-z][a-z0-9-]{1,62}$`
-fn is_ident(value: &str) -> bool {
+pub(crate) fn is_ident(value: &str) -> bool {
     let bytes = value.as_bytes();
     (2..=63).contains(&bytes.len())
         && bytes.first().is_some_and(u8::is_ascii_lowercase)

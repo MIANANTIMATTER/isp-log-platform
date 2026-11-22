@@ -33,6 +33,8 @@ Project dependencies (pinned in the repo, installed per checkout):
 | sha2 | **0.11.1** | `Cargo.toml`, `Cargo.lock` | Segment checksums |
 | proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
 | criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
+| rdkafka | **0.40.0** (librdkafka 2.16.0, static, no TLS or SASL) | `Cargo.toml`, `Cargo.lock` | Kafka client (ADR 0019) |
+| kafka-protocol | **0.18.0** | `Cargo.toml`, `Cargo.lock` | Reads Kafka topic IDs |
 | postgres | **0.19.14** | `Cargo.toml`, `Cargo.lock` | Catalog client (ADR 0017) |
 | jsonschema | **0.62.0** (no HTTP resolver) | `Cargo.toml`, `Cargo.lock` | Validates the inventory at load time (ADR 0018) |
 | serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
@@ -197,7 +199,7 @@ C library, so the static build also needs `musl-gcc`:
 
 ```bash
 sudo apt-get install -y musl-tools   # once
-make build-static                    # isp-parse, isp-segment and isp-catalog
+make build-static                    # isp-parse, isp-segment, isp-catalog and isp-kafka
 ```
 
 Without `musl-tools` on the machine, run the same `make build-static` in a throwaway container. The Step 1.4
@@ -207,7 +209,7 @@ Rocky Linux 9.9:
 | Item | Pinned value |
 |---|---|
 | Image | `ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db` |
-| Packages inside the container | `musl-tools` 1.2.5-3build1, `musl` 1.2.5-3build1, `gcc` 4:15.2.0-5ubuntu1 |
+| Packages inside the container | `musl-tools` 1.2.5-3build1, `musl` 1.2.5-3build1, `gcc` 4:15.2.0-5ubuntu1, plus `g++`, `make`, `perl` and `python3` to build librdkafka |
 
 Verified on `rockylinux:9.9-minimal@sha256:a406c7ac6e6e07e390e3168ba5ec5a76de7c35e9c8ba23331a78ed684f6c6097`
 as a non-root user, with no network, a read-only root filesystem and read-only input.
@@ -242,8 +244,8 @@ with `docker version`. Docker Desktop does not auto-start here, so start it befo
 tests. `make check` does not need Docker.
 
 ```bash
-make dev-up            # PostgreSQL on 127.0.0.1:55432; creates the git-ignored deploy/dev/.env
-make test-integration  # catalog tests against it
+make dev-up            # PostgreSQL on 127.0.0.1:55432, Kafka on 127.0.0.1:59092
+make test-integration  # catalog and Kafka tests, including a broker crash
 make dev-down          # stop it and keep its data
 ```
 

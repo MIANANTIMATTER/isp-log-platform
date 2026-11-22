@@ -1,7 +1,8 @@
 # ADR 0003: Kafka as the durable buffer
 
 - **Status:** Proposed (settings to be validated by failure tests in Phase 1). Revised 2026-11-21
-  for the single-host production decision (ADR 0014).
+  for the single-host production decision (ADR 0014). Envelope, key strategy, retention and the measured
+  flush policy are in ADR 0019.
 - **Date:** 2026-11-20
 
 ## Context
@@ -36,13 +37,12 @@ by `configs/schema/platform.schema.json` and `scripts/validate_configs.py`):
 **What an ack means on one node:** `acks=all` with one replica means the broker accepted the record
 into its log, **not** that it was fsynced. A power loss or kernel crash can lose recently
 acknowledged records. Forcing fsync per message is too slow at this volume, so the mitigation is
-RAID with a protected write cache, a bounded flush policy tuned in step 1.7, and **reconciliation and
-backfill from the rsyslog archive**. Step 1.7 records the measured limits.
+RAID with a protected write cache, a 1-second flush policy (ADR 0019), and **reconciliation and
+backfill from the rsyslog archive**.
 
 **Partition key:** `device_id` (the trusted, inventory-resolved identity). It preserves per-device
-order and spreads load across many devices. If one device becomes a hot partition, the key becomes
-`device_id + "/" + (receive_second mod N)` for that device only; this is recorded per device in
-inventory, not hard-coded. Partition count starts at 12 and is tuned by benchmark.
+order and spreads load across many devices. If one device becomes a hot partition, it spreads per line
+over `partitioning.key_buckets` in the inventory (measured in ADR 0019). Partition count starts at 12 and is tuned by benchmark.
 
 **Acknowledgement:** the collector reports a record as accepted only after the broker
 acknowledgement succeeds. Rejected/failed produces are counted, never silently dropped.

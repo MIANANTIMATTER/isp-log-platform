@@ -66,6 +66,8 @@ devices:
       clock_skew_tolerance_seconds: 300
       expected_eps_max: 25000
       shared_nat_pool_group: null
+    partitioning:
+      key_buckets: 96               # a very busy router: spread across Kafka partitions (ADR 0019)
     transport:
       protocol: udp                 # pending D-03: confirm TCP/TLS support per RouterOS version
       port: 514

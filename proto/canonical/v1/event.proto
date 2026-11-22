@@ -207,6 +207,26 @@ message QuarantineRecord {
   IngestRef ingest_ref = 54;
 }
 
+// One received log line, as stored in the raw.syslog topic (ADR 0019).
+message IngestEnvelope {
+  // Format version of this envelope. Currently 1.
+  uint32 envelope_version = 1;
+  // When the collector received the line.
+  google.protobuf.Timestamp receive_time_utc = 2;
+  // Collector that received the line.
+  string collector_id = 3;
+  // Sender address as seen by rsyslog (fromhost-ip), in canonical text form.
+  string source_address = 4;
+  // Device and tenant resolved by the collector. Used for routing only: the ingest worker
+  // resolves identity again from the current inventory. Empty for an unknown sender.
+  string device_id = 5;
+  string tenant_id = 6;
+  // The original bytes of the line, exactly as received.
+  bytes raw_payload = 7;
+  // Length of the original line. Larger than raw_payload if the collector truncated it.
+  uint64 raw_length = 8;
+}
+
 // Position of a record in its ingest stream.
 message IngestRef {
   // Stream identity, e.g. "kafka:raw.syslog:<topic-id>/3" (ADR 0008), "file:<archive path>",

@@ -22,7 +22,7 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 
 # Static build for the Rocky Linux 9 server.
 STATIC_TARGET := x86_64-unknown-linux-musl
-STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog
+STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka
 
 # Development services (ADR 0015). The password is generated into a git-ignored file.
 DEV_COMPOSE := docker compose -f deploy/dev/compose.yaml
@@ -76,9 +76,10 @@ test: ## Run all tests (proto compiles; every expected fixture satisfies the sch
 bench: ## Measure parser throughput (lines per second on one core)
 	@cargo bench -p parser-mikrotik --bench parse
 
-build-static: ## Build static isp-parse, isp-segment and isp-catalog for Rocky Linux 9 (needs musl-tools)
+build-static: ## Build static isp-parse, isp-segment, isp-catalog and isp-kafka for Rocky Linux 9 (needs musl-tools)
 	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
-	@cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog
+	@CC=musl-gcc HOST_CC=gcc CC_x86_64_unknown_linux_gnu=gcc CC_x86_64_unknown_linux_musl=musl-gcc \
+		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io
 	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
 	@echo "==> static binaries:"
 	@sha256sum $(STATIC_BINS)
@@ -86,14 +87,16 @@ build-static: ## Build static isp-parse, isp-segment and isp-catalog for Rocky L
 dev-env: ## Create the git-ignored dev password file if it is missing
 	@if [ ! -f $(DEV_ENV) ]; then umask 077; printf 'ISP_DEV_PG_PASSWORD=%s\n' "$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > $(DEV_ENV); echo "==> created $(DEV_ENV)"; fi
 
-dev-up: dev-env ## Start the development PostgreSQL (needs Docker)
+dev-up: dev-env ## Start the development PostgreSQL and Kafka (needs Docker)
 	@$(DEV_COMPOSE) up -d --wait
 
 dev-down: ## Stop development services and keep their data
 	@$(DEV_COMPOSE) down
 
-test-integration: dev-up ## Run catalog tests against the development PostgreSQL
+test-integration: dev-up ## Run catalog and Kafka tests against the development services
 	@set -a; . ./$(DEV_ENV); set +a; cargo test --locked -p catalog --test postgres -- --ignored --test-threads=1
+	@ISP_TEST_KAFKA_KILL='$(DEV_COMPOSE) kill kafka' ISP_TEST_KAFKA_START='$(DEV_COMPOSE) start kafka' \
+		cargo test --locked -p kafka-io --test broker -- --ignored --test-threads=1
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)

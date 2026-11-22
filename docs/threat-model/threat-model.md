@@ -66,6 +66,8 @@ credentials and keys, device inventory.
 | T34 | Inventory | T/D | A wrong or malicious `devices.yaml` admits a forged router, hides real ones or stops ingestion | Schema and cross-record validation before activation; atomic reload keeps the running version on error; higher `config_version` required; append-only audit of who changed what (ADR 0018) | Someone with write access to the file and the admin role can still make a valid but wrong change |
 | T35 | Metrics | D | Forged senders create unbounded metric series and exhaust memory | Label values come only from the inventory; all other senders share one `unknown` series (ADR 0018) | The `unknown` series hides which sender is noisy; L1/L2 logs show it |
 | T36 | CGNAT integrity | T | A record kept in monitor mode is used for a lookup answer | Flag `ADMISSION_WOULD_QUARANTINE`; no search exists yet; **Phase 2 must filter it and test it** (ADR 0018) | Depends on the Phase 2 filter |
+| T37 | Kafka | S/T | A forged or stale envelope assigns a record to the wrong device or tenant | The envelope's identity is for routing only; the ingest worker resolves identity again from the inventory; invalid envelopes are quarantined (ADR 0019) | Anyone able to write to the loopback Kafka port can still inject records. Kafka has no authentication on loopback |
+| T38 | Kafka | D | A long consumer outage or a full budget makes retention delete unread records | Size and time limits are explicit; the rsyslog archive is the recovery source; lag alerts in Step 1.10 (ADR 0019) | Backfill is needed after such an outage |
 
 ## Open security questions
 

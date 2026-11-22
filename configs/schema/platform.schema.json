@@ -144,7 +144,11 @@
         "unclean_leader_election",
         "retention_hours",
         "producer",
-        "consumer"
+        "consumer",
+        "quarantine_retention_hours",
+        "disk_budget_gib",
+        "retention_shares",
+        "flush_ms"
       ],
       "properties": {
         "bootstrap_servers": {
@@ -234,7 +238,10 @@
             "enable_idempotence",
             "max_in_flight_requests",
             "compression",
-            "linger_ms"
+            "linger_ms",
+            "partitioner",
+            "queue_max_messages",
+            "queue_max_kbytes"
           ],
           "properties": {
             "acks": {
@@ -259,6 +266,19 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 1000
+            },
+            "partitioner": {
+              "const": "murmur2_random"
+            },
+            "queue_max_messages": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 10000000
+            },
+            "queue_max_kbytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 2097152
             }
           }
         },
@@ -288,6 +308,57 @@
               ]
             }
           }
+        },
+        "quarantine_retention_hours": {
+          "description": "Quarantined records are kept longer, for review.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "disk_budget_gib": {
+          "description": "Disk Kafka may use across all topics. Retention stops at this size even if the time limit is not reached.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "retention_shares": {
+          "description": "Percent of disk_budget_gib per topic. Must add up to 100.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "raw",
+            "normalized",
+            "quarantine"
+          ],
+          "properties": {
+            "raw": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 98
+            },
+            "normalized": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 98
+            },
+            "quarantine": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 98
+            }
+          }
+        },
+        "flush_ms": {
+          "description": "Broker fsync interval. null leaves flushing to the operating system (ADR 0019).",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600000
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },

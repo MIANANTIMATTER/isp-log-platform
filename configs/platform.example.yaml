@@ -51,17 +51,27 @@ kafka:                             # ADR 0003
     raw: raw.syslog
     normalized: normalized.events
     quarantine: quarantine.events
-  partitions: 12                   # benchmark; key = device_id (see ADR 0003)
+  partitions: 12                   # benchmark; key rules are in ADR 0019
   replication_factor: 1            # one copy on one host: accepted risk, ADR 0014
   min_insync_replicas: 1
   unclean_leader_election: false
-  retention_hours: 24              # size for the real Kafka volume (capacity plan section 4)
+  retention_hours: 24              # raw and normalized; the disk budget below can stop it sooner
+  quarantine_retention_hours: 168  # kept longer, for review
+  disk_budget_gib: 1000            # PLACEHOLDER until the server's disks are known (D-18)
+  retention_shares:                # percent of the budget per topic; must add up to 100
+    raw: 45
+    normalized: 50
+    quarantine: 5
+  flush_ms: 1000                   # measured in Step 1.7; bounds what a power cut can lose (ADR 0019)
   producer:
     acks: all
     enable_idempotence: true
     max_in_flight_requests: 5
     compression: zstd
     linger_ms: 20
+    partitioner: murmur2_random    # same key -> same partition in Vector and Rust
+    queue_max_messages: 200000     # bounded; when full, callers wait (back-pressure)
+    queue_max_kbytes: 262144       # 256 MiB
   consumer:
     group_id: parser-workers
     enable_auto_commit: false

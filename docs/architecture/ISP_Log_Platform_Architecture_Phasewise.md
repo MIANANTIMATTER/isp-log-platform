@@ -5,7 +5,7 @@
 
 # ISP Log Platform: Complete Architecture & Phase-wise Plan
 
-**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.6 done)
+**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.7 done)
 
 This document brings together everything decided so far: the original spec, your real log samples, the single-server decision, the admission (authentication) rules, and the progress reports from your coding agent. Read it from top to bottom once. After that, use it as a reference.
 
@@ -201,7 +201,7 @@ NAT (10.4.15.112:63219->203.0.113.88:63219)->198.51.100.4:443, len 52
 
 | Topic | Contains | Key | Retention |
 |---|---|---|---|
-| `raw.syslog` | Original line + envelope | device_id | ~24 h (sized to disk) |
+| `raw.syslog` | Original line + envelope | device_id (busy routers spread per line, ADR 0019) | 24 h, capped by the disk budget |
 | `normalized.events` | Standard records (Protobuf) | device_id | ~24 h |
 | `quarantine.events` | Failed lines + reason + original bytes | device_id | longer, for review |
 
@@ -411,7 +411,7 @@ There is no HA. If the server is down, collection and search stop and UDP logs s
 ```text
 Step 0 ──► Phase 0 ──► Phase 1 ──────────────► Phase 2 ──────► Phase 3 ──────────► Go-live ──► Phase 4
  setup     design      ingest + parse + store   SEARCH + UI     all vendors +       shadow →     scale /
-  ✅         ✅          🟡 (1.0–1.6 done)        ⬜               production hard.    switch       extras
+  ✅         ✅          🟡 (1.0–1.7 done)        ⬜               production hard.    switch       extras
                                                                   ⬜                   ⬜            ⬜
 ```
 
@@ -450,7 +450,7 @@ Step 0 ──► Phase 0 ──► Phase 1 ────────────�
 | **➡️ checkpoint** | **Real-log measurement**: parse rate, quarantine reasons, compression, shard scaling, D-20 decision | First sample done (3 minutes): 99.967% parsed. A busy hour is still needed | 🟡 in progress |
 | 1.5 | PostgreSQL catalog + migrations + reconciliation | Files registered only after publish | ✅ |
 | 1.6 | Device inventory + **admission L3–L5** (NAT pools, router-name match) + **monitoring fields** (silence minutes, mute, notify) with JSON Schema and defaults | Add/disable router with no code change (AT-01) | ✅ |
-| 1.7 | Kafka topics, envelope, single-node durability | 3 topics, acks=all, idempotent | ⬜ |
+| 1.7 | Kafka topics, envelope, single-node durability | 3 topics, acks=all, idempotent | ✅ |
 | 1.8 | Vector config + rsyslog forward + L1/L2 allowlist generation + per-source counters and last-seen + rsyslog `impstats` | Tested locally, **not** applied to production | ⬜ |
 | 1.9 | Ingest worker (live pipeline) | Kafka → parse → Parquet, offsets after durable write | ⬜ |
 | 1.10 | Metrics, health, reconciliation report, **Prometheus + Alertmanager, router-silence / pipeline / disk / service alerts, email notifications** (rules tested with `promtool`, email with Mailpit) | Proof: in = parsed + quarantined = rows. Alerts tested | ⬜ |
@@ -575,7 +575,7 @@ metrics on /metrics          — NO search, NO UI yet —
 | D-33 | One router translates some lines to a private address: is it legitimate? | Network team | That router's NAT pool |
 | D-34 | Some lines have a public source IP: static customers, infrastructure or a fault? | Network team | Subscriber ranges |
 | D-31 | Late window (proposed 24 h) | You | Step 1.6 |
-| D-32 | Kafka partition key: one router carried 83% of the sample | Engineering + you | Step 1.7 |
+| D-32 | ✅ Kafka key resolved: busy routers spread per line (ADR 0019) | — | — |
 | — | BNG / Cisco / Huawei: platform, version, **sample lines** | Network team | Phase 3 |
 
 ---

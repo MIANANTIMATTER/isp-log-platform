@@ -52,9 +52,16 @@ struct DeviceDoc {
     timestamp_policy: TimestampDoc,
     #[serde(default)]
     monitoring: Option<MonitoringDoc>,
+    #[serde(default)]
+    partitioning: Option<PartitioningDoc>,
     expected_subscribers: u32,
     enabled: bool,
     config_version: u32,
+}
+
+#[derive(Deserialize)]
+struct PartitioningDoc {
+    key_buckets: u32,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +165,8 @@ pub struct Device {
     pub expected_subscribers: u32,
     /// Monitoring settings with defaults applied.
     pub monitoring: Monitoring,
+    /// Kafka key buckets. 1 keeps all of this device's records on one partition.
+    pub key_buckets: u32,
     /// True if the device and its tenant are both enabled.
     pub enabled: bool,
     /// Device-level config version.
@@ -348,6 +357,7 @@ fn build_device(
         timezone_name: doc.timestamp_policy.timezone,
         expected_subscribers: doc.expected_subscribers,
         monitoring,
+        key_buckets: doc.partitioning.map_or(1, |p| p.key_buckets),
         enabled: doc.enabled && tenant_enabled,
         config_version: doc.config_version,
         document,

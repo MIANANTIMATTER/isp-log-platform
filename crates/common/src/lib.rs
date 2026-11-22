@@ -23,6 +23,7 @@ pub mod canonical {
     }
 }
 
+pub mod envelope;
 pub mod validation;
 
 /// Schema major version carried in every record (`schema_version`).
