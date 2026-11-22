@@ -186,6 +186,16 @@ pub(crate) enum FailPoint {
     BeforeManifestLink,
 }
 
+/// Told about each segment right after it is durably published, for example to register it in
+/// the catalog. A failure stops the writer, and the segment stays on disk for reconciliation.
+pub trait PublishSink: Send {
+    /// Handles one published segment.
+    ///
+    /// # Errors
+    /// Returns [`SegmentError::Catalog`] if the segment could not be recorded.
+    fn published(&mut self, manifest_path: &Path, manifest: &Manifest) -> Result<(), SegmentError>;
+}
+
 /// Writes events into windowed, crash-safe Parquet segments.
 pub struct SegmentWriter {
     config: SegmentConfig,
@@ -198,6 +208,7 @@ pub struct SegmentWriter {
     next_sequence: u64,
     temp_counter: u64,
     summary: WriteSummary,
+    sink: Option<Box<dyn PublishSink>>,
     #[cfg(test)]
     pub(crate) failpoint: Option<FailPoint>,
 }
@@ -265,9 +276,17 @@ impl SegmentWriter {
             next_sequence: 1,
             temp_counter: 0,
             summary: WriteSummary::default(),
+            sink: None,
             #[cfg(test)]
             failpoint: None,
         })
+    }
+
+    /// Notifies `sink` after each publication.
+    #[must_use]
+    pub fn with_sink(mut self, sink: Box<dyn PublishSink>) -> Self {
+        self.sink = Some(sink);
+        self
     }
 
     fn window_seconds(&self) -> i64 {
@@ -739,6 +758,9 @@ impl SegmentWriter {
         }
         for (column, bytes) in facts.column_bytes {
             *summary.column_bytes.entry(column).or_default() += bytes;
+        }
+        if let Some(sink) = self.sink.as_mut() {
+            sink.published(&manifest_path, &manifest)?;
         }
         Ok(())
     }

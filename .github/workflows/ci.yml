@@ -95,6 +95,30 @@ jobs:
           sudo apt-get install -y musl-tools
           make build-static
 
+  integration:
+    name: catalog integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install protoc
+        run: |
+          curl -fsSLo /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+
+      - name: Run against the pinned PostgreSQL
+        run: make test-integration
+
   fuzz:
     name: parser fuzz smoke
     runs-on: ubuntu-latest

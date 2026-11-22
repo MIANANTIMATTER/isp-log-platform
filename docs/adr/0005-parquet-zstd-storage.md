@@ -36,8 +36,8 @@ whole files (spec 1.2, 6, 7). Files must be immutable once published and verifia
 - **Publication protocol** (spec 6.4): write to `storage.inprogress_dir` (same filesystem) ->
   finish writer, flush, fsync -> re-open and validate (readable, row count, time bounds) -> SHA-256
   -> atomic hard link into the partition (a link can never replace an existing file) -> fsync
-  directory -> write the manifest the same way. The manifest is the commit record until step 1.5
-  adds the catalog transaction. Restart reconciliation handles every intermediate state.
+  directory -> write the manifest the same way -> register in the catalog (ADR 0017). A segment is
+  searchable only after that commit. Restart reconciliation handles every intermediate state.
 - `event_id` is derived from `ingest_stream` + `ingest_position` and is not stored (ADR 0008).
 - Storage is addressed through a URI abstraction (`file://` first) so object storage can be added
   later (Phase 4) without changing the catalog model.

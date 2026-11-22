@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use arrow_array::{Array, TimestampNanosecondArray};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::statistics::Statistics;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -160,6 +161,73 @@ pub fn inspect_parquet(path: &Path) -> Result<FileFacts, SegmentError> {
         time_max: max,
         column_bytes,
     })
+}
+
+/// Address columns whose value ranges are recorded for pruning.
+pub const IP_RANGE_COLUMNS: [&str; 4] = ["public_ip", "private_ip", "source_ip", "destination_ip"];
+const IP_BYTES: usize = 16;
+
+/// The exact range of one address column in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpRange {
+    /// Column name.
+    pub column: String,
+    /// Smallest address, as 16 bytes.
+    pub min: Vec<u8>,
+    /// Largest address, as 16 bytes.
+    pub max: Vec<u8>,
+}
+
+/// Reads address ranges from the Parquet footer, without scanning rows. A column is left out if
+/// any row group lacks exact statistics, so a missing range means "cannot prune", never "no
+/// addresses".
+///
+/// # Errors
+/// Fails if the file is unreadable.
+pub fn ip_ranges(path: &Path) -> Result<Vec<IpRange>, SegmentError> {
+    let file = File::open(path).map_err(|e| io("cannot open", path, e))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| verify_error(path, &format!("unreadable Parquet: {e}")))?;
+    let metadata = builder.metadata();
+    let mut out = Vec::with_capacity(IP_RANGE_COLUMNS.len());
+    'columns: for name in IP_RANGE_COLUMNS {
+        let mut range: Option<(Vec<u8>, Vec<u8>)> = None;
+        for group in metadata.row_groups() {
+            let Some(column) = group
+                .columns()
+                .iter()
+                .find(|c| c.column_path().string() == name)
+            else {
+                continue 'columns;
+            };
+            let Some(Statistics::FixedLenByteArray(stats)) = column.statistics() else {
+                continue 'columns;
+            };
+            match (stats.min_bytes_opt(), stats.max_bytes_opt()) {
+                (Some(min), Some(max))
+                    if stats.min_is_exact()
+                        && stats.max_is_exact()
+                        && min.len() == IP_BYTES
+                        && max.len() == IP_BYTES =>
+                {
+                    range = Some(match range.take() {
+                        Some((low, high)) => (low.min(min.to_vec()), high.max(max.to_vec())),
+                        None => (min.to_vec(), max.to_vec()),
+                    });
+                }
+                (None, None) if stats.null_count_opt() == u64::try_from(group.num_rows()).ok() => {}
+                _ => continue 'columns,
+            }
+        }
+        if let Some((min, max)) = range {
+            out.push(IpRange {
+                column: name.to_owned(),
+                min,
+                max,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// SHA-256 of a file, in lowercase hex, read with a bounded buffer.

@@ -38,8 +38,9 @@ A segment is published **only when its manifest exists**.
 | After step 5, before the manifest | Parquet file with no manifest (an orphan) | No |
 | After step 6 | Complete, verified segment | Yes |
 
-Step 1.5 adds the PostgreSQL catalog commit and the startup reconciliation of temp and orphan files.
-Evidence is never deleted automatically.
+After step 6 the writer registers the segment in the PostgreSQL catalog (`docs/schema/catalog-v1.md`).
+It is **searchable only after that commit**. A crash before it leaves a verified, unsearchable segment
+that startup reconciliation registers. Evidence is never deleted automatically (ADR 0017).
 
 ## 3. Windows, rotation and late data
 
@@ -99,5 +100,5 @@ Compression is Zstandard (default level 3). Page-level statistics are enabled. `
 
 JSON, one per Parquet file: format and schema versions, file name, SHA-256, size, rows, row groups,
 tenant, event type, window, `late`, exact event-time bounds, codec and level, writer and sequence,
-parser versions, input stream offset ranges, raw log bytes and compressed bytes per column. Step 1.5
-registers these fields in the catalog.
+parser versions, input stream offset ranges, raw log bytes and compressed bytes per column. The
+catalog registers these fields.

@@ -1,0 +1,82 @@
+//! A small versioned migration runner (ADR 0017). All pending migrations apply in one transaction.
+
+use postgres::Client;
+
+use crate::{CatalogError, sha256_hex};
+
+struct Migration {
+    version: i32,
+    name: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "catalog",
+    sql: include_str!("../../../migrations/0001_catalog.sql"),
+}];
+
+const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);
+    CREATE SCHEMA IF NOT EXISTS isp_catalog;
+    CREATE TABLE IF NOT EXISTS isp_catalog.schema_migrations (
+        version    integer PRIMARY KEY,
+        name       text NOT NULL,
+        sha256     text NOT NULL,
+        applied_at timestamptz NOT NULL DEFAULT now()
+    );";
+
+/// What a migration run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Migrations applied by this run.
+    pub applied: usize,
+    /// Latest schema version now in the database.
+    pub version: i32,
+}
+
+/// Applies pending migrations.
+///
+/// # Errors
+/// Refuses if an applied migration was changed or the database is newer than this binary.
+pub fn migrate(client: &mut Client) -> Result<MigrationReport, CatalogError> {
+    let mut tx = client.transaction()?;
+    tx.batch_execute("SET LOCAL statement_timeout = 0;")?;
+    tx.batch_execute(BOOTSTRAP)?;
+    let rows = tx.query(
+        "SELECT version, sha256 FROM isp_catalog.schema_migrations ORDER BY version",
+        &[],
+    )?;
+    let mut version = 0;
+    for row in &rows {
+        let applied: i32 = row.try_get(0)?;
+        let checksum: String = row.try_get(1)?;
+        let Some(known) = MIGRATIONS.iter().find(|m| m.version == applied) else {
+            return Err(CatalogError::Refused(format!(
+                "database has migration {applied}, which this binary does not know"
+            )));
+        };
+        if sha256_hex(known.sql.as_bytes()) != checksum {
+            return Err(CatalogError::Refused(format!(
+                "migration {applied} was changed after it was applied"
+            )));
+        }
+        version = version.max(applied);
+    }
+    let mut applied = 0;
+    let current = version;
+    for migration in MIGRATIONS.iter().filter(|m| m.version > current) {
+        tx.batch_execute(migration.sql)?;
+        tx.execute(
+            "INSERT INTO isp_catalog.schema_migrations (version, name, sha256) VALUES ($1, $2, $3)",
+            &[
+                &migration.version,
+                &migration.name,
+                &sha256_hex(migration.sql.as_bytes()),
+            ],
+        )?;
+        version = migration.version;
+        applied += 1;
+    }
+    tx.commit()?;
+    Ok(MigrationReport { applied, version })
+}

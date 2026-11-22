@@ -1,0 +1,27 @@
+[package]
+name = "catalog"
+version = "0.1.0"
+description = "PostgreSQL metadata catalog: migrations, segment registration and reconciliation."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "catalog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-catalog"
+path = "src/main.rs"
+
+[dependencies]
+postgres.workspace = true
+segment-writer.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+common.workspace = true
+serde_json.workspace = true

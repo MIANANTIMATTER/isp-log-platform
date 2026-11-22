@@ -21,7 +21,7 @@ images pinned by **version tag and digest**:
 | Kafka (single-node KRaft) | `apache/kafka:4.3.2` | `sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7` | Patch release of a mature line; 4.4.0 is newer but is the first release of its line |
 | PostgreSQL | `postgres:18.7` | `sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a` | Latest minor of major 18, available from PGDG for RHEL/Rocky 9; 19.0 is a brand-new major. Debian (glibc) variant, closer to Rocky than Alpine (musl) |
 
-Rules for the Compose file (created when first needed, in step 1.5):
+Rules for the Compose file (`deploy/dev/compose.yaml`, PostgreSQL on `127.0.0.1:55432` since step 1.5):
 
 - Ports bind to `127.0.0.1` only. Named volumes; `down -v` resets everything.
 - Memory limits fit the dev machine: Kafka about 1.5 GB, PostgreSQL about 512 MB.

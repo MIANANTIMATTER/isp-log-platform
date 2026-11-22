@@ -14,7 +14,7 @@ pub mod writer;
 use std::fmt;
 
 pub use manifest::{Manifest, list_manifests, read_events, verify_segment};
-pub use writer::{SegmentConfig, SegmentWriter, WriteSummary};
+pub use writer::{PublishSink, SegmentConfig, SegmentWriter, WriteSummary};
 
 /// A segment-writing failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub enum SegmentError {
     Verification(String),
     /// The output budget is exhausted.
     OutputLimit(String),
+    /// The segment is on disk, but registering it failed. Reconciliation can finish the job.
+    Catalog(String),
     /// Injected by a crash test.
     InjectedCrash(String),
 }
@@ -45,6 +47,7 @@ impl SegmentError {
             Self::OutputLimit(_) => 3,
             Self::Verification(_) => 4,
             Self::InvalidEvent(_) => 5,
+            Self::Catalog(_) => 6,
         }
     }
 }
@@ -58,6 +61,7 @@ impl fmt::Display for SegmentError {
             | Self::Format(m)
             | Self::Verification(m)
             | Self::OutputLimit(m)
+            | Self::Catalog(m)
             | Self::InjectedCrash(m) => f.write_str(m),
         }
     }

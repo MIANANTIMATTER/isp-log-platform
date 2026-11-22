@@ -1,0 +1,26 @@
+# Development services only (ADR 0015). Never used in production. Only anonymized data goes here.
+# The password comes from the git-ignored deploy/dev/.env, created by `make dev-env`.
+name: isp-log-dev
+
+services:
+  postgres:
+    image: postgres:18.7@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a
+    environment:
+      POSTGRES_USER: isp_dev_admin
+      POSTGRES_PASSWORD: ${ISP_DEV_PG_PASSWORD:?run make dev-env first}
+      POSTGRES_DB: isp_log_catalog
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U isp_dev_admin -d isp_log_catalog"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres-data:

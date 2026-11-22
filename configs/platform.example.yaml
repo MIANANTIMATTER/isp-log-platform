@@ -83,7 +83,7 @@ catalog:                           # ADR 0006: metadata only
   host: 127.0.0.1
   port: 5432
   database: isp_log_catalog
-  user: isp_log_writer
+  user: isp_log_writer            # login role, member of catalog_writer (ADR 0017)
   password_file: /etc/isp-log/secrets/catalog-password   # file contents never in git
   sslmode: disable                 # allowed on loopback only; otherwise verify-full/verify-ca
   max_connections: 16

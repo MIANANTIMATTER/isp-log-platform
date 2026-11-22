@@ -18,7 +18,7 @@ row-store should hold, and the spec forbids storing raw events in PostgreSQL (sp
 - **No raw or normalized NAT events, ever**, including quarantine payloads (they live in
   `quarantine_root`; the catalog may index quarantine files, not their records).
 - Writes are batched per segment, never per event.
-- Schema changes go through versioned migrations (tool chosen in Phase 1 step 1.5).
+- Schema changes go through versioned migrations (a small built-in runner, ADR 0017).
 - Least-privilege roles: writer (segment registration), reader (search), admin (inventory),
   auditor (read-only audit). TLS between hosts (`sslmode=verify-full`), encrypted backups.
 - Credentials are never in config files; `catalog.password_file` points to a root-owned file.

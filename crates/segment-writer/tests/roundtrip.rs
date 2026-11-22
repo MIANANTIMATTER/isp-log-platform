@@ -179,3 +179,112 @@ fn the_column_layout_is_stable() {
         );
     }
 }
+
+#[test]
+fn footer_ip_ranges_match_the_rows() {
+    let dir = sandbox("ip-ranges");
+    let mut config = SegmentConfig::new(dir.clone());
+    config.allowed_lateness_seconds = 86_400;
+    let mut writer = SegmentWriter::new(config).expect("writer");
+    for e in fixture_events() {
+        writer.push(e).expect("push");
+    }
+    writer.finish().expect("finish");
+    let bytes = |text: &str| match text.parse::<std::net::IpAddr>().expect("ip") {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    for path in list_manifests(&dir).expect("list") {
+        let manifest = verify_segment(&path).expect("verify");
+        let parquet = path.with_file_name(&manifest.file);
+        let events = read_events(&parquet).expect("read");
+        let ranges = segment_writer::manifest::ip_ranges(&parquet).expect("ranges");
+        assert_eq!(ranges.len(), 4);
+        for range in ranges {
+            let values: Vec<Vec<u8>> = events
+                .iter()
+                .map(|e| match range.column.as_str() {
+                    "public_ip" => bytes(&e.public_ip),
+                    "private_ip" => bytes(&e.private_ip),
+                    "source_ip" => bytes(&e.source_ip),
+                    _ => bytes(&e.destination_ip),
+                })
+                .collect();
+            assert_eq!(
+                &range.min,
+                values.iter().min().expect("min"),
+                "{}",
+                range.column
+            );
+            assert_eq!(
+                &range.max,
+                values.iter().max().expect("max"),
+                "{}",
+                range.column
+            );
+        }
+    }
+    fs::remove_dir_all(dir).expect("clean");
+}
+
+struct RecordingSink {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fail: bool,
+}
+
+impl segment_writer::PublishSink for RecordingSink {
+    fn published(
+        &mut self,
+        manifest_path: &Path,
+        manifest: &segment_writer::Manifest,
+    ) -> Result<(), segment_writer::SegmentError> {
+        // The segment must already be complete and verifiable when the sink hears about it.
+        assert_eq!(&verify_segment(manifest_path).expect("verify"), manifest);
+        self.seen.lock().expect("lock").push(manifest.file.clone());
+        if self.fail {
+            return Err(segment_writer::SegmentError::Catalog("down".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn the_sink_hears_about_each_segment_after_it_is_published() {
+    let dir = sandbox("sink");
+    let mut config = SegmentConfig::new(dir.clone());
+    config.allowed_lateness_seconds = 86_400;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = RecordingSink {
+        seen: seen.clone(),
+        fail: false,
+    };
+    let mut writer = SegmentWriter::new(config)
+        .expect("writer")
+        .with_sink(Box::new(sink));
+    for e in fixture_events() {
+        writer.push(e).expect("push");
+    }
+    let summary = writer.finish().expect("finish");
+    assert_eq!(seen.lock().expect("lock").len() as u64, summary.segments);
+    fs::remove_dir_all(dir).expect("clean");
+}
+
+#[test]
+fn a_sink_failure_is_reported_and_the_segment_stays_on_disk() {
+    let dir = sandbox("sink-fail");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = RecordingSink {
+        seen: seen.clone(),
+        fail: true,
+    };
+    let mut writer = SegmentWriter::new(SegmentConfig::new(dir.clone()))
+        .expect("writer")
+        .with_sink(Box::new(sink));
+    writer.push(fixture_events().remove(0)).expect("push");
+    let error = writer.finish().expect_err("must fail");
+    assert_eq!(error.exit_code(), 6);
+    let manifests = list_manifests(&dir).expect("list");
+    assert_eq!(manifests.len(), 1);
+    verify_segment(&manifests[0]).expect("still valid");
+    fs::remove_dir_all(dir).expect("clean");
+}

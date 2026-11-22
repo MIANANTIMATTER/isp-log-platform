@@ -1,0 +1,747 @@
+//! Integration tests against a real PostgreSQL. Run with `make test-integration` (ADR 0015).
+//! Every test gets its own database and sandbox, and uses anonymized fixtures only.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use catalog::{
+    CatalogConfig, CatalogError, CatalogSink, Published, ReconcileOptions, RegisterOutcome,
+    migrate, reconcile, register_batch,
+};
+use common::canonical::v1::{CanonicalEvent, QuarantineRecord};
+use postgres::Client;
+use segment_writer::manifest::{INPROGRESS_DIR, MANIFEST_SUFFIX, read_manifest};
+use segment_writer::{
+    SegmentConfig, SegmentError, SegmentWriter, list_manifests, read_events, verify_segment,
+};
+use serde::Deserialize;
+
+const ADMIN: &str = "isp_dev_admin";
+const TENANT: &str = "tenant-example";
+
+#[derive(Deserialize)]
+struct Expected {
+    events: Vec<CanonicalEvent>,
+    #[allow(dead_code)]
+    quarantined: Vec<QuarantineRecord>,
+}
+
+fn fixture_events() -> Vec<CanonicalEvent> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.to_string_lossy().ends_with(".expected.json") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        &mut files,
+    );
+    files.sort();
+    files
+        .iter()
+        .flat_map(|f| {
+            serde_json::from_str::<Expected>(&fs::read_to_string(f).expect("read"))
+                .expect("parse")
+                .events
+        })
+        .collect()
+}
+
+fn pg_password() -> String {
+    std::env::var("ISP_DEV_PG_PASSWORD").expect("run through make test-integration")
+}
+
+fn pg_port() -> u16 {
+    std::env::var("ISP_TEST_PG_PORT").map_or(55432, |p| p.parse().expect("port"))
+}
+
+struct TestDb {
+    name: String,
+    dir: PathBuf,
+    password_file: PathBuf,
+}
+
+impl TestDb {
+    fn new(test: &str) -> Self {
+        let name = format!("it_{test}_{}", std::process::id());
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clean");
+        }
+        fs::create_dir_all(&dir).expect("sandbox");
+        let password_file = dir.join("password");
+        fs::write(&password_file, format!("{}\n", pg_password())).expect("password");
+        fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let db = Self {
+            name,
+            dir,
+            password_file,
+        };
+        let mut admin = db
+            .config_for("isp_log_catalog", ADMIN)
+            .connect()
+            .expect("admin");
+        admin
+            .batch_execute(&format!("CREATE DATABASE {}", db.name))
+            .expect("create database");
+        let mut client = db.admin();
+        migrate(&mut client).expect("migrate");
+        db
+    }
+
+    fn config_for(&self, database: &str, user: &str) -> CatalogConfig {
+        CatalogConfig {
+            host: "127.0.0.1".to_owned(),
+            port: pg_port(),
+            database: database.to_owned(),
+            user: user.to_owned(),
+            password_file: self.password_file.clone(),
+            sslmode: "disable".to_owned(),
+            data_root: self.root(),
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    fn admin(&self) -> Client {
+        self.config_for(&self.name, ADMIN).connect().expect("admin")
+    }
+
+    /// A login that holds only the given group role.
+    fn login(&self, group: &str) -> Client {
+        let user = format!("it_{group}");
+        let mut admin = self.admin();
+        admin
+            .batch_execute(&format!(
+                "DO $$ BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{user}') THEN
+                        CREATE ROLE {user} LOGIN;
+                    END IF;
+                 END $$;
+                 ALTER ROLE {user} PASSWORD '{}';
+                 GRANT {group} TO {user};",
+                pg_password()
+            ))
+            .expect("login role");
+        self.config_for(&self.name, &user).connect().expect("login")
+    }
+
+    fn add_tenant(&self) {
+        self.admin()
+            .execute(
+                "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ($1)",
+                &[&TENANT],
+            )
+            .expect("tenant");
+    }
+
+    fn writer_config(&self, root: PathBuf) -> SegmentConfig {
+        let mut config = SegmentConfig::new(root);
+        config.allowed_lateness_seconds = 86_400;
+        config
+    }
+
+    fn publish(&self, root: PathBuf) {
+        let mut writer = SegmentWriter::new(self.writer_config(root)).expect("writer");
+        for event in fixture_events() {
+            writer.push(event).expect("push");
+        }
+        writer.finish().expect("finish");
+    }
+
+    fn publish_registered(&self) {
+        let sink = CatalogSink::new(self.login("catalog_writer"), self.root());
+        let mut writer = SegmentWriter::new(self.writer_config(self.root()))
+            .expect("writer")
+            .with_sink(Box::new(sink));
+        for event in fixture_events() {
+            writer.push(event).expect("push");
+        }
+        writer.finish().expect("finish");
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.admin().query_one(sql, &[]).expect("count").get(0)
+    }
+
+    fn files(&self) -> BTreeSet<PathBuf> {
+        fn walk(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("list") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.insert(path);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&self.root(), &mut out);
+        out
+    }
+
+    fn first_parquet(&self) -> PathBuf {
+        let manifest = list_manifests(&self.root()).expect("list").remove(0);
+        let name = read_manifest(&manifest).expect("manifest").file;
+        manifest.with_file_name(name)
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = self.config_for("isp_log_catalog", ADMIN).connect() {
+            let _ = admin.batch_execute(&format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.name
+            ));
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn denied(client: &mut Client, sql: &str) {
+    let error = client.batch_execute(sql).expect_err(sql);
+    let code = error.code().expect("database error").code();
+    assert_eq!(code, "42501", "{sql}: {error}");
+}
+
+fn apply() -> ReconcileOptions {
+    ReconcileOptions {
+        apply: true,
+        ..ReconcileOptions::default()
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn migrations_are_idempotent_and_detect_tampering() {
+    let db = TestDb::new("migrate");
+    let mut admin = db.admin();
+    let again = migrate(&mut admin).expect("second run");
+    assert_eq!((again.applied, again.version), (0, 1));
+
+    admin
+        .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
+        .expect("tamper");
+    assert!(matches!(migrate(&mut admin), Err(CatalogError::Refused(_))));
+    admin
+        .batch_execute(
+            "DELETE FROM isp_catalog.schema_migrations;
+             INSERT INTO isp_catalog.schema_migrations (version, name, sha256) VALUES (99, 'x', 'y')",
+        )
+        .expect("future version");
+    assert!(matches!(migrate(&mut admin), Err(CatalogError::Refused(_))));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn migrations_run_as_a_non_superuser_database_owner() {
+    let db = TestDb::new("owner");
+    let name = format!("{}_owned", db.name);
+    let mut admin = db.admin();
+    admin
+        .batch_execute(&format!(
+            "DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_migrator') THEN
+                    CREATE ROLE it_migrator LOGIN NOSUPERUSER CREATEROLE;
+                END IF;
+             END $$;
+             ALTER ROLE it_migrator PASSWORD '{}';",
+            pg_password()
+        ))
+        .expect("owner role");
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name} OWNER it_migrator"))
+        .expect("owner database");
+    let result = db
+        .config_for(&name, "it_migrator")
+        .connect()
+        .and_then(|mut owner| migrate(&mut owner));
+    admin
+        .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .expect("drop");
+    let report = result.expect("migrate as owner");
+    assert_eq!((report.applied, report.version), (1, 1));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_catalog_has_no_place_for_log_events() {
+    let db = TestDb::new("noevents");
+    let found = db.count(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'isp_catalog'
+         AND column_name IN ('raw_message', 'raw_payload', 'subscriber_ref', 'private_ip', 'public_ip',
+                             'source_ip', 'destination_ip', 'source_mac', 'input_interface')",
+    );
+    assert_eq!(found, 0);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn roles_have_least_privilege() {
+    let db = TestDb::new("roles");
+    db.add_tenant();
+    db.publish_registered();
+
+    let mut writer = db.login("catalog_writer");
+    for sql in [
+        "DELETE FROM isp_catalog.segments",
+        "TRUNCATE isp_catalog.segments",
+        "UPDATE isp_catalog.segments SET sha256 = repeat('0', 64)",
+        "UPDATE isp_catalog.segments SET relative_path = 'x.parquet'",
+        "SELECT * FROM isp_catalog.search_audit",
+        "SELECT * FROM isp_catalog.schema_migrations",
+        "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('other')",
+        "CREATE TABLE isp_catalog.x (id int)",
+        "CREATE TABLE public.x (id int)",
+    ] {
+        denied(&mut writer, sql);
+    }
+
+    let mut reader = db.login("catalog_reader");
+    for sql in [
+        "SELECT * FROM isp_catalog.segments",
+        "SELECT * FROM isp_catalog.segment_ip_ranges",
+        "SELECT * FROM isp_catalog.search_audit",
+        "SELECT * FROM isp_catalog.users",
+        "DELETE FROM isp_catalog.search_audit",
+    ] {
+        denied(&mut reader, sql);
+    }
+    let visible: i64 = reader
+        .query_one("SELECT count(*) FROM isp_catalog.searchable_segments", &[])
+        .expect("view")
+        .get(0);
+    assert!(visible > 0);
+
+    let mut inventory = db.login("catalog_admin");
+    for sql in [
+        "SELECT * FROM isp_catalog.search_audit",
+        "DELETE FROM isp_catalog.tenants",
+        "UPDATE isp_catalog.segments SET status = 'quarantined'",
+    ] {
+        denied(&mut inventory, sql);
+    }
+
+    let mut auditor = db.login("catalog_auditor");
+    for sql in [
+        "SELECT * FROM isp_catalog.segments",
+        "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('other')",
+    ] {
+        denied(&mut auditor, sql);
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn audit_records_cannot_be_changed_even_by_the_owner() {
+    let db = TestDb::new("audit");
+    db.add_tenant();
+    let mut admin = db.admin();
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO isp_catalog.users (username) VALUES ('investigator1');
+             INSERT INTO isp_catalog.search_audit (actor_user_id, tenant_id, request_id, criteria, outcome)
+             SELECT user_id, '{TENANT}', gen_random_uuid(), '{{}}', 'success' FROM isp_catalog.users"
+        ))
+        .expect("audit row");
+    for sql in [
+        "UPDATE isp_catalog.search_audit SET outcome = 'failed'",
+        "DELETE FROM isp_catalog.search_audit",
+        "TRUNCATE isp_catalog.search_audit",
+    ] {
+        let error = admin.batch_execute(sql).expect_err(sql);
+        assert!(error.to_string().contains("db error"), "{sql}");
+    }
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.search_audit"), 1);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn writer_registers_every_segment_after_publication() {
+    let db = TestDb::new("register");
+    db.add_tenant();
+    db.publish_registered();
+
+    let manifests = list_manifests(&db.root()).expect("list");
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.segments"),
+        manifests.len() as i64
+    );
+    assert_eq!(
+        db.count("SELECT sum(row_count)::bigint FROM isp_catalog.segments"),
+        41
+    );
+    assert_eq!(
+        db.count("SELECT sum(row_count)::bigint FROM isp_catalog.segment_input_ranges"),
+        41
+    );
+    let mut admin = db.admin();
+    for path in manifests {
+        let manifest = verify_segment(&path).expect("verify");
+        let parquet = path.with_file_name(&manifest.file);
+        let relative = parquet
+            .strip_prefix(db.root())
+            .expect("relative")
+            .to_str()
+            .expect("utf8");
+        let row = admin
+            .query_one(
+                "SELECT sha256, row_count, size_bytes, segment_id::text FROM isp_catalog.segments
+                 WHERE relative_path = $1",
+                &[&relative],
+            )
+            .expect("row");
+        assert_eq!(row.get::<_, String>(0), manifest.sha256);
+        assert_eq!(row.get::<_, i64>(1), manifest.row_count as i64);
+        assert_eq!(row.get::<_, i64>(2), manifest.size_bytes as i64);
+
+        let events = read_events(&parquet).expect("events");
+        let bytes = |text: &str| match text.parse::<IpAddr>().expect("ip") {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        let publics: Vec<Vec<u8>> = events.iter().map(|e| bytes(&e.public_ip)).collect();
+        let id: String = row.get(3);
+        let range = admin
+            .query_one(
+                "SELECT min_ip, max_ip FROM isp_catalog.segment_ip_ranges
+                 WHERE segment_id = $1::text::uuid AND ip_column = 'public_ip'",
+                &[&id],
+            )
+            .expect("public_ip range");
+        assert_eq!(
+            &range.get::<_, Vec<u8>>(0),
+            publics.iter().min().expect("min")
+        );
+        assert_eq!(
+            &range.get::<_, Vec<u8>>(1),
+            publics.iter().max().expect("max")
+        );
+    }
+    let clean = reconcile(&mut admin, &db.root(), &ReconcileOptions::default()).expect("reconcile");
+    assert!(!clean.needs_attention(), "{}", clean.text());
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn replays_never_double_count() {
+    let db = TestDb::new("replay");
+    db.add_tenant();
+    db.publish_registered();
+    let before = db.count("SELECT count(*) FROM isp_catalog.segments");
+    let load = |root: &Path| -> Vec<Published> {
+        list_manifests(root)
+            .expect("list")
+            .iter()
+            .map(|p| {
+                let m = verify_segment(p).expect("verify");
+                Published::load(root, p, &m).expect("load")
+            })
+            .collect()
+    };
+    let mut writer = db.login("catalog_writer");
+    let same = load(&db.root());
+    for outcome in register_batch(&mut writer, &same).expect("again") {
+        assert_eq!(outcome, RegisterOutcome::AlreadyRegistered);
+    }
+
+    // The same input published again into other files is a replay, not new data.
+    let replay_root = db.dir.join("replay");
+    db.publish(replay_root.clone());
+    let mut replayed = load(&replay_root);
+    for item in &mut replayed {
+        item.relative_path = item
+            .relative_path
+            .replacen(".parquet", "-replay.parquet", 1);
+    }
+    for outcome in register_batch(&mut writer, &replayed).expect("replay") {
+        assert_eq!(outcome, RegisterOutcome::DuplicateInputRange);
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.segments"),
+        before
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_failed_registration_stops_the_writer_and_keeps_the_segment() {
+    let db = TestDb::new("sinkfail");
+    let sink = CatalogSink::new(db.login("catalog_writer"), db.root());
+    let mut writer = SegmentWriter::new(db.writer_config(db.root()))
+        .expect("writer")
+        .with_sink(Box::new(sink));
+    writer.push(fixture_events().remove(0)).expect("push");
+    assert!(matches!(writer.finish(), Err(SegmentError::Catalog(_))));
+    assert_eq!(list_manifests(&db.root()).expect("list").len(), 1);
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.segments"), 0);
+
+    db.add_tenant();
+    let mut client = db.login("catalog_writer");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("reconcile");
+    assert_eq!(report.registered, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.searchable_segments"),
+        1
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_crash_before_registration_is_recovered() {
+    let db = TestDb::new("crash");
+    db.add_tenant();
+    db.publish(db.root());
+    let expected = list_manifests(&db.root()).expect("list").len() as u64;
+    let mut client = db.login("catalog_writer");
+
+    let report = reconcile(&mut client, &db.root(), &ReconcileOptions::default()).expect("report");
+    assert_eq!(report.count("unregistered"), expected);
+    assert!(report.needs_attention());
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.segments"),
+        0,
+        "report-only"
+    );
+
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("apply");
+    assert_eq!(report.registered, expected);
+    assert!(!report.needs_attention(), "{}", report.text());
+    let again = reconcile(&mut client, &db.root(), &apply()).expect("again");
+    assert!(again.counts.is_empty(), "{}", again.text());
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn reconciliation_reports_temp_and_orphan_files_and_never_deletes() {
+    let db = TestDb::new("orphans");
+    db.add_tenant();
+    db.publish_registered();
+    fs::write(
+        db.root()
+            .join(INPROGRESS_DIR)
+            .join("w1-1-000001.parquet.tmp"),
+        b"partial",
+    )
+    .expect("temp");
+    let orphan = db.first_parquet().with_file_name("part-w9-000001.parquet");
+    fs::copy(db.first_parquet(), &orphan).expect("orphan");
+    let lonely = db
+        .first_parquet()
+        .with_file_name(format!("part-w8-000001{MANIFEST_SUFFIX}"));
+    fs::write(&lonely, b"{}").expect("manifest");
+
+    let before = db.files();
+    let mut client = db.login("catalog_writer");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("reconcile");
+    assert_eq!(report.count("temp_file"), 1);
+    assert_eq!(report.count("orphan_parquet"), 1);
+    assert_eq!(report.count("manifest_without_file"), 1);
+    assert_eq!(report.registered, 0);
+    assert!(report.needs_attention());
+    assert_eq!(db.files(), before, "evidence must never be deleted");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_missing_file_leaves_search_and_returns_when_restored() {
+    let db = TestDb::new("missing");
+    db.add_tenant();
+    db.publish_registered();
+    let total = db.count("SELECT count(*) FROM isp_catalog.segments");
+    let parquet = db.first_parquet();
+    let moved = db.dir.join("moved.parquet");
+    fs::rename(&parquet, &moved).expect("move");
+    let mut client = db.login("catalog_writer");
+
+    let report = reconcile(&mut client, &db.root(), &ReconcileOptions::default()).expect("report");
+    assert_eq!(report.count("missing_file"), 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.searchable_segments"),
+        total
+    );
+
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("apply");
+    assert_eq!(report.quarantined, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.searchable_segments"),
+        total - 1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.segments"),
+        total,
+        "row is kept"
+    );
+
+    fs::rename(&moved, &parquet).expect("restore");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("restore");
+    assert_eq!(report.restored, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.searchable_segments"),
+        total
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_corrupt_file_is_caught_by_checksum_verification() {
+    let db = TestDb::new("corrupt");
+    db.add_tenant();
+    db.publish_registered();
+    let parquet = db.first_parquet();
+    let original = fs::read(&parquet).expect("read");
+    let mut damaged = original.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0xff;
+    fs::set_permissions(&parquet, fs::Permissions::from_mode(0o600)).expect("chmod");
+    fs::write(&parquet, &damaged).expect("damage");
+    let mut client = db.login("catalog_writer");
+
+    let quick = reconcile(&mut client, &db.root(), &ReconcileOptions::default()).expect("quick");
+    assert_eq!(quick.count("checksum_mismatch"), 0, "size is unchanged");
+    let deep = ReconcileOptions {
+        apply: true,
+        verify_checksums: true,
+        ..ReconcileOptions::default()
+    };
+    let report = reconcile(&mut client, &db.root(), &deep).expect("deep");
+    assert_eq!(report.count("checksum_mismatch"), 1);
+    assert_eq!(report.quarantined, 1);
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM isp_catalog.segments WHERE status_reason = 'checksum_mismatch'"
+        ),
+        1
+    );
+
+    let still = reconcile(&mut client, &db.root(), &apply()).expect("still bad");
+    assert_eq!(still.count("still_quarantined"), 1);
+    assert_eq!(still.restored, 0);
+
+    fs::write(&parquet, &original).expect("repair");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("repaired");
+    assert_eq!(report.restored, 1);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_corrupt_unregistered_segment_is_never_registered() {
+    let db = TestDb::new("badnew");
+    db.add_tenant();
+    db.publish(db.root());
+    let parquet = db.first_parquet();
+    let mut data = fs::read(&parquet).expect("read");
+    let middle = data.len() / 2;
+    data[middle] ^= 0xff;
+    fs::write(&parquet, &data).expect("damage");
+    let expected = list_manifests(&db.root()).expect("list").len() as u64 - 1;
+    let mut client = db.login("catalog_writer");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("apply");
+    assert_eq!(report.count("invalid_segment"), 1);
+    assert_eq!(report.registered, expected);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn an_unmounted_volume_cannot_empty_search() {
+    let db = TestDb::new("unmounted");
+    db.add_tenant();
+    db.publish_registered();
+    let total = db.count("SELECT count(*) FROM isp_catalog.searchable_segments");
+    assert!(total >= 2, "the test needs at least two segments");
+    let empty = db.dir.join("empty-mountpoint");
+    fs::create_dir_all(&empty).expect("dir");
+    let mut client = db.login("catalog_writer");
+
+    let refused = reconcile(&mut client, &empty, &apply());
+    assert!(
+        matches!(refused, Err(CatalogError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.searchable_segments"),
+        total
+    );
+
+    let missing_root = reconcile(&mut client, &db.dir.join("no-such-dir"), &apply());
+    assert!(
+        matches!(missing_root, Err(CatalogError::Io(_))),
+        "{missing_root:?}"
+    );
+
+    // Partial loss above the limit also changes nothing.
+    let manifests = list_manifests(&db.root()).expect("list");
+    for path in manifests.iter().take(2) {
+        let m = read_manifest(path).expect("manifest");
+        let source = path.with_file_name(&m.file);
+        fs::rename(&source, source.with_extension("hidden")).expect("hide");
+    }
+    let limited = ReconcileOptions {
+        apply: true,
+        max_quarantine: 1,
+        ..ReconcileOptions::default()
+    };
+    let refused = reconcile(&mut client, &db.root(), &limited);
+    assert!(
+        matches!(refused, Err(CatalogError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.searchable_segments"),
+        total
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_cli_runs_the_whole_flow() {
+    let db = TestDb::new("cli");
+    db.publish(db.root());
+    let config = db.dir.join("platform.yaml");
+    fs::write(
+        &config,
+        format!(
+            "storage:\n  data_root: {}\ncatalog:\n  host: 127.0.0.1\n  port: {}\n  database: {}\n  user: {ADMIN}\n  password_file: {}\n  sslmode: disable\n  max_connections: 2\n",
+            db.root().display(),
+            pg_port(),
+            db.name,
+            db.password_file.display()
+        ),
+    )
+    .expect("config");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_isp-catalog"))
+            .args(args)
+            .args(["--config", config.to_str().expect("utf8")])
+            .output()
+            .expect("run")
+    };
+    let migrated = run(&["migrate"]);
+    assert!(migrated.status.success(), "{migrated:?}");
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=1 applied=0"));
+    assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
+
+    let report = run(&["reconcile"]);
+    assert_eq!(report.status.code(), Some(3), "findings need attention");
+    let text = String::from_utf8_lossy(&report.stdout);
+    assert!(text.contains("mode=report-only") && text.contains("unregistered="));
+    assert!(!text.contains(&pg_password()));
+
+    assert!(run(&["reconcile", "--apply"]).status.success());
+    let clean = run(&["reconcile"]);
+    assert_eq!(clean.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("no findings"));
+}

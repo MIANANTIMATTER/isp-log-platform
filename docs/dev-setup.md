@@ -33,6 +33,7 @@ Project dependencies (pinned in the repo, installed per checkout):
 | sha2 | **0.11.1** | `Cargo.toml`, `Cargo.lock` | Segment checksums |
 | proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
 | criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
+| postgres | **0.19.14** | `Cargo.toml`, `Cargo.lock` | Catalog client (ADR 0017) |
 | serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
 | libfuzzer-sys | **0.4.13** | `fuzz/Cargo.toml`, `fuzz/Cargo.lock` | Fuzz target only |
 | PyYAML | **6.0.3** (cp314 manylinux x86_64 wheel) | `scripts/requirements.txt` (sha256) | YAML loading in helper scripts |
@@ -195,7 +196,7 @@ C library, so the static build also needs `musl-gcc`:
 
 ```bash
 sudo apt-get install -y musl-tools   # once
-make build-static                    # isp-parse and isp-segment
+make build-static                    # isp-parse, isp-segment and isp-catalog
 ```
 
 Without `musl-tools` on the machine, run the same `make build-static` in a throwaway container. The Step 1.4
@@ -237,8 +238,13 @@ Docker Desktop on Windows with WSL integration enabled for the `Ubuntu` distro.
 Setup: in Docker Desktop, open **Settings -> Resources -> WSL Integration** and enable `Ubuntu`, then
 open a **new** terminal or reload the VS Code window so your shell gets the `docker` group. Check
 with `docker version`. Docker Desktop does not auto-start here, so start it before integration
-tests. The Compose file arrives in the Phase 1 step that first needs it; `make check` does not need
-Docker.
+tests. `make check` does not need Docker.
+
+```bash
+make dev-up            # PostgreSQL on 127.0.0.1:55432; creates the git-ignored deploy/dev/.env
+make test-integration  # catalog tests against it
+make dev-down          # stop it and keep its data
+```
 
 ## CI
 

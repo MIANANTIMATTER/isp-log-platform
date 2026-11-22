@@ -22,7 +22,11 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 
 # Static build for the Rocky Linux 9 server.
 STATIC_TARGET := x86_64-unknown-linux-musl
-STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment
+STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog
+
+# Development services (ADR 0015). The password is generated into a git-ignored file.
+DEV_COMPOSE := docker compose -f deploy/dev/compose.yaml
+DEV_ENV := deploy/dev/.env
 
 # Shell snippets (evaluated inside recipes, not at parse time).
 #   rust_members : succeeds if the Cargo workspace has at least one member crate
@@ -31,7 +35,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -72,12 +76,24 @@ test: ## Run all tests (proto compiles; every expected fixture satisfies the sch
 bench: ## Measure parser throughput (lines per second on one core)
 	@cargo bench -p parser-mikrotik --bench parse
 
-build-static: ## Build static isp-parse and isp-segment for Rocky Linux 9 (needs musl-tools)
+build-static: ## Build static isp-parse, isp-segment and isp-catalog for Rocky Linux 9 (needs musl-tools)
 	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
-	@cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer
+	@cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog
 	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
 	@echo "==> static binaries:"
 	@sha256sum $(STATIC_BINS)
+
+dev-env: ## Create the git-ignored dev password file if it is missing
+	@if [ ! -f $(DEV_ENV) ]; then umask 077; printf 'ISP_DEV_PG_PASSWORD=%s\n' "$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > $(DEV_ENV); echo "==> created $(DEV_ENV)"; fi
+
+dev-up: dev-env ## Start the development PostgreSQL (needs Docker)
+	@$(DEV_COMPOSE) up -d --wait
+
+dev-down: ## Stop development services and keep their data
+	@$(DEV_COMPOSE) down
+
+test-integration: dev-up ## Run catalog tests against the development PostgreSQL
+	@set -a; . ./$(DEV_ENV); set +a; cargo test --locked -p catalog --test postgres -- --ignored --test-threads=1
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)
