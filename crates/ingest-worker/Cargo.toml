@@ -1,0 +1,36 @@
+[package]
+name = "ingest-worker"
+version = "0.1.0"
+description = "Consumes raw.syslog, re-resolves identity, admits and parses, and writes canonical events or quarantine records."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ingest_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-ingest-worker"
+path = "src/main.rs"
+
+[features]
+# D-29: a faster allocator for the static musl binary, only if the benchmark justifies it.
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+common.workspace = true
+inventory.workspace = true
+jiff.workspace = true
+kafka-io.workspace = true
+mimalloc = { workspace = true, optional = true }
+parser-core.workspace = true
+parser-mikrotik.workspace = true
+pbjson-types.workspace = true
+prost.workspace = true
+rdkafka.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+signal-hook.workspace = true
+

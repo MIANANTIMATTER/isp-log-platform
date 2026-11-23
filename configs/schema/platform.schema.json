@@ -578,6 +578,115 @@
         }
       }
     },
+    "worker": {
+      "description": "isp-ingest-worker (ADR 0021).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_id",
+        "metrics_listen",
+        "threads",
+        "max_batch_records",
+        "max_batch_bytes",
+        "batch_linger_ms",
+        "recent_ids",
+        "seed_records_per_partition",
+        "transaction_timeout_ms",
+        "archive_timezone",
+        "inventory_reload_seconds"
+      ],
+      "properties": {
+        "instance_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,64}$"
+        },
+        "metrics_listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "max_batch_records": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "max_batch_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 1073741824
+        },
+        "batch_linger_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000
+        },
+        "recent_ids": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "seed_records_per_partition": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "transaction_timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 900000
+        },
+        "archive_timezone": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_+/-]{1,64}$"
+        },
+        "inventory_reload_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "writer_service": {
+      "description": "isp-segment-writer (ADR 0021).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "consumer_group",
+        "metrics_listen",
+        "checkpoint_seconds",
+        "max_buffered_bytes",
+        "max_open_windows"
+      ],
+      "properties": {
+        "consumer_group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$"
+        },
+        "metrics_listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "checkpoint_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "max_buffered_bytes": {
+          "type": "integer",
+          "minimum": 1048576,
+          "maximum": 274877906944
+        },
+        "max_open_windows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        }
+      }
+    },
     "admission": {
       "description": "Source admission (ADR 0010). monitor keeps failed L5 records flagged; enforce quarantines them.",
       "type": "object",

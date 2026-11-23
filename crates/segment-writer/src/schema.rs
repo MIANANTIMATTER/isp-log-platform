@@ -1,6 +1,7 @@
-//! Segment format v1: how a `CanonicalEvent` maps to typed Parquet columns.
+//! Segment format v2: how a `CanonicalEvent` maps to typed Parquet columns.
 //!
-//! Documented in `docs/schema/segment-v1.md`. Any change needs an ADR, a version bump and tests.
+//! Documented in `docs/schema/segment-v1.md` (columns) and ADR 0021 (v2 row order). Any change needs
+//! an ADR, a version bump and tests.
 //! `event_id` is not stored: it is always `<ingest_stream>@<ingest_position>` (ADR 0008).
 
 use std::collections::BTreeMap;
@@ -19,9 +20,13 @@ use pbjson_types::Timestamp;
 use crate::SegmentError;
 
 /// Version of this column layout.
-pub const SEGMENT_FORMAT_VERSION: u32 = 1;
-/// The sort column inside each row group.
-pub const SORT_COLUMN: &str = "event_time_utc";
+pub const SEGMENT_FORMAT_VERSION: u32 = 2;
+/// Oldest format this build can read. v1 has the same columns and a different row order.
+pub const MIN_READABLE_FORMAT_VERSION: u32 = 1;
+/// The event time column.
+pub const TIME_COLUMN: &str = "event_time_utc";
+/// Row order inside each row group (ADR 0021): NAT IP, NAT port, protocol, event time.
+pub const SORT_COLUMNS: [&str; 4] = ["public_ip", "public_port", "protocol", TIME_COLUMN];
 
 const NANOS: i64 = 1_000_000_000;
 const IP_BYTES: i32 = 16;
@@ -49,6 +54,23 @@ fn from_nanos(value: i64) -> Result<Timestamp, SegmentError> {
         seconds: value.div_euclid(NANOS),
         nanos,
     })
+}
+
+/// Sort key for [`SORT_COLUMNS`], with empty values last.
+pub type SortKey = (bool, [u8; 16], bool, u32, i32, i64);
+
+/// The row's position in the v2 sort order.
+#[must_use]
+pub fn sort_key(e: &CanonicalEvent) -> SortKey {
+    let ip = encode_ip(&e.public_ip).ok().flatten();
+    (
+        ip.is_none(),
+        ip.unwrap_or_default(),
+        e.public_port.is_none(),
+        e.public_port.unwrap_or(0),
+        e.protocol,
+        e.event_time_utc.as_ref().map_or(i64::MAX, to_nanos),
+    )
 }
 
 fn encode_ip(value: &str) -> Result<Option<[u8; 16]>, SegmentError> {

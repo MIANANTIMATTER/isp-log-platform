@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::canonical::v1::IngestEnvelope;
-use common::envelope::{ENVELOPE_VERSION, decode_envelope, encode_envelope, format_ingest_id};
+use common::envelope::{ENVELOPE_VERSION, decode_envelope, encode_envelope, format_ingest_id, parse_ingest_id};
 use inventory::{PlatformSettings, Snapshot, load_inventory};
 use isp_parse::input::{
     LineInfo, LineReader, archive_path, collect_files, minute_receive_time, open_read_only,
@@ -185,7 +185,9 @@ pub fn replay(
         };
         let payload =
             encode_envelope(&envelope, limit).map_err(|e| KafkaIoError::Delivery(e.to_string()))?;
-        let key = partition_key(device_id, buckets, sequence);
+        // A replayed line keeps its id, so it must also keep its partition.
+        let bucket = parse_ingest_id(&envelope.ingest_id).map_or(sequence, |id| id as u64);
+        let key = partition_key(device_id, buckets, bucket);
         sequence += 1;
         producer.send(&settings.raw_topic, &key, &payload, SEND_WAIT)?;
         fingerprint.add(line);

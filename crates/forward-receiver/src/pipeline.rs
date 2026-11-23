@@ -156,7 +156,11 @@ fn send_all(
         record
             .encode(&mut buffer)
             .map_err(|e| (position, ForwardError::Io(format!("encode: {e}"))))?;
-        let sequence = context.sequence.fetch_add(1, Ordering::Relaxed);
+        // A retry must reach the same partition as its first attempt, so the id picks the bucket.
+        let sequence = parsed.as_ref().map_or_else(
+            || context.sequence.fetch_add(1, Ordering::Relaxed),
+            |f| f.ingest_id as u64,
+        );
         let key = partition_key(&selected.device_id, selected.key_buckets, sequence);
         context
             .producer

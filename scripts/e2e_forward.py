@@ -368,7 +368,7 @@ class Stack:
     """rsyslog, the receiver and Kafka share one network namespace, as they share one server."""
 
     def __init__(self, workspace, reduction=False, queue=None, kafka_persistent=False, sample=None,
-                 receiver="rust", forward=True, spool_size="1200m"):
+                 receiver="rust", forward=True, spool_size="1200m", extra_tmpfs=None):
         self.work = workspace
         self.nudged = 0
         self.last_delivered = 0
@@ -381,7 +381,7 @@ class Stack:
             "HostConfig": {
                 "NetworkMode": NETWORK, "CapAdd": ["NET_ADMIN"], "Binds": binds, "Memory": 9 * 1024 ** 3 // 2,
                 "Tmpfs": {"/archive": "size=1500m", "/var/lib/rsyslog": f"size={spool_size}",
-                          "/var/log/isp-forward": "size=128m"},
+                          "/var/log/isp-forward": "size=128m", **(extra_tmpfs or {})},
             },
             "NetworkingConfig": {"EndpointsConfig": {NETWORK: {"IPAMConfig": {"IPv4Address": COLLECTOR_IP}}}},
         })

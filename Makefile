@@ -22,7 +22,7 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 
 # Static build for the Rocky Linux 9 server.
 STATIC_TARGET := x86_64-unknown-linux-musl
-STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay target/$(STATIC_TARGET)/release/isp-forward
+STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay target/$(STATIC_TARGET)/release/isp-forward target/$(STATIC_TARGET)/release/isp-ingest-worker target/$(STATIC_TARGET)/release/isp-segment-writer
 
 # Forward end-to-end test (ADR 0020). Small enough for CI. The rate runs need a real machine:
 #   python3 scripts/e2e_forward.py --only rates --only rate-ladder --rate-lines 3600000
@@ -88,7 +88,7 @@ bench: ## Measure parser throughput (lines per second on one core)
 build-static: ## Build the static platform binaries for Rocky Linux 9 (needs musl-tools)
 	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
 	@CC=musl-gcc HOST_CC=gcc CC_x86_64_unknown_linux_gnu=gcc CC_x86_64_unknown_linux_musl=musl-gcc \
-		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver
+		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver -p ingest-worker -p segment-service
 	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
 	@echo "==> static binaries:"
 	@sha256sum $(STATIC_BINS)

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use postgres::Client;
-use segment_writer::manifest::{INPROGRESS_DIR, MANIFEST_SUFFIX, read_manifest};
+use segment_writer::manifest::{INPROGRESS_DIR, MANIFEST_SUFFIX, SUPERSEDED_DIR, read_manifest};
 use segment_writer::{Manifest, SegmentError, verify_segment};
 
 use crate::CatalogError;
@@ -150,6 +150,9 @@ fn walk(
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io("cannot read", &path, e))?;
         if kind.is_dir() {
+            if entry.file_name() == SUPERSEDED_DIR {
+                continue; // Kept as evidence. Never registered and never searchable.
+            }
             let is_temp = temp || entry.file_name() == INPROGRESS_DIR;
             walk(root, &path, depth + 1, is_temp, disk)?;
             continue;
@@ -362,6 +365,11 @@ fn inspect(
             }
             Err(e) => return Err(segment_io(&e)),
         };
+        if verified.checkpointed {
+            // Its rows are replayed from the last checkpoint, so registering it would duplicate them.
+            report.add("uncommitted_checkpoint", path);
+            continue;
+        }
         match Published::load(root, manifest_path, &verified) {
             Ok(item) if item.relative_path == *path => {
                 report.add("unregistered", path);

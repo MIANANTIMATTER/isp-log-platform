@@ -3,11 +3,13 @@
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod archive_ref;
 pub mod audit;
 pub mod cli;
 pub mod consumer;
 pub mod key;
 pub mod metadata;
+pub mod metrics_http;
 pub mod producer;
 pub mod replay;
 pub mod settings;

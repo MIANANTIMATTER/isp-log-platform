@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""End-to-end test of the ingest worker and segment writer (Step 1.9, ADR 0021).
+
+Runs rsyslog, isp-forward, Kafka, PostgreSQL, the worker and the writer in throwaway containers on an
+internal network, with fictional data unless --real-log is given. A real sample stays in memory-only
+containers, and only counts are printed or saved. No production system or live router is touched.
+
+Every scenario ends with the same check: each record has exactly one output, each parsed record is in
+exactly one searchable row, and archive lines = parsed + quarantined + counted discards + still queued.
+"""
+
+import argparse
+import json
+import re
+import secrets
+import signal
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e2e_forward as e  # noqa: E402
+
+POSTGRES = "postgres@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a"
+ADMIN = "isp_e2e_admin"
+DATABASE = "isp_log_catalog"
+CONFIG = "/cfg/pipeline.yaml"
+SECOND_CONFIG = "/cfg/pipeline-2.yaml"
+REPLAY_CONFIG = "/cfg/pipeline-replay.yaml"
+PASSWORD_FILE = "/run/catalog-password"
+LOG_DIR = "/var/log/isp-forward"
+WORKER_PORT = 9599
+SECOND_WORKER_PORT = 9597
+WRITER_PORT = 9610
+SHARDS = 2
+
+
+def progress(text):
+    print(f"[{time.strftime('%H:%M:%S')}] {text}", file=sys.stderr, flush=True)
+
+
+def write_configs(workspace, changes=()):
+    base = (workspace.cfg / "platform.yaml").read_text()
+    for old, new in (("checkpoint_seconds: 60", "checkpoint_seconds: 3"),
+                     ("writer_shards: 4", f"writer_shards: {SHARDS}"),
+                     ("min_free_space_percent: 15", "min_free_space_percent: 3"),
+                     ("password_file: /etc/isp-log/secrets/catalog-password", f"password_file: {PASSWORD_FILE}"),
+                     ("archive_timezone: Asia/Karachi", "archive_timezone: UTC"),
+                     ("max_buffered_bytes: 1073741824", "max_buffered_bytes: 268435456"),
+                     *changes):
+        if old not in base:
+            raise e.Failure(f"platform example no longer contains {old}")
+        base = base.replace(old, new, 1)
+    second = base.replace("instance_id: worker-1", "instance_id: worker-2", 1).replace(
+        f"metrics_listen: 127.0.0.1:{WORKER_PORT}", f"metrics_listen: 127.0.0.1:{SECOND_WORKER_PORT}", 1)
+    # A separate group with no memory of accepted ids: it re-reads the whole raw topic.
+    replay = second.replace("group_id: parser-workers", "group_id: parser-workers-replay", 1).replace(
+        "instance_id: worker-2", "instance_id: worker-replay", 1).replace(
+        "seed_records_per_partition: 200000", "seed_records_per_partition: 0", 1)
+    for name, text in (("pipeline.yaml", base), ("pipeline-2.yaml", second), ("pipeline-replay.yaml", replay)):
+        path = workspace.cfg / name
+        path.write_text(text)
+        path.chmod(0o644)
+
+
+class Pipeline:
+    def __init__(self, workspace, data_size="1200m", pg_persistent=False, config_changes=(), **stack_options):
+        write_configs(workspace, config_changes)
+        self.stack = e.Stack(workspace, extra_tmpfs={"/data": f"size={data_size}"}, **stack_options)
+        self.collector = self.stack.collector
+        password = secrets.token_hex(24)
+        e.put_text(self.collector, PASSWORD_FILE, password + "\n")
+        e.shell(self.collector, f"chmod 600 {PASSWORD_FILE}")
+        host = {"NetworkMode": f"container:{self.collector}", "Memory": 1024 ** 3}
+        if pg_persistent:
+            host["Mounts"] = [{"Type": "volume", "Target": "/var/lib/postgresql"}]
+        else:
+            host["Tmpfs"] = {"/var/lib/postgresql": "uid=999,gid=999,mode=0700,size=512m"}
+        self.postgres = e.create("isp-e2e-postgres", {
+            "Image": POSTGRES, "HostConfig": host,
+            "Env": [f"POSTGRES_USER={ADMIN}", f"POSTGRES_PASSWORD={password}", f"POSTGRES_DB={DATABASE}"],
+        })
+        e.start(self.postgres)
+        self.wait_for_postgres()
+        admin = ["--config", CONFIG, "--user", ADMIN, "--password-file", PASSWORD_FILE]
+        e.execute(self.collector, ["/isp/isp-catalog", "migrate", *admin])
+        e.execute(self.postgres, ["psql", "-U", ADMIN, "-d", DATABASE, "-v", "ON_ERROR_STOP=1", "-c",
+                                  f"CREATE ROLE isp_log_writer LOGIN PASSWORD '{password}'; "
+                                  "GRANT catalog_writer TO isp_log_writer;"])
+        e.execute(self.collector, ["/isp/isp-catalog", "load-inventory", "--inventory", "/cfg/devices.yaml",
+                                   "--actor", "e2e", *admin])
+
+    def wait_for_postgres(self, seconds=90):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            # TCP opens only after initialization has finished.
+            code, _ = e.execute(self.postgres, ["pg_isready", "-h", "127.0.0.1", "-U", ADMIN, "-d", DATABASE],
+                                check=False)
+            if code == 0:
+                return
+            time.sleep(0.5)
+        raise e.Failure("PostgreSQL did not start")
+
+    def spawn(self, name, command):
+        e.shell(self.collector, f"setsid nohup {command} >>{LOG_DIR}/{name}.log 2>&1 </dev/null & "
+                                f"echo $! > /run/{name}.pid")
+
+    def start_worker(self, config=CONFIG, name="worker"):
+        self.spawn(name, f"/isp/isp-ingest-worker run --config {config} --inventory /cfg/devices.yaml")
+
+    def start_writers(self):
+        for shard in range(SHARDS):
+            self.spawn(f"writer{shard}", f"/isp/isp-segment-writer run --config {CONFIG} --shard {shard}")
+
+    def start_services(self):
+        self.start_worker()
+        self.start_writers()
+
+    def signal(self, name, number):
+        e.shell(self.collector, f"kill -{number} $(cat /run/{name}.pid)", check=False)
+
+    def kill9(self, name):
+        """SIGKILL, and fail the test unless the process was running and is now gone."""
+        code, _ = e.shell(self.collector, f"p=$(cat /run/{name}.pid); s=$(ps -o stat= -p $p); "
+                                          "case \"$s\" in ''|Z*) exit 3;; esac; kill -9 $p; "
+                                          "for i in $(seq 1 40); do s=$(ps -o stat= -p $p); "
+                                          "case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.05; done; exit 4", check=False)
+        if code != 0:
+            raise e.Failure(f"{name} was not running when it should have been killed (code {code})")
+
+    def stop(self, name, seconds=60):
+        self.signal(name, 15)
+        code, _ = e.shell(self.collector, f"p=$(cat /run/{name}.pid); for i in $(seq 1 {seconds * 4}); do "
+                                          "s=$(ps -o stat= -p $p); case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.25; "
+                                          "done; exit 1", check=False)
+        if code != 0:
+            raise e.Failure(f"{name} did not stop within {seconds} seconds")
+
+    def scrape(self, port):
+        code, text = e.shell(self.collector, f"timeout 3 bash -c \"exec 3<>/dev/tcp/127.0.0.1/{port}; "
+                                             "printf 'GET /metrics HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3\"", check=False)
+        return text if code == 0 else ""
+
+    def worker_counter(self, name, port=WORKER_PORT):
+        return e.counter(self.scrape(port), f"isp_worker_{name}_total")
+
+    def writer_counter(self, name):
+        return sum(e.counter(self.scrape(WRITER_PORT + shard), f"isp_writer_{name}_total") for shard in range(SHARDS))
+
+    def reconcile(self, archive=False):
+        arguments = ["/isp/isp-segment-writer", "reconcile", "--config", CONFIG]
+        if archive:
+            arguments += ["--inventory", "/cfg/devices.yaml", "--input", "/archive",
+                          "--rsyslog-stats", f"{LOG_DIR}/rsyslog-stats.log"]
+        return json.loads(e.execute(self.collector, arguments)[1])
+
+    def drain(self, timeout=420):
+        """Waits until every raw record has an output and every parsed record is in a segment."""
+        deadline = time.time() + timeout
+        report = {}
+        while time.time() < deadline:
+            report = self.reconcile()
+            if report["raw_records"] > 0 and report["without_output"] == 0 and report["parsed_not_in_segment"] == 0:
+                return report
+            time.sleep(3)
+        raise e.Failure("the pipeline did not drain: " + json.dumps(
+            {k: report.get(k) for k in ("raw_records", "parsed", "quarantined", "without_output",
+                                        "parsed_not_in_segment")}))
+
+    def verify_raw(self, sample=2000):
+        return json.loads(e.execute(self.collector, ["/isp/isp-segment-writer", "verify-raw", "--config", CONFIG,
+                                                     "--archive-root", "/archive", "--sample", str(sample)])[1])
+
+    def finish(self, sample=2000):
+        self.stack.settle(quiet_seconds=8, timeout=600)
+        self.drain()
+        report = self.reconcile(archive=True)
+        verify = self.verify_raw(sample)
+        return report, verify
+
+
+def summary(report, verify=None):
+    out = {key: report.get(key) for key in (
+        "raw_records", "repeated_id_copies", "logical_records", "parsed", "quarantined", "archive_lines",
+        "counted_discards", "still_queued", "archive_unexplained", "extra_lines", "with_multiple_outputs",
+        "parsed_in_multiple_rows", "parsed_not_in_segment", "segment_rows", "segments", "unexplained")}
+    out["quarantine_by_reason"] = report.get("quarantine_by_reason")
+    if verify:
+        out["raw_sampled"] = verify["sampled"]
+        out["raw_exact"] = verify["exact_matches"]
+    return out
+
+
+def clean(report, verify=None):
+    good = report["reconciled"] and report["unexplained"] == 0 and report["with_multiple_outputs"] == 0 \
+        and report["parsed_in_multiple_rows"] == 0 and report["parsed_not_in_segment"] == 0
+    return good and (verify is None or verify["passed"])
+
+
+def interrupted(workspace, lines, name, interrupt, check=None, **options):
+    p = Pipeline(workspace, **options)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
+    time.sleep(6)
+    progress(f"{name}: injecting the failure")
+    extra = interrupt(p) or {}
+    thread.join()
+    if "report" not in holder:
+        raise e.Failure("sender failed")
+    progress(f"{name}: waiting for the pipeline to drain")
+    report, verify = p.finish()
+    proved = True
+    if check:
+        proved, more = check(p, report, extra)
+        extra = {**extra, **more}
+    return e.result(name, clean(report, verify) and proved, failure_proved=proved,
+                    sent=holder["report"]["lines"], **summary(report, verify), **extra)
+
+
+def kill_worker(p, kills=3):
+    """Repeated SIGKILL while transactions are running."""
+    committed = 0
+    for _ in range(kills):
+        committed += p.worker_counter("records")
+        p.kill9("worker")
+        time.sleep(1)
+        p.start_worker()
+        time.sleep(2)
+    return {"kills": kills, "committed_before_kills": committed}
+
+
+def check_worker(p, report, extra):
+    # The last process must resume after what was committed, and must not start again from zero.
+    last = p.worker_counter("records")
+    total = report["raw_records"]
+    return 0 < extra["committed_before_kills"] < total and 0 < last <= total - extra["committed_before_kills"], \
+        {"records_after_last_restart": last}
+
+
+WRITER_KILL_CONFIG = (("max_batch_events: 50000", "max_batch_events: 1000"),
+                      ("checkpoint_seconds: 3", "checkpoint_seconds: 20"))
+
+
+def kill_writer(p):
+    """Row groups are written often and checkpoints are rare, so a Parquet file is open at the kill."""
+    open_files = int(e.shell(p.collector, "ls /data/parquet/.inprogress 2>/dev/null | grep -c parquet.tmp")[1].strip() or 0)
+    p.kill9("writer0")
+    p.kill9("writer1")
+    time.sleep(1)
+    p.start_writers()
+    time.sleep(3)
+    return {"open_files_at_kill": open_files, "temp_files_moved_aside": p.writer_counter("superseded_temp_files")}
+
+
+def check_writer(_p, _report, extra):
+    return extra["open_files_at_kill"] > 0 and extra["temp_files_moved_aside"] >= extra["open_files_at_kill"], {}
+
+
+def receiver_kill(p):
+    e.crash_receiver(p.stack)
+    p.stack.wait_for_port(5514)
+
+
+def check_receiver(p, _report, _extra):
+    text = p.stack.metrics()
+    return True, {"ids_recovered_by_receiver": e.counter(text, "isp_forward_ids_recovered_total"),
+                  "retries_suppressed": e.counter(text, "isp_forward_retries_suppressed_total")}
+
+
+def kafka_restart(p):
+    e.crash_kafka(p.stack)
+
+
+def check_kafka(p, _report, _extra):
+    return True, {"worker_sessions_replayed": p.worker_counter("session_failures"),
+                  "writer_sessions_resumed": p.writer_counter("session_failures")}
+
+
+def postgres_down(p):
+    e.api("POST", f"/containers/{p.postgres}/stop?t=2", allow=(304,), timeout=30)
+    time.sleep(10)
+    committed_while_down = p.writer_counter("rows_committed")
+    time.sleep(4)
+    frozen = p.writer_counter("rows_committed") == committed_while_down
+    e.start(p.postgres)
+    p.wait_for_postgres()
+    return {"no_commit_while_down": frozen}
+
+
+def check_postgres(p, _report, extra):
+    failed = p.writer_counter("session_failures")
+    superseded = p.writer_counter("superseded_segments")
+    return extra["no_commit_while_down"] and failed > 0, \
+        {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
+
+
+def rebalance(p):
+    p.start_worker(SECOND_CONFIG, "worker2")
+    time.sleep(4)
+    before = p.worker_counter("records", SECOND_WORKER_PORT)
+    p.kill9("worker")
+    return {"second_worker_records_before_kill": before}
+
+
+def check_rebalance(p, _report, extra):
+    after = p.worker_counter("records", SECOND_WORKER_PORT)
+    return after > extra["second_worker_records_before_kill"], {"second_worker_records_after": after}
+
+
+def scenario_clean(workspace, lines):
+    p = Pipeline(workspace)
+    p.start_services()
+    made = p.stack.synth(lines, repeat_percent=5, unknown_lines=20)
+    unknown = sum(count for name, count in made["per_router"].items() if not re.fullmatch(r"EXAMPLE-R\d+", name))
+    sent = p.stack.send()
+    report, verify = p.finish()
+    exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
+    return e.result("clean run", clean(report, verify) and exact and unknown > 0, sent=sent["lines"],
+                    unknown_sender_lines=unknown, **summary(report, verify))
+
+
+def scenario_identical(workspace, lines):
+    """The same file twice: identical lines have different ids, so all of them stay."""
+    p = Pipeline(workspace)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    first = p.stack.send()
+    second = p.stack.send()
+    report, verify = p.finish()
+    total = first["lines"] + second["lines"]
+    kept = report["parsed"] + report["quarantined"] == total + p.stack.nudged
+    return e.result("identical lines stay", clean(report, verify) and kept and report["repeated_id_copies"] == 0,
+                    sent=total, **summary(report, verify))
+
+
+def scenario_repeated_ids(workspace, lines):
+    """The same archive replayed twice gives the same ids, so exactly one copy of each survives."""
+    p = Pipeline(workspace)
+    p.start_services()
+    e.execute(p.collector, ["/isp/isp-replay", "synth", "--out", "/data/replay", "--lines", str(lines)])
+    command = ["/isp/isp-kafka", "replay", "--config", CONFIG, "--inventory", "/cfg/devices.yaml",
+               "--tenant", "tenant-e2e", "--archive-timezone", "UTC", "--input", "/data/replay"]
+    e.execute(p.collector, command)
+    e.execute(p.collector, command)
+    report = p.drain()
+    good = clean({**report, "reconciled": report["unexplained"] == 0}) and report["raw_records"] == 2 * lines \
+        and report["repeated_id_copies"] == lines and report["logical_records"] == lines \
+        and report["parsed"] + report["quarantined"] == lines
+    return e.result("repeated ids dropped", good, lines=lines, **summary(report))
+
+
+def scenario_overlap(workspace, lines):
+    """A consumer-group reset re-emits every event. The writer must not write any row twice."""
+    p = Pipeline(workspace)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    p.stack.send()
+    p.stack.settle(quiet_seconds=8, timeout=600)
+    before = p.drain()
+    p.stop("worker")
+    p.start_worker(REPLAY_CONFIG, "worker-replay")
+    deadline = time.time() + 240
+    overlap = 0
+    while time.time() < deadline:
+        overlap = p.writer_counter("replay_overlap_rows")
+        if overlap >= before["parsed"]:
+            break
+        time.sleep(2)
+    after = p.reconcile()
+    good = overlap == before["parsed"] and after["segment_rows"] == before["segment_rows"] \
+        and after["parsed_in_multiple_rows"] == 0 and after["parsed_not_in_segment"] == 0
+    return e.result("replayed ranges detected", good, parsed=before["parsed"], overlap_rows=overlap,
+                    segment_rows_before=before["segment_rows"], segment_rows_after=after["segment_rows"],
+                    parsed_in_multiple_rows=after["parsed_in_multiple_rows"])
+
+
+def scenario_disk_full(workspace, lines):
+    """The data filesystem fills up. Nothing is lost, and the writer resumes when space returns."""
+    p = Pipeline(workspace, data_size="96m")
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
+    time.sleep(4)
+    progress("disk full: filling the data filesystem")
+    e.shell(p.collector, "dd if=/dev/zero of=/data/ballast bs=1M 2>/dev/null; true", timeout=60)
+    time.sleep(12)
+    paused = p.writer_counter("disk_pause_seconds")
+    failures = p.writer_counter("session_failures")
+    rows_full = p.writer_counter("rows_committed")
+    time.sleep(4)
+    frozen = p.writer_counter("rows_committed") == rows_full
+    thread.join()
+    if "report" not in holder:
+        raise e.Failure("sender failed")
+    progress("disk full: freeing the space")
+    e.shell(p.collector, "rm -f /data/ballast")
+    report, verify = p.finish()
+    good = clean(report, verify) and frozen and (paused > 0 or failures > 0)
+    return e.result("disk full", good, sent=holder["report"]["lines"], paused_seconds=paused,
+                    write_failures=failures, no_commit_while_full=frozen, **summary(report, verify))
+
+
+def scenario_write_failure(workspace, lines):
+    """Free space stays above the guard, so the writer really gets ENOSPC in the middle of a write."""
+    p = Pipeline(workspace, data_size="32m", config_changes=(
+        ("min_free_space_percent: 3", "min_free_space_percent: 1"),
+        ("checkpoint_seconds: 3", "checkpoint_seconds: 8")))
+    e.shell(p.collector, "a=$(df --output=avail -k /data | tail -1); "
+                         "dd if=/dev/zero of=/data/ballast bs=4K count=$(( (a - 512) / 4 )) 2>/dev/null")
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
+    deadline = time.time() + 60
+    failures = 0
+    while time.time() < deadline and failures == 0:
+        failures = p.writer_counter("session_failures")
+        time.sleep(1)
+    committed_while_full = p.writer_counter("rows_committed")
+    thread.join()
+    if "report" not in holder:
+        raise e.Failure("sender failed")
+    progress("write failure: freeing the space")
+    e.shell(p.collector, "rm -f /data/ballast")
+    report, verify = p.finish()
+    good = clean(report, verify) and failures > 0
+    return e.result("disk full during a write", good, sent=holder["report"]["lines"], write_failures=failures,
+                    rows_committed_while_full=committed_while_full, **summary(report, verify))
+
+
+def rate_after_first(read, target, timeout=900):
+    """Rate between the first and the last counted record, so startup time is left out."""
+    deadline = time.time() + timeout
+    first_value, first_time = None, None
+    value = read()
+    while value < target and time.time() < deadline:
+        if first_time is None and value > 0:
+            first_value, first_time = value, time.time()
+        time.sleep(0.25)
+        value = read()
+    if value < target:
+        raise e.Failure(f"reached {value} of {target}")
+    if first_time is None or time.time() <= first_time:
+        return None
+    return round((value - first_value) / (time.time() - first_time))
+
+
+def scenario_throughput(workspace, lines):
+    """Loads Kafka first, then measures the worker and the writer on their own."""
+    p = Pipeline(workspace)
+    p.stack.synth(lines, repeat_percent=0)
+    p.stack.send()
+    loaded = p.stack.settle(quiet_seconds=6, timeout=900)["records"]
+    p.start_worker()
+    worker_rate = rate_after_first(lambda: p.worker_counter("records"), loaded)
+    parsed = p.worker_counter("events")
+    p.start_writers()
+    writer_rate = rate_after_first(lambda: p.writer_counter("rows_committed"), parsed)
+    report, verify = p.finish()
+    return e.result("throughput", clean(report, verify), records=loaded, worker_lines_per_second=worker_rate,
+                    writer_rows_per_second=writer_rate, parquet_bytes=p.writer_counter("bytes_committed"),
+                    **summary(report, verify))
+
+
+def scenario_real(workspace, sample):
+    p = Pipeline(workspace, sample=sample, reduction=False)
+    p.start_services()
+    progress("real sample: sending")
+    sent = p.stack.send(inputs=("/sample/input.log",))
+    progress("real sample: waiting for the pipeline to drain")
+    report, verify = p.finish(sample=20000)
+    return e.result("real sample", clean(report, verify), sent=sent["lines"], **summary(report, verify),
+                    raw_in_named_file=verify["in_named_file"], raw_in_neighbour_file=verify["in_neighbour_file"],
+                    raw_not_found=verify["not_found"])
+
+
+class TimeLimit(e.Failure):
+    pass
+
+
+def limited(seconds, run):
+    def expired(_signum, _frame):
+        raise TimeLimit(f"time limit of {seconds} seconds reached")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        return run()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--bin-dir", type=Path, default=e.ROOT / "target/x86_64-unknown-linux-musl/release")
+    parser.add_argument("--inventory", type=Path, default=e.ROOT / "tests/e2e/devices.yaml")
+    parser.add_argument("--lines", type=int, default=50_000, help="lines per scenario (quick profile)")
+    parser.add_argument("--scenario-seconds", type=int, default=600, help="time limit per scenario")
+    parser.add_argument("--only", action="append", default=[], help="run only these scenarios")
+    parser.add_argument("--report", type=Path, help="write the results as JSON")
+    parser.add_argument("--real-log", type=Path, help="real sample, sent only into memory-only containers")
+    parser.add_argument("--real-inventory", type=Path, help="inventory for the real sample (never in the repo)")
+    args = parser.parse_args()
+
+    if args.real_log and not args.real_inventory:
+        parser.error("--real-log needs --real-inventory")
+    for path in (args.real_log, args.real_inventory):
+        if path and path.resolve().is_relative_to(e.ROOT):
+            parser.error("real data must stay outside the repository")
+    if args.real_log and args.report and args.report.resolve().is_relative_to(e.ROOT):
+        parser.error("results from real data must stay outside the repository")
+
+    lines = args.lines
+    runners = {
+        "clean": lambda w: scenario_clean(w, lines),
+        "identical": lambda w: scenario_identical(w, lines),
+        "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
+        "overlap": lambda w: scenario_overlap(w, lines),
+        "worker-kill": lambda w: interrupted(w, lines, "worker killed mid-batch", kill_worker, check_worker),
+        "writer-kill": lambda w: interrupted(w, lines, "writer killed mid-file", kill_writer, check_writer,
+                                             config_changes=WRITER_KILL_CONFIG),
+        "receiver-kill": lambda w: interrupted(w, lines, "receiver killed", receiver_kill, check_receiver),
+        "rebalance": lambda w: interrupted(w, lines, "worker rebalance", rebalance, check_rebalance),
+        "kafka-restart": lambda w: interrupted(w, lines, "Kafka restart", kafka_restart, check_kafka, kafka_persistent=True),
+        "postgres-down": lambda w: interrupted(w, lines, "PostgreSQL down", postgres_down, check_postgres, pg_persistent=True),
+        "disk-full": lambda w: scenario_disk_full(w, lines),
+        "write-failure": lambda w: scenario_write_failure(w, lines),
+        "throughput": lambda w: scenario_throughput(w, lines),
+    }
+    selected = args.only or list(runners)
+    unknown = [name for name in selected if name not in runners]
+    if unknown:
+        parser.error(f"unknown scenarios {unknown}")
+
+    results = []
+    workspace = e.Workspace(args.bin_dir, args.inventory)
+    try:
+        e.ensure_image()
+        e.pull(e.KAFKA)
+        e.pull(POSTGRES)
+        for name in selected:
+            started = time.time()
+            progress(f"running {name} (limit {args.scenario_seconds} s)")
+            try:
+                row = limited(args.scenario_seconds, lambda: runners[name](workspace))
+            except e.Failure as error:
+                row = e.result(name, False, error=str(error))
+            row["elapsed_seconds"] = round(time.time() - started)
+            results.append(row)
+            print(json.dumps(row), flush=True)
+            progress(f"{name}: {'passed' if row['passed'] else 'FAILED'} in {row['elapsed_seconds']} s")
+            e.clean_up()
+        if args.real_log:
+            real = e.Workspace(args.bin_dir, args.real_inventory)
+            started = time.time()
+            try:
+                progress(f"running the real sample (limit {args.scenario_seconds * 3} s)")
+                try:
+                    row = limited(args.scenario_seconds * 3, lambda: scenario_real(real, args.real_log.resolve()))
+                except e.Failure as error:
+                    row = e.result("real sample", False, error=re.sub(r"[0-9a-fA-F:.]{7,}", "<redacted>", str(error)))
+                row["elapsed_seconds"] = round(time.time() - started)
+                results.append(row)
+                print(json.dumps(row), flush=True)
+            finally:
+                e.clean_up()
+                real.close()
+    finally:
+        e.clean_up()
+        workspace.close()
+    if args.report:
+        args.report.write_text(json.dumps(results, indent=2) + "\n")
+    failed = [row["scenario"] for row in results if not row["passed"]]
+    print(f"{len(results) - len(failed)} of {len(results)} scenarios passed" + (f"; failed: {failed}" if failed else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

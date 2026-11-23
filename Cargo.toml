@@ -6,12 +6,14 @@ members = [
     "crates/catalog",
     "crates/common",
     "crates/forward-receiver",
+    "crates/ingest-worker",
     "crates/inventory",
     "crates/isp-parse",
     "crates/kafka-io",
     "crates/parser-core",
     "crates/parser-mikrotik",
     "crates/replay-tool",
+    "crates/segment-service",
     "crates/segment-writer",
 ]
 # The fuzz crate needs nightly and has its own workspace (see fuzz/Cargo.toml).
@@ -41,6 +43,7 @@ kafka-io = { path = "crates/kafka-io" }
 parser-core = { path = "crates/parser-core" }
 parser-mikrotik = { path = "crates/parser-mikrotik" }
 segment-writer = { path = "crates/segment-writer" }
+catalog = { path = "crates/catalog" }
 # Segment storage. RUSTSEC-2026-0391 requires zstd >= 0.14.3 (locked in Cargo.lock).
 arrow-array = "=60.2.0"
 arrow-schema = "=60.2.0"
@@ -56,6 +59,10 @@ postgres = "=0.19.14"
 # Inventory loading and validation (no HTTP resolver: schemas are embedded).
 jsonschema = { version = "=0.62.0", default-features = false }
 serde_yaml_ng = "=0.10.0"
+# Service runtime (Step 1.9): signal handling, free-space checks, and the allocator under test (D-29).
+signal-hook = "=0.4.6"
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
+mimalloc = { version = "=0.1.52", default-features = false }
 # Test and benchmark tooling only.
 criterion = "=0.8.2"
 proptest = "=1.12.0"

@@ -1,7 +1,7 @@
 //! Integration tests against a real PostgreSQL. Run with `make test-integration` (ADR 0015).
 //! Every test gets its own database and sandbox, and uses anonymized fixtures only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 2));
+    assert_eq!((again.applied, again.version), (0, 3));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (2, 2));
+    assert_eq!((report.applied, report.version), (3, 3));
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=2 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=3 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);
@@ -1045,4 +1045,138 @@ fn the_cli_loads_an_inventory_and_refuses_a_bad_one() {
         db.count("SELECT count(*) FROM isp_catalog.inventory_versions"),
         1
     );
+}
+
+/// Publishes fixture events as a checkpointed writer, without registering them.
+fn checkpointed_items(db: &TestDb) -> Vec<catalog::Published> {
+    let mut config = db.writer_config(db.root());
+    config.checkpointed = true;
+    let mut writer = SegmentWriter::new(config).expect("writer");
+    for event in fixture_events() {
+        writer.push(event).expect("push");
+    }
+    writer.finish().expect("finish");
+    list_manifests(&db.root())
+        .expect("list")
+        .iter()
+        .map(|path| {
+            let manifest = read_manifest(path).expect("manifest");
+            catalog::Published::load(&db.root(), path, &manifest).expect("load")
+        })
+        .collect()
+}
+
+fn progress(next_offset: i64, position: u64) -> BTreeMap<i32, catalog::PartitionProgress> {
+    BTreeMap::from([(
+        3,
+        catalog::PartitionProgress {
+            next_offset,
+            streams: BTreeMap::from([("kafka:raw.syslog:id/3".to_owned(), position)]),
+        },
+    )])
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_checkpoint_commits_segments_and_offsets_together() {
+    let db = TestDb::new("checkpoint_commit");
+    db.add_tenant();
+    let items = checkpointed_items(&db);
+    let mut client = db.login("catalog_writer");
+    let outcome = catalog::commit_checkpoint(
+        &mut client,
+        "group",
+        "topic:id",
+        &items,
+        &BTreeMap::new(),
+        &progress(100, 99),
+    )
+    .expect("commit");
+    assert_eq!(outcome, catalog::CommitOutcome::Committed);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.segments"),
+        items.len() as i64
+    );
+    let loaded = catalog::load_progress(&mut client, "group", "topic:id", &[3, 4]).expect("load");
+    assert_eq!(loaded[&3].next_offset, 100);
+    assert_eq!(loaded[&3].streams["kafka:raw.syslog:id/3"], 99);
+    assert_eq!(loaded[&4], catalog::PartitionProgress::default());
+
+    // The answer to the first attempt was lost, so the writer sends the same commit again.
+    let retry = catalog::commit_checkpoint(
+        &mut client,
+        "group",
+        "topic:id",
+        &items,
+        &BTreeMap::new(),
+        &progress(100, 99),
+    )
+    .expect("retry");
+    assert_eq!(retry, catalog::CommitOutcome::AlreadyCommitted);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.segments"),
+        items.len() as i64
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_refused_checkpoint_changes_nothing() {
+    let db = TestDb::new("checkpoint_refused");
+    db.add_tenant();
+    let items = checkpointed_items(&db);
+    let mut client = db.login("catalog_writer");
+    catalog::commit_checkpoint(
+        &mut client,
+        "group",
+        "topic:id",
+        &[],
+        &BTreeMap::new(),
+        &progress(50, 49),
+    )
+    .expect("first");
+    // This writer believes the partition is still at 0, so another writer must have moved it.
+    let refused = catalog::commit_checkpoint(
+        &mut client,
+        "group",
+        "topic:id",
+        &items,
+        &BTreeMap::from([(3, 0)]),
+        &progress(100, 99),
+    );
+    assert!(matches!(refused, Err(CatalogError::Refused(_))), "{refused:?}");
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.segments"), 0);
+    let loaded = catalog::load_progress(&mut client, "group", "topic:id", &[3]).expect("load");
+    assert_eq!(loaded[&3].next_offset, 50);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn reconciliation_never_registers_an_uncommitted_checkpoint() {
+    let db = TestDb::new("checkpoint_reconcile");
+    db.add_tenant();
+    let items = checkpointed_items(&db);
+    let mut client = db.login("catalog_writer");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("reconcile");
+    assert_eq!(report.count("uncommitted_checkpoint"), items.len() as u64);
+    assert_eq!(report.registered, 0);
+    assert_eq!(db.count("SELECT count(*) FROM isp_catalog.segments"), 0);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn each_shard_can_be_locked_by_only_one_writer() {
+    let db = TestDb::new("checkpoint_lock");
+    let mut first = db.login("catalog_writer");
+    let mut second = db.login("catalog_writer");
+    assert!(catalog::checkpoint::try_lock_shard(&mut first, "g", "t", 0).expect("lock"));
+    assert!(!catalog::checkpoint::try_lock_shard(&mut second, "g", "t", 0).expect("lock"));
+    assert!(catalog::checkpoint::try_lock_shard(&mut second, "g", "t", 1).expect("lock"));
+    drop(first);
+    // PostgreSQL releases the lock when the session ends, as it does after a crash.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog::checkpoint::try_lock_shard(&mut second, "g", "t", 0).expect("lock") {
+        assert!(std::time::Instant::now() < deadline, "lock was not released");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

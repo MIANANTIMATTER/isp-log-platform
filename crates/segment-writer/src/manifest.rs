@@ -18,12 +18,14 @@ use sha2::{Digest, Sha256};
 use common::canonical::v1::CanonicalEvent;
 
 use crate::SegmentError;
-use crate::schema::{self, SEGMENT_FORMAT_VERSION, SORT_COLUMN};
+use crate::schema::{self, MIN_READABLE_FORMAT_VERSION, SEGMENT_FORMAT_VERSION, TIME_COLUMN};
 
 /// Manifest file suffix.
 pub const MANIFEST_SUFFIX: &str = ".manifest.json";
 /// Directory for files that are not published yet.
 pub const INPROGRESS_DIR: &str = ".inprogress";
+/// Segments from a checkpoint that never committed. Kept as evidence and never searchable.
+pub const SUPERSEDED_DIR: &str = ".superseded";
 const MAX_WALK_DEPTH: usize = 16;
 
 /// The offsets of one input stream covered by a segment.
@@ -88,6 +90,9 @@ pub struct Manifest {
     pub raw_log_bytes: u64,
     /// Compressed bytes per column.
     pub column_bytes: BTreeMap<String, u64>,
+    /// True if only a checkpoint transaction may register this segment (ADR 0021).
+    #[serde(default)]
+    pub checkpointed: bool,
 }
 
 /// Facts read back from a Parquet file.
@@ -130,7 +135,7 @@ pub fn inspect_parquet(path: &Path) -> Result<FileFacts, SegmentError> {
                 .or_default() += u64::try_from(column.compressed_size()).unwrap_or(0);
         }
     }
-    let mask = ProjectionMask::columns(builder.parquet_schema(), [SORT_COLUMN]);
+    let mask = ProjectionMask::columns(builder.parquet_schema(), [TIME_COLUMN]);
     let reader = builder
         .with_projection(mask)
         .build()
@@ -139,7 +144,7 @@ pub fn inspect_parquet(path: &Path) -> Result<FileFacts, SegmentError> {
     for batch in reader {
         let batch = batch.map_err(|e| verify_error(path, &format!("corrupt data: {e}")))?;
         let times = batch
-            .column_by_name(SORT_COLUMN)
+            .column_by_name(TIME_COLUMN)
             .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>())
             .ok_or_else(|| verify_error(path, "event time column is missing"))?;
         if times.null_count() > 0 {
@@ -275,7 +280,7 @@ fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) -> Result<(), Segmen
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io("cannot read", &path, e))?;
         if kind.is_dir() {
-            if entry.file_name() != INPROGRESS_DIR {
+            if entry.file_name() != INPROGRESS_DIR && entry.file_name() != SUPERSEDED_DIR {
                 walk(&path, depth + 1, found)?;
             }
         } else if kind.is_file()
@@ -305,7 +310,9 @@ pub fn read_manifest(path: &Path) -> Result<Manifest, SegmentError> {
 /// `Verification` if anything differs.
 pub fn verify_segment(manifest_path: &Path) -> Result<Manifest, SegmentError> {
     let manifest = read_manifest(manifest_path)?;
-    if manifest.segment_format_version != SEGMENT_FORMAT_VERSION {
+    if !(MIN_READABLE_FORMAT_VERSION..=SEGMENT_FORMAT_VERSION)
+        .contains(&manifest.segment_format_version)
+    {
         return Err(verify_error(manifest_path, "unsupported segment format"));
     }
     if manifest.file.contains('/') || manifest.file.contains("..") {

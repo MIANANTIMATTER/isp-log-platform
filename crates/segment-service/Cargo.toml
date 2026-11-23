@@ -1,0 +1,39 @@
+[package]
+name = "segment-service"
+version = "0.1.0"
+description = "Consumes normalized.events into catalogued Parquet segments, and reconciles the pipeline."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "segment_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-segment-writer"
+path = "src/main.rs"
+
+[features]
+# D-29: same allocator switch as the ingest worker.
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+arrow-array.workspace = true
+catalog.workspace = true
+common.workspace = true
+kafka-io.workspace = true
+mimalloc = { workspace = true, optional = true }
+parquet.workspace = true
+parser-core.workspace = true
+pbjson-types.workspace = true
+postgres.workspace = true
+prost.workspace = true
+rdkafka.workspace = true
+rustix.workspace = true
+segment-writer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+signal-hook.workspace = true

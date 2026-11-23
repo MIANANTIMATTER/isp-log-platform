@@ -32,6 +32,26 @@ forward:                           # ADR 0020: isp-forward, the loopback receive
   recent_ids: 2000000              # delivered ingest ids remembered to recognize retries
   inventory_reload_seconds: 30
 
+worker:                            # ADR 0021: isp-ingest-worker
+  instance_id: worker-1            # stable: a restarted worker fences its older self in Kafka
+  metrics_listen: 127.0.0.1:9599
+  threads: 4                       # benchmark
+  max_batch_records: 20000         # records in one Kafka transaction
+  max_batch_bytes: 33554432        # 32 MiB
+  batch_linger_ms: 200
+  recent_ids: 2000000              # accepted ingest ids remembered, to drop repeated deliveries
+  seed_records_per_partition: 200000   # read back at start to restore that memory
+  transaction_timeout_ms: 60000
+  archive_timezone: Asia/Karachi   # timezone of the rsyslog archive's directory names
+  inventory_reload_seconds: 30
+
+writer_service:                    # ADR 0021: isp-segment-writer
+  consumer_group: segment-writers
+  metrics_listen: 127.0.0.1:9610   # shard N listens on this port + N
+  checkpoint_seconds: 60           # publish open windows and commit; search freshness vs file count
+  max_buffered_bytes: 1073741824   # 1 GiB of rows waiting to be written, per shard
+  max_open_windows: 64
+
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT
   #          answer. Use this until the NAT pools and sender IPs are confirmed (D-30).
@@ -93,7 +113,7 @@ segments:                          # ADR 0005, ADR 0007
   max_file_size_mib: 512
   zstd_level: 3                    # benchmark
   row_group_target_mib: 128        # benchmark
-  sort_keys: [event_time_utc]      # benchmark alternatives (e.g. public_ip, public_port, time)
+  sort_keys: [public_ip, public_port, protocol, event_time_utc]   # ADR 0021: the CGNAT search key
   writer_shards: 4
 
 retention:                         # pending D-04 / D-08: 90 days is a planning assumption

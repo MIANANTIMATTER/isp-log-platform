@@ -21,7 +21,7 @@ use crate::SegmentError;
 use crate::manifest::{
     INPROGRESS_DIR, InputRange, MANIFEST_SUFFIX, Manifest, inspect_parquet, sha256_file,
 };
-use crate::schema::{self, SEGMENT_FORMAT_VERSION, SORT_COLUMN, segment_schema, to_nanos};
+use crate::schema::{self, SEGMENT_FORMAT_VERSION, SORT_COLUMNS, segment_schema, to_nanos};
 
 const NANOS: i64 = 1_000_000_000;
 /// Rough per-row overhead of the non-raw fields, for the memory bound.
@@ -58,6 +58,8 @@ pub struct SegmentConfig {
     pub max_total_bytes: u64,
     /// Limit on message size, for validation.
     pub max_message_bytes: usize,
+    /// Mark segments so that only a checkpoint transaction may register them (ADR 0021).
+    pub checkpointed: bool,
 }
 
 impl SegmentConfig {
@@ -78,6 +80,7 @@ impl SegmentConfig {
             allowed_lateness_seconds: 300,
             max_total_bytes: 100 * 1024 * 1024 * 1024,
             max_message_bytes: 8192,
+            checkpointed: false,
         }
     }
 
@@ -402,12 +405,19 @@ impl SegmentWriter {
     fn writer_properties(&self, key: &WindowKey) -> Result<WriterProperties, SegmentError> {
         let level = ZstdLevel::try_new(self.config.zstd_level)
             .map_err(|e| SegmentError::Usage(format!("invalid zstd level: {e}")))?;
-        let sort_index = self
-            .schema
-            .index_of(SORT_COLUMN)
-            .map_err(|e| SegmentError::Format(e.to_string()))?;
-        let sort_index = i32::try_from(sort_index)
-            .map_err(|_| SegmentError::Format("too many columns".to_owned()))?;
+        let mut sorting = Vec::with_capacity(SORT_COLUMNS.len());
+        for name in SORT_COLUMNS {
+            let index = self
+                .schema
+                .index_of(name)
+                .map_err(|e| SegmentError::Format(e.to_string()))?;
+            sorting.push(SortingColumn {
+                column_idx: i32::try_from(index)
+                    .map_err(|_| SegmentError::Format("too many columns".to_owned()))?,
+                descending: false,
+                nulls_first: false,
+            });
+        }
         let metadata = vec![
             KeyValue::new(
                 "isp.segment_format_version".to_owned(),
@@ -431,11 +441,7 @@ impl SegmentWriter {
             .set_compression(Compression::ZSTD(level))
             .set_statistics_enabled(EnabledStatistics::Page)
             .set_max_row_group_row_count(Some(self.config.max_batch_events.max(1)))
-            .set_sorting_columns(Some(vec![SortingColumn {
-                column_idx: sort_index,
-                descending: false,
-                nulls_first: false,
-            }]))
+            .set_sorting_columns(Some(sorting))
             .set_column_dictionary_enabled(ColumnPath::from("raw_message"), false)
             .set_column_dictionary_enabled(ColumnPath::from("ingest_position"), false)
             .set_column_encoding(
@@ -487,7 +493,7 @@ impl SegmentWriter {
             .sum()
     }
 
-    /// Sorts the buffered rows by event time and writes them as one row group.
+    /// Sorts the buffered rows by the v2 key and writes them as one row group.
     fn flush_buffer(&mut self, key: &WindowKey) -> Result<(), SegmentError> {
         let Some(mut segment) = self.open.remove(key) else {
             return Ok(());
@@ -508,8 +514,8 @@ impl SegmentWriter {
         let mut rows = std::mem::take(&mut segment.buffer);
         self.buffered_bytes = self.buffered_bytes.saturating_sub(segment.buffered_bytes);
         segment.buffered_bytes = 0;
-        // Stable: equal times keep their arrival order.
-        rows.sort_by_key(|e| e.event_time_utc.as_ref().map_or(i64::MAX, to_nanos));
+        // Stable: equal keys keep their arrival order.
+        rows.sort_by_cached_key(schema::sort_key);
 
         let batch = schema::encode(&rows)?;
         if segment.file.is_none() {
@@ -714,6 +720,7 @@ impl SegmentWriter {
             input_ranges: ranges.into_values().collect(),
             raw_log_bytes,
             column_bytes: facts.column_bytes.clone(),
+            checkpointed: self.config.checkpointed,
         };
         let manifest_temp = self.inprogress.join(format!("{name}{MANIFEST_SUFFIX}.tmp"));
         let json = serde_json::to_vec_pretty(&manifest)
@@ -763,6 +770,30 @@ impl SegmentWriter {
             sink.published(&manifest_path, &manifest)?;
         }
         Ok(())
+    }
+
+    /// Publishes every open window now, so that all rows pushed so far are in published files.
+    ///
+    /// # Errors
+    /// Fails on I/O or verification errors.
+    pub fn checkpoint(&mut self) -> Result<(), SegmentError> {
+        let keys: Vec<WindowKey> = self.open.keys().cloned().collect();
+        for key in keys {
+            self.close_segment(&key)?;
+        }
+        Ok(())
+    }
+
+    /// Rows accepted but not yet in a published file.
+    #[must_use]
+    pub fn unpublished_rows(&self) -> u64 {
+        self.summary.rows_received - self.summary.rows_written
+    }
+
+    /// Totals so far.
+    #[must_use]
+    pub fn summary(&self) -> &WriteSummary {
+        &self.summary
     }
 
     /// Flushes and publishes everything still open.
@@ -897,6 +928,83 @@ mod tests {
             .map(|e| e.event_time_utc.expect("time").seconds)
             .collect();
         assert_eq!(times, vec![T0 + 5, T0 + 10, T0 + 20, T0 + 299]);
+        fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn rows_sort_by_nat_ip_then_port_then_time_with_the_key_in_the_footer() {
+        let dir = sandbox("nat-sort");
+        let mut w = SegmentWriter::new(SegmentConfig::new(dir.clone())).expect("writer");
+        let rows = [
+            ("203.0.113.9", 100, 1),
+            ("203.0.113.2", 900, 2),
+            ("203.0.113.2", 100, 9),
+            ("203.0.113.2", 100, 3),
+        ];
+        for (i, (ip, port, offset)) in rows.iter().enumerate() {
+            let mut e = event(i as u64, T0 + offset, T0 + 10);
+            e.public_ip = (*ip).to_owned();
+            e.public_port = Some(*port);
+            w.push(e).expect("push");
+        }
+        w.finish().expect("finish");
+
+        let manifest = list_manifests(&dir).expect("list").remove(0);
+        let facts = verify_segment(&manifest).expect("verify");
+        assert_eq!(facts.segment_format_version, SEGMENT_FORMAT_VERSION);
+        let path = manifest.with_file_name(&facts.file);
+        let got: Vec<(String, u32, i64)> = read_events(&path)
+            .expect("read")
+            .iter()
+            .map(|e| {
+                (
+                    e.public_ip.clone(),
+                    e.public_port.expect("port"),
+                    e.event_time_utc.expect("time").seconds - T0,
+                )
+            })
+            .collect();
+        let want = [
+            ("203.0.113.2", 100, 3),
+            ("203.0.113.2", 100, 9),
+            ("203.0.113.2", 900, 2),
+            ("203.0.113.9", 100, 1),
+        ]
+        .map(|(ip, port, time)| (ip.to_owned(), port, time));
+        assert_eq!(got, want);
+
+        let reader = parquet::file::reader::SerializedFileReader::new(
+            File::open(&path).expect("open"),
+        )
+        .expect("footer");
+        let metadata = parquet::file::reader::FileReader::metadata(&reader);
+        let sorting = metadata.row_group(0).sorting_columns().expect("sorting");
+        let schema = segment_schema().expect("schema");
+        let names: Vec<&str> = sorting
+            .iter()
+            .map(|c| schema.field(c.column_idx as usize).name().as_str())
+            .collect();
+        assert_eq!(names, SORT_COLUMNS);
+        fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn a_checkpoint_publishes_open_windows_and_later_rows_open_a_new_file() {
+        let dir = sandbox("checkpoint");
+        let mut config = SegmentConfig::new(dir.clone());
+        config.checkpointed = true;
+        let mut w = SegmentWriter::new(config).expect("writer");
+        w.push(event(1, T0 + 1, T0 + 2)).expect("push");
+        assert_eq!(w.unpublished_rows(), 1);
+        w.checkpoint().expect("checkpoint");
+        assert_eq!(w.unpublished_rows(), 0);
+        assert_eq!(list_manifests(&dir).expect("list").len(), 1);
+        w.push(event(2, T0 + 3, T0 + 4)).expect("push");
+        let summary = w.finish().expect("finish");
+        assert_eq!((summary.segments, summary.rows_written), (2, 2));
+        for manifest in list_manifests(&dir).expect("list") {
+            assert!(verify_segment(&manifest).expect("verify").checkpointed);
+        }
         fs::remove_dir_all(dir).expect("clean");
     }
 

@@ -1,0 +1,488 @@
+//! The consume, process, produce loop.
+//!
+//! Output records and consumer offsets commit in one Kafka transaction, so a crash either applies
+//! both or neither. After any failure the session is rebuilt and resumes at the committed offsets.
+//! `init_transactions` fences an older process with the same instance id and aborts what it left.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use common::canonical::v1::IngestEnvelope;
+use common::envelope::parse_ingest_id;
+use inventory::{InventoryHandle, PlatformSettings, ReloadOutcome};
+use kafka_io::consumer::read_ranges;
+use kafka_io::metadata::topic_ids;
+use kafka_io::{metrics_http, stream_id};
+use parser_core::ParserRegistry;
+use parser_mikrotik::MikrotikParser;
+use prost::Message as _;
+use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedProducer};
+use rdkafka::{ClientConfig, ClientContext, Message, Offset, TopicPartitionList};
+
+use crate::WorkerError;
+use crate::dedupe::SeenIds;
+use crate::metrics::Metrics;
+use crate::process::{Engine, Output, Processed, RawRecord, process};
+use crate::settings::WorkerSettings;
+
+const POLL: Duration = Duration::from_millis(50);
+const KAFKA_TIMEOUT: Duration = Duration::from_secs(30);
+const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
+const RETRY_STEP: Duration = Duration::from_millis(20);
+const SESSION_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_FETCH_BYTES: &str = "2097152";
+const QUEUED_KBYTES: &str = "16384";
+
+struct RebalanceFlag(Arc<AtomicBool>);
+
+impl ClientContext for RebalanceFlag {}
+
+impl ConsumerContext for RebalanceFlag {
+    fn post_rebalance(&self, _consumer: &BaseConsumer<Self>, _rebalance: &Rebalance<'_>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+type Worker = BaseConsumer<RebalanceFlag>;
+type TxProducer = ThreadedProducer<DefaultProducerContext>;
+
+/// Builds the parser registry.
+///
+/// # Errors
+/// Fails if a parser is registered twice.
+pub fn registry() -> Result<ParserRegistry, WorkerError> {
+    let mut registry = ParserRegistry::new();
+    registry
+        .register(Box::new(MikrotikParser))
+        .map_err(|e| WorkerError::Config(e.to_string()))?;
+    Ok(registry)
+}
+
+fn create_producer(settings: &WorkerSettings) -> Result<TxProducer, WorkerError> {
+    let k = &settings.kafka;
+    let producer: TxProducer = ClientConfig::new()
+        .set("bootstrap.servers", &k.bootstrap)
+        .set("client.id", format!("isp-worker-{}", settings.instance_id))
+        .set(
+            "transactional.id",
+            format!("isp-worker-{}", settings.instance_id),
+        )
+        .set("acks", "all")
+        .set("enable.idempotence", "true")
+        .set("compression.type", &k.compression)
+        .set("linger.ms", k.linger_ms.to_string())
+        .set("batch.size", kafka_io::settings::MAX_BATCH_BYTES.to_string())
+        .set(
+            "queue.buffering.max.messages",
+            k.queue_max_messages.to_string(),
+        )
+        .set("queue.buffering.max.kbytes", k.queue_max_kbytes.to_string())
+        .set(
+            "transaction.timeout.ms",
+            settings.transaction_timeout_ms.to_string(),
+        )
+        .set(
+            "message.timeout.ms",
+            settings.transaction_timeout_ms.to_string(),
+        )
+        .create()?;
+    producer.init_transactions(KAFKA_TIMEOUT)?;
+    Ok(producer)
+}
+
+fn create_consumer(settings: &WorkerSettings, flag: Arc<AtomicBool>) -> Result<Worker, WorkerError> {
+    let consumer: Worker = ClientConfig::new()
+        .set("bootstrap.servers", &settings.kafka.bootstrap)
+        .set("group.id", &settings.group_id)
+        .set("client.id", format!("isp-worker-{}", settings.instance_id))
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .set("auto.offset.reset", "earliest")
+        .set("isolation.level", "read_committed")
+        .set("partition.assignment.strategy", "range")
+        .set("fetch.message.max.bytes", MAX_FETCH_BYTES)
+        .set("queued.max.messages.kbytes", QUEUED_KBYTES)
+        .set("max.poll.interval.ms", "600000")
+        .create_with_context(RebalanceFlag(flag))?;
+    consumer.subscribe(&[settings.kafka.raw_topic.as_str()])?;
+    Ok(consumer)
+}
+
+/// Restores accepted ids from the records before the committed offsets.
+fn seed(
+    consumer: &Worker,
+    settings: &WorkerSettings,
+    seen: &mut SeenIds,
+    metrics: &Metrics,
+) -> Result<(), WorkerError> {
+    if settings.seed_records_per_partition <= 0 {
+        return Ok(());
+    }
+    let topic = settings.kafka.raw_topic.as_str();
+    let mut all = TopicPartitionList::new();
+    for partition in 0..settings.kafka.partitions {
+        all.add_partition(topic, partition);
+    }
+    let committed = consumer.committed_offsets(all, KAFKA_TIMEOUT)?;
+    let mut ranges = Vec::new();
+    for element in committed.elements() {
+        if let Offset::Offset(end) = element.offset() {
+            let (low, _) = consumer.fetch_watermarks(topic, element.partition(), KAFKA_TIMEOUT)?;
+            let start = low.max(end.saturating_sub(settings.seed_records_per_partition));
+            ranges.push((element.partition(), start, end));
+        }
+    }
+    let mut restored = 0u64;
+    read_ranges(&settings.kafka, topic, &ranges, |_, _, payload| {
+        if let Ok(envelope) = IngestEnvelope::decode(payload)
+            && let Some(id) = parse_ingest_id(&envelope.ingest_id)
+        {
+            seen.insert(id);
+            restored += 1;
+        }
+        Ok(())
+    })?;
+    metrics.seeded_ids.fetch_add(restored, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Reads up to one batch. A rebalance discards what was read, because those partitions may now
+/// belong to another worker. Their offsets were not committed, so nothing is lost.
+fn gather(
+    consumer: &Worker,
+    settings: &WorkerSettings,
+    flag: &AtomicBool,
+    seen: &mut SeenIds,
+    metrics: &Metrics,
+    stop: &AtomicBool,
+) -> Result<Vec<RawRecord>, WorkerError> {
+    let mut batch: Vec<RawRecord> = Vec::new();
+    let mut bytes = 0usize;
+    let mut first: Option<Instant> = None;
+    let linger = Duration::from_millis(settings.batch_linger_ms);
+    while batch.len() < settings.max_batch_records
+        && bytes < settings.max_batch_bytes
+        && !stop.load(Ordering::Relaxed)
+        && first.is_none_or(|t| t.elapsed() < linger)
+    {
+        let polled = consumer.poll(POLL);
+        if flag.swap(false, Ordering::SeqCst) {
+            batch.clear();
+            bytes = 0;
+            first = None;
+            seed(consumer, settings, seen, metrics)?;
+        }
+        let Some(result) = polled else { continue };
+        let message = match result {
+            Ok(message) => message,
+            Err(KafkaError::PartitionEOF(_)) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let payload = message.payload().unwrap_or_default().to_vec();
+        bytes += payload.len();
+        batch.push(RawRecord {
+            partition: message.partition(),
+            offset: message.offset(),
+            payload,
+            broker_time_ms: message.timestamp().to_millis(),
+        });
+        first.get_or_insert_with(Instant::now);
+    }
+    Ok(batch)
+}
+
+fn process_batch(
+    engine: &Engine<'_>,
+    streams: &BTreeMap<i32, String>,
+    batch: &[RawRecord],
+    threads: usize,
+) -> Result<Vec<Processed>, WorkerError> {
+    let chunk = batch.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = batch
+            .chunks(chunk)
+            .map(|records| {
+                scope.spawn(move || {
+                    records
+                        .iter()
+                        .map(|r| {
+                            let stream = streams.get(&r.partition).map_or("", String::as_str);
+                            process(engine, stream, r)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(batch.len());
+        for handle in handles {
+            out.extend(
+                handle
+                    .join()
+                    .map_err(|_| WorkerError::Io("a parser thread failed".to_owned()))?,
+            );
+        }
+        Ok(out)
+    })
+}
+
+fn send(
+    producer: &TxProducer,
+    topic: &str,
+    partition: i32,
+    payload: &[u8],
+) -> Result<(), WorkerError> {
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    let mut record = BaseRecord::<'_, [u8], [u8]>::to(topic)
+        .partition(partition)
+        .payload(payload);
+    loop {
+        match producer.send(record) {
+            Ok(()) => return Ok(()),
+            Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), returned)) => {
+                if Instant::now() >= deadline {
+                    return Err(WorkerError::Io(
+                        "the producer queue stayed full".to_owned(),
+                    ));
+                }
+                std::thread::sleep(RETRY_STEP);
+                record = returned;
+            }
+            Err((error, _)) => return Err(error.into()),
+        }
+    }
+}
+
+fn commit(producer: &TxProducer) -> Result<(), WorkerError> {
+    let deadline = Instant::now() + COMMIT_TIMEOUT;
+    loop {
+        match producer.commit_transaction(KAFKA_TIMEOUT) {
+            Ok(()) => return Ok(()),
+            Err(KafkaError::Transaction(e)) if e.is_retriable() && Instant::now() < deadline => {
+                eprintln!("isp-ingest-worker: commit will be retried: {e}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Totals of one committed batch, applied to the counters only after the commit.
+#[derive(Default)]
+struct BatchCounts {
+    events: u64,
+    quarantined: u64,
+    repeated: u64,
+    without_id: u64,
+    reasons: BTreeMap<i32, u64>,
+}
+
+fn write_transaction(
+    producer: &TxProducer,
+    consumer: &Worker,
+    settings: &WorkerSettings,
+    batch: &[RawRecord],
+    processed: &[Processed],
+    keep: &[bool],
+) -> Result<BatchCounts, WorkerError> {
+    let k = &settings.kafka;
+    let mut counts = BatchCounts::default();
+    producer.begin_transaction()?;
+    for (item, kept) in processed.iter().zip(keep) {
+        if item.ingest_id.is_none() {
+            counts.without_id += 1;
+        }
+        if !kept {
+            counts.repeated += 1;
+            continue;
+        }
+        // Each input partition feeds one output partition, so positions stay in order (ADR 0021).
+        let partition = item.partition.rem_euclid(k.partitions.max(1));
+        match &item.output {
+            Output::Event(payload) => {
+                send(producer, &k.normalized_topic, partition, payload)?;
+                counts.events += 1;
+            }
+            Output::Quarantine(payload, reason) => {
+                send(producer, &k.quarantine_topic, partition, payload)?;
+                counts.quarantined += 1;
+                *counts.reasons.entry(*reason).or_default() += 1;
+            }
+        }
+    }
+    let mut next: BTreeMap<i32, i64> = BTreeMap::new();
+    for record in batch {
+        let entry = next.entry(record.partition).or_default();
+        *entry = (*entry).max(record.offset + 1);
+    }
+    let mut offsets = TopicPartitionList::new();
+    for (partition, offset) in next {
+        offsets.add_partition_offset(&k.raw_topic, partition, Offset::Offset(offset))?;
+    }
+    let group = consumer
+        .group_metadata()
+        .ok_or_else(|| WorkerError::Io("the consumer has no group metadata".to_owned()))?;
+    producer.send_offsets_to_transaction(&offsets, &group, KAFKA_TIMEOUT)?;
+    commit(producer)?;
+    Ok(counts)
+}
+
+struct Shared<'a> {
+    settings: &'a WorkerSettings,
+    inventory: &'a InventoryHandle,
+    registry: &'a ParserRegistry,
+    admission: parser_core::admission::AdmissionLimits,
+    streams: &'a BTreeMap<i32, String>,
+    metrics: &'a Metrics,
+    stop: &'a AtomicBool,
+}
+
+fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
+    let settings = shared.settings;
+    let metrics = shared.metrics;
+    let producer = create_producer(settings)?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let consumer = create_consumer(settings, flag.clone())?;
+    let mut seen = SeenIds::new(settings.recent_ids);
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        let batch = gather(&consumer, settings, &flag, &mut seen, metrics, shared.stop)?;
+        if batch.is_empty() {
+            continue;
+        }
+        let snapshot = shared.inventory.snapshot();
+        let engine = Engine {
+            directory: &snapshot,
+            registry: shared.registry,
+            limits: settings.limits,
+            admission: shared.admission,
+            archive_zone: &settings.archive_zone,
+        };
+        let started = Instant::now();
+        let processed = process_batch(&engine, shared.streams, &batch, settings.threads)?;
+        let ids: Vec<Option<u128>> = processed.iter().map(|p| p.ingest_id).collect();
+        let keep = seen.select(&ids);
+        let parsed = Instant::now();
+        let counts = write_transaction(&producer, &consumer, settings, &batch, &processed, &keep)?;
+
+        // Only a committed record counts as accepted.
+        for (id, kept) in ids.iter().zip(&keep) {
+            if let (Some(id), true) = (id, kept) {
+                seen.insert(*id);
+            }
+        }
+        let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        metrics
+            .parse_micros
+            .fetch_add(micros(parsed - started), Ordering::Relaxed);
+        metrics
+            .commit_micros
+            .fetch_add(micros(parsed.elapsed()), Ordering::Relaxed);
+        metrics
+            .records
+            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        metrics.events.fetch_add(counts.events, Ordering::Relaxed);
+        metrics
+            .quarantined
+            .fetch_add(counts.quarantined, Ordering::Relaxed);
+        metrics
+            .repeated_ids
+            .fetch_add(counts.repeated, Ordering::Relaxed);
+        metrics
+            .without_id
+            .fetch_add(counts.without_id, Ordering::Relaxed);
+        for (reason, count) in counts.reasons {
+            metrics.add_reason(reason, count);
+        }
+        metrics.batches.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .forgotten_ids
+            .store(seen.forgotten(), Ordering::Relaxed);
+    }
+    consumer.unsubscribe();
+    Ok(())
+}
+
+/// Runs until `stop` is set. Broker failures are retried from the committed offsets.
+///
+/// # Errors
+/// Fails on invalid configuration.
+pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<(), WorkerError> {
+    let settings = WorkerSettings::load(config)?;
+    let platform =
+        PlatformSettings::load(config).map_err(|e| WorkerError::Config(e.to_string()))?;
+    let admission = platform.admission;
+    let handle = Arc::new(
+        InventoryHandle::open(inventory, platform)
+            .map_err(|e| WorkerError::Config(e.to_string()))?,
+    );
+    let registry = registry()?;
+    let metrics = Arc::new(Metrics::default());
+    let shared_metrics = metrics.clone();
+    metrics_http::serve(settings.metrics_listen, move || shared_metrics.render())?;
+
+    let reload = handle.clone();
+    let every = Duration::from_secs(settings.inventory_reload_seconds.max(1));
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(every);
+            match reload.reload() {
+                Ok(ReloadOutcome::Unchanged) => {}
+                Ok(_) => eprintln!("isp-ingest-worker: inventory reloaded"),
+                Err(error) => eprintln!("isp-ingest-worker: inventory reload refused: {error}"),
+            }
+        }
+    });
+
+    let mut streams: Option<BTreeMap<i32, String>> = None;
+    while !stop.load(Ordering::Relaxed) {
+        if streams.is_none() {
+            match topic_ids(&settings.kafka.bootstrap, &[settings.kafka.raw_topic.clone()]) {
+                Ok(ids) => {
+                    let id = ids.get(&settings.kafka.raw_topic).ok_or_else(|| {
+                        WorkerError::Config(format!(
+                            "topic {} does not exist",
+                            settings.kafka.raw_topic
+                        ))
+                    })?;
+                    streams = Some(
+                        (0..settings.kafka.partitions)
+                            .map(|p| (p, stream_id(&settings.kafka.raw_topic, id, p)))
+                            .collect(),
+                    );
+                }
+                Err(error) => {
+                    eprintln!("isp-ingest-worker: waiting for Kafka: {error}");
+                    std::thread::sleep(SESSION_BACKOFF);
+                    continue;
+                }
+            }
+        }
+        let Some(stream_names) = streams.as_ref() else {
+            continue;
+        };
+        let shared = Shared {
+            settings: &settings,
+            inventory: &handle,
+            registry: &registry,
+            admission,
+            streams: stream_names,
+            metrics: &metrics,
+            stop,
+        };
+        match session(&shared) {
+            Ok(()) => {}
+            Err(WorkerError::Config(message)) => return Err(WorkerError::Config(message)),
+            Err(error) => {
+                metrics.session_failures.fetch_add(1, Ordering::Relaxed);
+                eprintln!("isp-ingest-worker: replaying from committed offsets after: {error}");
+                std::thread::sleep(SESSION_BACKOFF);
+            }
+        }
+    }
+    Ok(())
+}

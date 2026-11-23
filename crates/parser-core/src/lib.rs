@@ -307,6 +307,26 @@ fn quarantine_with_length(
     }))
 }
 
+/// Quarantines a record whose transport envelope is unusable. `raw` holds the original line when
+/// the envelope could still be decoded, otherwise the record's bytes. Nothing about the sender is
+/// trusted, so the record has no tenant or device.
+#[must_use]
+pub fn quarantine_invalid_envelope(
+    raw: &[u8],
+    raw_length: u64,
+    ingest: &IngestContext<'_>,
+    limits: &ParserLimits,
+    detail: &str,
+) -> ParseOutcome {
+    let owner = Owner {
+        tenant_id: "",
+        vendor: Vendor::Unspecified,
+        device: None,
+    };
+    let rejection = Rejection::new(QuarantineReason::InvalidEnvelope, detail);
+    quarantine_with_length(raw, raw_length, ingest, limits, owner, rejection)
+}
+
 /// Quarantines a record too large to hold in memory. `prefix` is its start and `total_len` its
 /// full size. A reader uses this so that one huge line cannot exhaust memory.
 #[must_use]

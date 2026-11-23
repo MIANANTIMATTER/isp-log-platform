@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod checkpoint;
 pub mod cli;
 pub mod config;
 pub mod inventory_sync;
@@ -17,6 +18,7 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 
+pub use checkpoint::{CommitOutcome, PartitionProgress, commit_checkpoint, load_progress};
 pub use config::CatalogConfig;
 pub use inventory_sync::{SyncReport, sync_inventory};
 pub use migrate::{MigrationReport, migrate};
