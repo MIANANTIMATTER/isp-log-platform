@@ -80,7 +80,7 @@ try:
     print(text)
     print("--- vector log warnings")
     c = e.UnixConnection(30)
-    c.request("GET", "/v1.44/containers/isp-e2e-vector/logs?stdout=1&stderr=1&tail=400")
+    c.request("GET", f"/v1.44/containers/{s.vector}/logs?stdout=1&stderr=1&tail=400")
     lines = [re.sub(r"^\S+\s+", "", l)[:170] for l in e.demux(c.getresponse()).splitlines() if " WARN " in l or " ERROR " in l]
     c.close()
     for line in sorted(set(lines))[:8]:

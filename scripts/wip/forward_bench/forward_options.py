@@ -82,10 +82,12 @@ MEMORY_BUFFER = '''    buffer:
 OPTIONS = {
     "omfwd_socket_disk": (OMFWD, "socket", "disk"),
     "omfwd_socket_memory": (OMFWD, "socket", "memory"),
+    "omhttp_rust_receiver": (None, "http", "memory"),
     "omhttp_acks_memory": (OMHTTP, "http", "memory"),
     "omhttp_acks_disk": (OMHTTP, "http", "disk"),
     "omkafka_direct": (OMKAFKA, "socket", "memory"),
     "omrelp_relay_hop": (OMRELP, "socket", "memory"),
+    "omrelp_relay_async": (OMRELP, "socket", "memory"),
     "http_nometrics": (OMHTTP, "http", "memory", "nometrics"),
     "http_nometrics_noenrich": (OMHTTP, "http", "memory", "nometrics,noenrich"),
     "http_nometrics_noenrich_json": (OMHTTP, "http", "memory", "nometrics,noenrich,json"),
@@ -207,22 +209,23 @@ class Run:
         forward, source, buffer, *mods = OPTIONS[name]
         original = workspace.write_rsyslog
 
-        def write(reduction, queue=None):
-            original(reduction, queue)
+        def write(reduction, queue=None, forward=True):
+            original(reduction, queue, forward)
             path = workspace.cfg / "rsyslog.d/90-forward-isp-platform.conf"
-            path.write_text(IMPSTATS + TPL + forward)
+            if forward is not None:
+                path.write_text(IMPSTATS + TPL + forward)
             os.chmod(path, 0o644)
 
         workspace.write_rsyslog = write
         (workspace.cfg / "vector.yaml").write_text(vector_yaml(base_vector, source, buffer, mods[0] if mods else ""))
-        (workspace.cfg / "relay.conf").write_text(RELAY)
+        (workspace.cfg / "relay.conf").write_text(RELAY if name == "omrelp_relay_hop" else RELAY.replace('main_queue(queue.type="Direct")\n', ""))
         os.chmod(workspace.cfg / "vector.yaml", 0o644)
         os.chmod(workspace.cfg / "relay.conf", 0o644)
         try:
-            self.stack = e.Stack(workspace, kafka_persistent=persistent)
+            self.stack = e.Stack(workspace, kafka_persistent=persistent, receiver="rust" if name == "omhttp_rust_receiver" else "vector")
         finally:
             workspace.write_rsyslog = original
-        if name == "omrelp_relay_hop":
+        if name.startswith("omrelp"):
             self.start_relay()
 
     def start_relay(self):
@@ -232,14 +235,14 @@ class Run:
         s = self.stack
         if "blackhole" in self.name:
             return s.delivered()
-        if self.name == "omrelp_relay_hop":
+        if self.name.startswith("omrelp"):
             return int(e.shell(s.collector, "cat /var/lib/rsyslog/relay/out.log 2>/dev/null | wc -l")[1].strip() or 0)
         code, out = e.execute(s.kafka, ["/opt/kafka/bin/kafka-get-offsets.sh", "--bootstrap-server", e.KAFKA_LOCAL, "--topic", "raw.syslog"], check=False)
         return sum(int(x.rsplit(":", 1)[1]) for x in out.splitlines() if x.startswith("raw.syslog:")) if code == 0 else -1
 
     def kill_receiver(self):
         s = self.stack
-        if self.name == "omrelp_relay_hop":
+        if self.name.startswith("omrelp"):
             e.shell(s.collector, "kill -9 $(cat /run/relay.pid)", check=False)
             e.shell(s.collector, "rm -f /run/relay.pid")
         elif self.name == "omkafka_direct":
@@ -249,7 +252,7 @@ class Run:
 
     def restart_receiver(self):
         s = self.stack
-        if self.name == "omrelp_relay_hop":
+        if self.name.startswith("omrelp"):
             self.start_relay()
         elif self.name == "omkafka_direct":
             e.start(s.kafka)
@@ -259,7 +262,7 @@ class Run:
 
     def compare(self):
         s = self.stack
-        if self.name in ("omkafka_direct", "omrelp_relay_hop"):
+        if self.name == "omkafka_direct" or self.name.startswith("omrelp"):
             _, archive = e.shell(s.collector, "find /archive -name '*.log' -exec cat {} +")
             if self.name == "omkafka_direct":
                 _, got = e.execute(s.kafka, ["/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", e.KAFKA_LOCAL,

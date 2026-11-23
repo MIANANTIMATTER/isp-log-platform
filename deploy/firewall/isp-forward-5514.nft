@@ -1,6 +1,6 @@
 #!/usr/sbin/nft -f
 # Port 5514 may only be reached from this host, by the rsyslog service account (ADR 0010, T27).
-# Vector cannot trust a loopback peer address, so the kernel enforces who may connect.
+# isp-forward cannot trust a loopback peer address, so the kernel enforces who may connect.
 #
 # NOT applied by anything in this repository. See docs/runbooks/rsyslog-forward.md.
 #

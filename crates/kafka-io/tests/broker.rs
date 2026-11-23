@@ -123,6 +123,7 @@ fn envelope(raw: &[u8], device: &str) -> Vec<u8> {
             tenant_id: "tenant-example".to_owned(),
             raw_payload: raw.to_vec(),
             raw_length: raw.len() as u64,
+            ingest_id: String::new(),
         },
         8192,
     )

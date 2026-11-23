@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::canonical::v1::IngestEnvelope;
-use common::envelope::{ENVELOPE_VERSION, decode_envelope, encode_envelope};
+use common::envelope::{ENVELOPE_VERSION, decode_envelope, encode_envelope, format_ingest_id};
 use inventory::{PlatformSettings, Snapshot, load_inventory};
 use isp_parse::input::{
-    LineReader, archive_path, collect_files, minute_receive_time, open_read_only,
+    LineInfo, LineReader, archive_path, collect_files, minute_receive_time, open_read_only,
 };
 use isp_parse::inventory::ARCHIVE_SOURCE;
 use jiff::tz::TimeZone;
@@ -89,7 +89,7 @@ fn receive_time(path: &Path, zone: &TimeZone) -> Result<Timestamp, KafkaIoError>
 pub(crate) fn visit_lines(
     inputs: &[PathBuf],
     keep: usize,
-    mut visit: impl FnMut(&Path, &[u8], u64) -> Result<(), KafkaIoError>,
+    mut visit: impl FnMut(&Path, &[u8], LineInfo) -> Result<(), KafkaIoError>,
 ) -> Result<(), KafkaIoError> {
     let files = collect_files(inputs).map_err(|e| KafkaIoError::Io(e.to_string()))?;
     for path in &files {
@@ -100,10 +100,20 @@ pub(crate) fn visit_lines(
             .len();
         let mut reader = LineReader::new(&file, length, keep);
         while let Some(info) = reader.next_line().map_err(|e| io("cannot read", path, e))? {
-            visit(path, reader.line(), info.total_len)?;
+            visit(path, reader.line(), info)?;
         }
     }
     Ok(())
+}
+
+/// The ingest id of an archive line. It depends only on the line's position, so replaying the same
+/// file again produces the same ids, and identical lines at different positions stay distinct.
+#[must_use]
+pub fn archive_ingest_id(minute_seconds: i64, offset: u64) -> String {
+    let digest = Sha256::digest(format!("archive:{minute_seconds}:{offset}"));
+    let mut head = [0u8; 16];
+    head.copy_from_slice(&digest[..16]);
+    format_ingest_id(u128::from_be_bytes(head))
 }
 
 /// Sends every line of `inputs` to the raw topic and waits for all acknowledgements.
@@ -136,7 +146,7 @@ pub fn replay(
         (Fingerprint::default(), 0u64, 0u64, 0u64);
     let mut current: Option<(PathBuf, Timestamp)> = None;
     let limit = settings.max_message_bytes;
-    visit_lines(inputs, limit, |path, line, total| {
+    visit_lines(inputs, limit, |path, line, info| {
         if current.as_ref().is_none_or(|(p, _)| p != path) {
             current = Some((path.to_owned(), receive_time(path, &zone)?));
         }
@@ -170,7 +180,8 @@ pub fn replay(
             device_id: device_id.to_owned(),
             tenant_id: tenant_id.to_owned(),
             raw_payload: line.to_vec(),
-            raw_length: total,
+            raw_length: info.total_len,
+            ingest_id: archive_ingest_id(receive.map_or(0, |t| t.seconds), info.offset),
         };
         let payload =
             encode_envelope(&envelope, limit).map_err(|e| KafkaIoError::Delivery(e.to_string()))?;
@@ -243,6 +254,15 @@ pub fn verify(settings: &KafkaSettings, inputs: &[PathBuf]) -> Result<VerifyRepo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_ids_depend_only_on_position() {
+        let id = archive_ingest_id(1_795_029_600, 0);
+        assert!(common::envelope::parse_ingest_id(&id).is_some());
+        assert_eq!(id, archive_ingest_id(1_795_029_600, 0));
+        assert_ne!(id, archive_ingest_id(1_795_029_600, 1));
+        assert_ne!(id, archive_ingest_id(1_795_029_660, 0));
+    }
 
     #[test]
     fn the_fingerprint_ignores_order_and_counts_duplicates() {

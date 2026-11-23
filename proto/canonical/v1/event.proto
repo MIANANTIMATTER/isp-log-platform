@@ -225,6 +225,10 @@ message IngestEnvelope {
   bytes raw_payload = 7;
   // Length of the original line. Larger than raw_payload if the collector truncated it.
   uint64 raw_length = 8;
+  // Identity of this one receipt: 32 lowercase hex digits, assigned before the first retry
+  // boundary (ADR 0020). A retried copy has the same id. Two identical lines have different ids.
+  // Empty only on records written before this field existed.
+  string ingest_id = 9;
 }
 
 // Position of a record in its ingest stream.

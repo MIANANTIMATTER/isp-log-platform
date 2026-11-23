@@ -64,6 +64,15 @@ impl Snapshot {
         &self.inventory
     }
 
+    /// The only device behind this sender address, if there is exactly one.
+    #[must_use]
+    pub fn sole_device_for_source(&self, address: &str) -> Option<&Device> {
+        match self.sources.get(address)?.devices.as_slice() {
+            [index] => self.inventory.devices.get(*index),
+            _ => None,
+        }
+    }
+
     /// The device that reports this router name, if any.
     #[must_use]
     pub fn device_by_name(&self, name: &str) -> Option<&Device> {

@@ -22,7 +22,7 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 
 # Static build for the Rocky Linux 9 server.
 STATIC_TARGET := x86_64-unknown-linux-musl
-STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay
+STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay target/$(STATIC_TARGET)/release/isp-forward
 
 # Development services (ADR 0015). The password is generated into a git-ignored file.
 DEV_COMPOSE := docker compose -f deploy/dev/compose.yaml
@@ -79,7 +79,7 @@ bench: ## Measure parser throughput (lines per second on one core)
 build-static: ## Build the static platform binaries for Rocky Linux 9 (needs musl-tools)
 	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
 	@CC=musl-gcc HOST_CC=gcc CC_x86_64_unknown_linux_gnu=gcc CC_x86_64_unknown_linux_musl=musl-gcc \
-		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool
+		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver
 	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
 	@echo "==> static binaries:"
 	@sha256sum $(STATIC_BINS)

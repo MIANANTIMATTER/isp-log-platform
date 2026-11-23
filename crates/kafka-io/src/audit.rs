@@ -1,12 +1,15 @@
-//! Classifies everything in `raw.syslog`, so an end-to-end test can account for every record.
+//! Classifies everything in `raw.syslog` and reconciles it against the archive and rsyslog's
+//! counters, so every line is accounted for.
 //!
-//! This reads only. It reports the outcome the worker (Step 1.9) must reach for each record, using
-//! the inventory rather than the identity in the envelope, which is routing only (ADR 0019).
+//! This reads only. A record whose ingest id was already seen is a transport retry: it is counted
+//! and left out of the comparison. Content is never used to decide that two records are the same.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use common::envelope::decode_envelope;
+use common::envelope::{decode_envelope, parse_ingest_id};
 use inventory::{PlatformSettings, Snapshot, load_inventory};
 use parser_core::admission::AdmissionLimits;
 use parser_core::envelope::parse_header;
@@ -19,25 +22,42 @@ use crate::settings::KafkaSettings;
 
 /// Distinct source addresses reported one by one. The rest are counted together.
 pub const MAX_REPORTED_SOURCES: usize = 4096;
-/// Most lines an audit will compare, to bound its memory.
+/// Most lines or ingest ids an audit will hold, to bound its memory.
 pub const MAX_COMPARE_LINES: u64 = 10_000_000;
+/// Largest rsyslog statistics file read.
+pub const MAX_STATS_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest missing runs reported.
 const REPORTED_RUNS: usize = 12;
 const REPEAT_MARKER: &[u8] = b"message repeated ";
 const REPEAT_TAIL: &[u8] = b" times: [";
 /// Longest repeat count accepted, in digits.
 const MAX_REPEAT_DIGITS: usize = 9;
+/// Queues that belong to the forward.
+const FORWARD_QUEUE_PREFIX: &str = "isp_forward";
+
+/// What rsyslog reports about the forward's queues.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RsyslogCounts {
+    /// Lines the forward discarded, across restarts.
+    pub discarded: u64,
+    /// Lines still queued.
+    pub queued: u64,
+}
 
 /// What the topic holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditReport {
-    /// All records.
+    /// All records, retried copies included.
     pub records: u64,
     /// Records that are not valid envelopes (`INVALID_ENVELOPE`).
     pub invalid_envelope: u64,
-    /// Valid records from an address in the inventory.
+    /// Valid records with no ingest id.
+    pub records_without_id: u64,
+    /// Records whose ingest id was already seen: transport retries.
+    pub retry_copies: u64,
+    /// Unique valid records from an address in the inventory.
     pub known_sender: u64,
-    /// Valid records from an address outside the inventory (`UNKNOWN_DEVICE`).
+    /// Unique valid records from an address outside the inventory (`UNKNOWN_DEVICE`).
     pub unknown_sender: u64,
     /// Known sender whose envelope claims a different device.
     pub envelope_identity_mismatch: u64,
@@ -47,33 +67,58 @@ pub struct AuditReport {
     pub repeat_lines: u64,
     /// The sum of N over those lines.
     pub repeat_events: u64,
-    /// Events the valid lines stand for: one for an ordinary line, N for a repeat line.
+    /// Events the unique lines stand for: one for an ordinary line, N for a repeat line.
     pub expanded_events: u64,
-    /// Fingerprint of the valid records' raw lines.
+    /// Fingerprint of the unique records' raw lines.
     pub fingerprint: Fingerprint,
-    /// Valid records per source address.
+    /// Unique valid records per source address.
     pub per_source: BTreeMap<String, u64>,
-    /// Valid records from sources beyond the reporting limit.
+    /// Unique valid records from sources beyond the reporting limit.
     pub other_sources: u64,
     /// Lines in the compared files.
     pub compared_file_lines: u64,
     /// Lines in the files that are not in the topic. Identical lines are counted one by one.
     pub missing_lines: u64,
-    /// Lines in the topic that are not in the files, or are there more times.
+    /// Unique records that are not in the files, or are there more times.
     pub extra_lines: u64,
     /// Separate runs of consecutive missing lines, in file order.
     pub missing_runs: u64,
     /// The longest runs as `[first line index, length]`. Positions only, never log content.
     pub largest_missing_runs: Vec<(u64, u64)>,
+    /// rsyslog's counters, if a statistics file was given.
+    pub rsyslog: Option<RsyslogCounts>,
 }
 
 impl AuditReport {
+    /// Missing lines that neither a discard counter nor a queue explains. Negative means rsyslog
+    /// counted more discards than lines are missing. Zero is the only reconciled value.
+    #[must_use]
+    pub fn unexplained_lines(&self) -> Option<i128> {
+        self.rsyslog.map(|counts| {
+            i128::from(self.missing_lines)
+                - i128::from(counts.discarded)
+                - i128::from(counts.queued)
+        })
+    }
+
+    /// True if every archived line is in Kafka, counted as discarded, or still queued.
+    #[must_use]
+    pub fn is_reconciled(&self) -> bool {
+        self.unexplained_lines() == Some(0) && self.extra_lines == 0
+    }
+
     /// The report as one JSON object.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        let unexplained = self
+            .unexplained_lines()
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
         serde_json::json!({
             "records": self.records,
             "invalid_envelope": self.invalid_envelope,
+            "records_without_id": self.records_without_id,
+            "retry_copies": self.retry_copies,
+            "unique_lines": self.fingerprint.lines,
             "known_sender": self.known_sender,
             "unknown_sender": self.unknown_sender,
             "envelope_identity_mismatch": self.envelope_identity_mismatch,
@@ -81,7 +126,6 @@ impl AuditReport {
             "repeat_lines": self.repeat_lines,
             "repeat_events": self.repeat_events,
             "expanded_events": self.expanded_events,
-            "valid_lines": self.fingerprint.lines,
             "valid_bytes": self.fingerprint.bytes,
             "fingerprint": format!("{:032x}", self.fingerprint.sum),
             "per_source": self.per_source,
@@ -91,6 +135,10 @@ impl AuditReport {
             "extra_lines": self.extra_lines,
             "missing_runs": self.missing_runs,
             "largest_missing_runs": self.largest_missing_runs,
+            "rsyslog_discarded": self.rsyslog.map(|c| c.discarded),
+            "rsyslog_queued": self.rsyslog.map(|c| c.queued),
+            "unexplained_lines": unexplained,
+            "reconciled": self.is_reconciled(),
         })
     }
 }
@@ -129,15 +177,80 @@ fn header_tag(line: &[u8]) -> Option<&str> {
     parse_header(text).map(|h| h.tag)
 }
 
-/// Reads the whole raw topic and classifies each record. With `inputs`, also finds exactly which
-/// lines differ from those files, counting identical lines one by one.
+#[derive(Default)]
+struct QueueTotal {
+    last_discarded: u64,
+    carried: u64,
+    size: u64,
+}
+
+/// Adds one impstats line. A counter that goes down means rsyslog restarted, so the previous total
+/// is carried forward and no discard is forgotten.
+fn add_stats_line(line: &str, queues: &mut HashMap<String, QueueTotal>) {
+    let Some(at) = line.find('{') else {
+        return;
+    };
+    let Ok(item) = serde_json::from_str::<serde_json::Value>(&line[at..]) else {
+        return;
+    };
+    let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if item.get("origin").and_then(serde_json::Value::as_str) != Some("core.queue")
+        || !name.starts_with(FORWARD_QUEUE_PREFIX)
+    {
+        return;
+    }
+    let number = |key: &str| {
+        item.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let discarded = number("discarded.full") + number("discarded.nf");
+    let queue = queues.entry(name.to_owned()).or_default();
+    if discarded < queue.last_discarded {
+        queue.carried += queue.last_discarded;
+    }
+    queue.last_discarded = discarded;
+    queue.size = number("size");
+}
+
+/// Reads the forward's discards and queue sizes from an impstats file.
 ///
 /// # Errors
-/// Fails if the inventory, files or topic cannot be read, or the files exceed the compare limit.
+/// Fails if the file is unreadable or above the size limit.
+pub fn read_rsyslog_counts(path: &Path) -> Result<RsyslogCounts, KafkaIoError> {
+    let failed = |e: std::io::Error| KafkaIoError::Io(format!("{}: {e}", path.display()));
+    let file = File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.len() > MAX_STATS_BYTES {
+        return Err(KafkaIoError::Usage(format!(
+            "{} is above the {MAX_STATS_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let mut queues: HashMap<String, QueueTotal> = HashMap::new();
+    for line in BufReader::new(file).lines() {
+        add_stats_line(&line.map_err(failed)?, &mut queues);
+    }
+    Ok(queues
+        .values()
+        .fold(RsyslogCounts::default(), |total, queue| RsyslogCounts {
+            discarded: total.discarded + queue.carried + queue.last_discarded,
+            queued: total.queued + queue.size,
+        }))
+}
+
+/// Reads the whole raw topic and classifies each record. With `inputs`, also finds exactly which
+/// lines differ from those files, counting identical lines one by one. With `rsyslog_stats`, also
+/// reconciles the difference against rsyslog's counters.
+///
+/// # Errors
+/// Fails if a file or the topic cannot be read, or the data exceeds the audit's memory limit.
 pub fn audit(
     settings: &KafkaSettings,
     inventory_path: &Path,
     inputs: &[PathBuf],
+    rsyslog_stats: Option<&Path>,
 ) -> Result<AuditReport, KafkaIoError> {
     let inventory = load_inventory(
         inventory_path,
@@ -150,11 +263,14 @@ pub fn audit(
             by_source
                 .entry(address.clone())
                 .or_default()
-                .push(device.context.device_id.to_string());
+                .push(device.context.device_id.clone());
         }
     }
     let snapshot = Snapshot::new(inventory);
     let mut report = AuditReport::default();
+    if let Some(path) = rsyslog_stats {
+        report.rsyslog = Some(read_rsyslog_counts(path)?);
+    }
     let mut balance: HashMap<u128, i64> = HashMap::new();
     if !inputs.is_empty() {
         visit_lines(inputs, settings.max_message_bytes, |_, line, _| {
@@ -168,12 +284,27 @@ pub fn audit(
             Ok(())
         })?;
     }
+    let mut seen_ids: HashSet<u128> = HashSet::new();
     read_topic(settings, &settings.raw_topic, |_, _, payload| {
         report.records += 1;
         let Ok(envelope) = decode_envelope(payload, settings.max_message_bytes) else {
             report.invalid_envelope += 1;
             return Ok(());
         };
+        match parse_ingest_id(&envelope.ingest_id) {
+            Some(id) => {
+                if !seen_ids.insert(id) {
+                    report.retry_copies += 1;
+                    return Ok(());
+                }
+                if seen_ids.len() as u64 > MAX_COMPARE_LINES {
+                    return Err(KafkaIoError::Usage(format!(
+                        "audit holds at most {MAX_COMPARE_LINES} ingest ids"
+                    )));
+                }
+            }
+            None => report.records_without_id += 1,
+        }
         let line = &envelope.raw_payload;
         report.fingerprint.add(line);
         if !inputs.is_empty() {
@@ -203,7 +334,7 @@ pub fn audit(
                     report.envelope_identity_mismatch += 1;
                 }
                 let named = header_tag(line).and_then(|tag| snapshot.device_by_name(tag));
-                if named.is_some_and(|d| !devices.contains(&d.context.device_id.to_string())) {
+                if named.is_some_and(|d| !devices.contains(&d.context.device_id)) {
                     report.reported_name_mismatch += 1;
                 }
             }
@@ -218,7 +349,7 @@ pub fn audit(
         }
     }
     if report.missing_lines > 0 {
-        locate_missing(settings, inputs, &mut balance, &mut report)?;
+        locate_missing(settings, inputs, &balance, &mut report)?;
     }
     Ok(report)
 }
@@ -228,12 +359,24 @@ pub fn audit(
 fn locate_missing(
     settings: &KafkaSettings,
     inputs: &[PathBuf],
-    balance: &mut HashMap<u128, i64>,
+    balance: &HashMap<u128, i64>,
     report: &mut AuditReport,
 ) -> Result<(), KafkaIoError> {
-    let total = report.compared_file_lines;
-    let mut seen: HashMap<u128, i64> = HashMap::new();
-    let (mut index, mut run_start, mut run_length) = (0u64, 0u64, 0u64);
+    let mut remaining: HashMap<u128, i64> = balance
+        .iter()
+        .filter(|(_, difference)| **difference > 0)
+        .map(|(hash, difference)| (*hash, *difference))
+        .collect();
+    let mut copies: HashMap<u128, i64> = HashMap::with_capacity(remaining.len());
+    visit_lines(inputs, settings.max_message_bytes, |_, line, _| {
+        let hash = line_hash(line);
+        if remaining.contains_key(&hash) {
+            *copies.entry(hash).or_insert(0) += 1;
+        }
+        Ok(())
+    })?;
+    let mut seen: HashMap<u128, i64> = HashMap::with_capacity(remaining.len());
+    let (mut index, mut run_start, mut run_length, mut count) = (0u64, 0u64, 0u64, 0u64);
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut finish = |start: u64, length: u64, count: &mut u64| {
         *count += 1;
@@ -243,27 +386,13 @@ fn locate_missing(
             runs.truncate(REPORTED_RUNS);
         }
     };
-    let mut remaining: HashMap<u128, i64> = balance
-        .iter()
-        .filter(|(_, difference)| **difference > 0)
-        .map(|(hash, difference)| (*hash, *difference))
-        .collect();
-    let mut occurrences: HashMap<u128, i64> = HashMap::with_capacity(remaining.len());
-    visit_lines(inputs, settings.max_message_bytes, |_, line, _| {
-        let hash = line_hash(line);
-        if remaining.contains_key(&hash) {
-            *occurrences.entry(hash).or_insert(0) += 1;
-        }
-        Ok(())
-    })?;
     visit_lines(inputs, settings.max_message_bytes, |_, line, _| {
         let hash = line_hash(line);
         let mut missing = false;
-        if let (Some(left), Some(total_copies)) = (remaining.get_mut(&hash), occurrences.get(&hash))
-        {
+        if let (Some(left), Some(total)) = (remaining.get_mut(&hash), copies.get(&hash)) {
             let position = seen.entry(hash).or_insert(0);
             *position += 1;
-            if *left > 0 && *position > total_copies - *left {
+            if *left > 0 && *position > total - *left {
                 *left -= 1;
                 missing = true;
             }
@@ -274,23 +403,24 @@ fn locate_missing(
             }
             run_length += 1;
         } else if run_length > 0 {
-            finish(run_start, run_length, &mut report.missing_runs);
+            finish(run_start, run_length, &mut count);
             run_length = 0;
         }
         index += 1;
         Ok(())
     })?;
     if run_length > 0 {
-        finish(run_start, run_length, &mut report.missing_runs);
+        finish(run_start, run_length, &mut count);
     }
     runs.sort_by_key(|run| std::cmp::Reverse(run.1));
     runs.truncate(REPORTED_RUNS);
+    report.missing_runs = count;
     report.largest_missing_runs = runs;
-    debug_assert_eq!(index, total);
     Ok(())
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -324,5 +454,79 @@ mod tests {
             header_tag(b"Nov  1 00:00:00 relay EXAMPLE-R1: text \xff tail"),
             Some("EXAMPLE-R1")
         );
+    }
+
+    fn stats(lines: &[&str]) -> RsyslogCounts {
+        let mut queues = HashMap::new();
+        for line in lines {
+            add_stats_line(line, &mut queues);
+        }
+        queues
+            .values()
+            .fold(RsyslogCounts::default(), |t, q| RsyslogCounts {
+                discarded: t.discarded + q.carried + q.last_discarded,
+                queued: t.queued + q.size,
+            })
+    }
+
+    #[test]
+    fn stats_use_the_latest_value_of_forward_queues_only() {
+        let counts = stats(&[
+            r#"2026-11-23 x: {"name":"isp_forward queue","origin":"core.queue","size":5,"discarded.full":2,"discarded.nf":1}"#,
+            r#"2026-11-23 x: {"name":"isp_forward queue","origin":"core.queue","size":3,"discarded.full":7,"discarded.nf":1}"#,
+            r#"2026-11-23 x: {"name":"isp_forward queue[DA]","origin":"core.queue","size":4,"discarded.full":1,"discarded.nf":0}"#,
+            r#"2026-11-23 x: {"name":"main Q","origin":"core.queue","size":99,"discarded.full":99,"discarded.nf":0}"#,
+            r#"2026-11-23 x: {"name":"isp_forward","origin":"core.action","processed":9}"#,
+            "not json",
+        ]);
+        assert_eq!(
+            counts,
+            RsyslogCounts {
+                discarded: 9,
+                queued: 7
+            }
+        );
+    }
+
+    #[test]
+    fn a_restart_does_not_forget_discards() {
+        let counts = stats(&[
+            r#"{"name":"isp_forward queue","origin":"core.queue","size":0,"discarded.full":10,"discarded.nf":0}"#,
+            r#"{"name":"isp_forward queue","origin":"core.queue","size":0,"discarded.full":2,"discarded.nf":0}"#,
+            r#"{"name":"isp_forward queue","origin":"core.queue","size":1,"discarded.full":3,"discarded.nf":0}"#,
+        ]);
+        assert_eq!(
+            counts,
+            RsyslogCounts {
+                discarded: 13,
+                queued: 1
+            }
+        );
+    }
+
+    #[test]
+    fn reconciliation_is_exact() {
+        let mut report = AuditReport {
+            missing_lines: 10,
+            rsyslog: Some(RsyslogCounts {
+                discarded: 7,
+                queued: 3,
+            }),
+            ..AuditReport::default()
+        };
+        assert_eq!(report.unexplained_lines(), Some(0));
+        assert!(report.is_reconciled());
+        report.missing_lines = 11;
+        assert_eq!(report.unexplained_lines(), Some(1));
+        assert!(!report.is_reconciled());
+        report.missing_lines = 9;
+        assert_eq!(report.unexplained_lines(), Some(-1));
+        assert!(!report.is_reconciled());
+        report.missing_lines = 10;
+        report.extra_lines = 1;
+        assert!(!report.is_reconciled());
+        report.extra_lines = 0;
+        report.rsyslog = None;
+        assert!(!report.is_reconciled());
     }
 }

@@ -20,6 +20,28 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn read_topic(
     settings: &KafkaSettings,
     topic: &str,
+    visit: impl FnMut(i32, i64, &[u8]) -> Result<(), KafkaIoError>,
+) -> Result<u64, KafkaIoError> {
+    read_range(settings, topic, None, visit)
+}
+
+/// Calls `visit` for at most the last `per_partition` records of each partition.
+///
+/// # Errors
+/// Fails on a broker error, a stall, or an error from `visit`.
+pub fn read_topic_tail(
+    settings: &KafkaSettings,
+    topic: &str,
+    per_partition: i64,
+    visit: impl FnMut(i32, i64, &[u8]) -> Result<(), KafkaIoError>,
+) -> Result<u64, KafkaIoError> {
+    read_range(settings, topic, Some(per_partition.max(0)), visit)
+}
+
+fn read_range(
+    settings: &KafkaSettings,
+    topic: &str,
+    tail: Option<i64>,
     mut visit: impl FnMut(i32, i64, &[u8]) -> Result<(), KafkaIoError>,
 ) -> Result<u64, KafkaIoError> {
     let consumer: BaseConsumer = ClientConfig::new()
@@ -50,10 +72,11 @@ pub fn read_topic(
     let mut expected = 0u64;
     for partition in partitions {
         let (low, high) = consumer.fetch_watermarks(topic, partition, METADATA_TIMEOUT)?;
-        if high > low {
-            assignment.add_partition_offset(topic, partition, Offset::Offset(low))?;
+        let start = tail.map_or(low, |count| low.max(high.saturating_sub(count)));
+        if high > start {
+            assignment.add_partition_offset(topic, partition, Offset::Offset(start))?;
             pending.push((partition, high));
-            expected += u64::try_from(high - low).unwrap_or(0);
+            expected += u64::try_from(high - start).unwrap_or(0);
         }
     }
     if pending.is_empty() {

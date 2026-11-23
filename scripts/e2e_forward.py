@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test of the forward path: sender -> rsyslog -> Vector -> Kafka (ADR 0020).
+"""End-to-end test of the forward path: sender -> rsyslog -> isp-forward -> Kafka (ADR 0020).
 
 Runs in throwaway containers on an internal Docker network with no route out. It uses only the
 Python standard library and talks to the Docker Engine API on its Unix socket.
@@ -10,6 +10,7 @@ only, never log content.
 """
 
 import argparse
+import base64
 import http.client
 import json
 import os
@@ -34,13 +35,16 @@ PACKAGES = [
     "rsyslog-8.2604.0-4.el9_9.1",
     "nftables-1.0.9-9.el9_8",
     "firewalld-1.3.4-20.el9_8",
-    "iproute",
-    "procps-ng",
-    "checkpolicy",
-    "policycoreutils",
+    "iproute-6.17.0-3.el9",
+    "procps-ng-3.3.17-15.el9",
+    "checkpolicy-3.6-1.el9",
+    "policycoreutils-3.6-9.el9",
 ]
 IMAGE = "isp-e2e-forward:1.8"
 LABEL = "isp-e2e-forward"
+RUN_LABEL = "isp-e2e-run"
+# Containers are named and removed per run, so a run never touches what an earlier run left behind.
+RUN = f"{os.getpid()}-{int(time.time())}"
 NETWORK = "isp-e2e-forward"
 SUBNET = "192.0.2.0/24"
 GATEWAY = "192.0.2.1"
@@ -135,8 +139,10 @@ def pull(reference):
 
 
 def create(name, spec):
-    spec.setdefault("Labels", {})[LABEL] = "1"
-    return api("POST", "/containers/create?name=" + name, spec)["Id"]
+    labels = spec.setdefault("Labels", {})
+    labels[LABEL] = "1"
+    labels[RUN_LABEL] = RUN
+    return api("POST", f"/containers/create?name={name}-{RUN}", spec)["Id"]
 
 
 def start(container):
@@ -148,13 +154,22 @@ def kill(container):
 
 
 def clean_up():
-    filters = urllib.parse.quote(json.dumps({"label": [LABEL]}))
+    """Removes only the containers this run created. The shared test network is kept."""
+    filters = urllib.parse.quote(json.dumps({"label": [f"{RUN_LABEL}={RUN}"]}))
     containers = api("GET", f"/containers/json?all=1&filters={filters}")
     # Containers that share another's network must go first.
     for item in sorted(containers, key=lambda c: "rsyslog" in c["Names"][0]):
         api("DELETE", f"/containers/{item['Id']}?force=1&v=1", allow=(404, 409))
-    for network in api("GET", f"/networks?filters={filters}"):
-        api("DELETE", f"/networks/{network['Id']}", allow=(404,))
+
+
+def ensure_network():
+    """Creates the internal test network once. It has no route out and is never removed here."""
+    names = urllib.parse.quote(json.dumps({"name": [NETWORK]}))
+    if not any(item["Name"] == NETWORK for item in api("GET", f"/networks?filters={names}")):
+        api("POST", "/networks/create", {
+            "Name": NETWORK, "Driver": "bridge", "Internal": True, "Labels": {LABEL: "1"},
+            "IPAM": {"Config": [{"Subnet": SUBNET, "Gateway": GATEWAY}]},
+        })
 
 
 def ensure_image():
@@ -176,11 +191,100 @@ def ensure_image():
         api("DELETE", f"/containers/{builder}?force=1&v=1", allow=(404,))
 
 
+def put_text(container, path, text):
+    """Writes a file inside a container, safe for any content."""
+    encoded = base64.b64encode(text.encode()).decode()
+    shell(container, f"mkdir -p \"$(dirname {path})\"; printf %s {encoded} | base64 -d > {path}")
+
+
 def run_tool(command):
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if done.returncode:
         raise Failure(f"{Path(command[0]).name} failed: {done.stderr.strip()[:300]}")
     return done.stdout
+
+
+DEFAULT_TEST_QUEUE = {"queue.maxDiskSpace": "1000m", "queue.maxFileSize": "64m"}
+SMALL_QUEUE = {"queue.size": "2000", "queue.highWatermark": "1500", "queue.lowWatermark": "500",
+               "queue.lightDelayMark": "2000", "queue.fullDelayMark": "2000",
+               # A batch must stay well below the queue size, or the whole queue is "in flight"
+               # and rsyslog never starts its disk queue.
+               "queue.dequeueBatchSize": "128", "batch.maxsize": "128", "queue.workerThreads": "1",
+               "queue.maxDiskSpace": "2m", "queue.maxFileSize": "1m", "action.resumeInterval": "1"}
+
+# The hard acceptance limits for the archive under overload (ADR 0020).
+IMPACT_MAX_P99_MS = 500
+IMPACT_MIN_RATE_RATIO = 0.95
+# rsyslog starts delaying TCP inputs at 70% of the 100,000-message main queue.
+MAIN_QUEUE_DELAY_MARK = 70_000
+
+WATCH = r'''
+import glob, json, os, sys, time
+timeout = float(sys.argv[1])
+MARK = b"ISP-E2E-PROBE "
+off, rest, lat, timeline = {}, {}, [], []
+lines = 0
+expected = bulk = None
+start = time.time()
+while time.time() - start < timeout:
+    if expected is None and os.path.exists("/var/log/isp-forward/watch.expected"):
+        expected, bulk = map(int, open("/var/log/isp-forward/watch.expected").read().split())
+    if expected is not None and lines >= expected:
+        break
+    moved = False
+    for path in glob.glob("/archive/*/*/*/*/*.log"):
+        pos = off.get(path, 0)
+        with open(path, "rb") as h:
+            h.seek(pos)
+            data = h.read(1 << 23)
+        if not data:
+            continue
+        moved = True
+        off[path] = pos + len(data)
+        data = rest.get(path, b"") + data
+        cut = data.rfind(b"\n") + 1
+        rest[path] = data[cut:]
+        part = data[:cut]
+        count = part.count(b"\n")
+        now = time.time_ns()
+        if count:
+            lines += count
+            timeline.append((now, lines))
+        i = part.find(MARK)
+        while i >= 0:
+            j = end = i + len(MARK)
+            while end < len(part) and 48 <= part[end] <= 57:
+                end += 1
+            lat.append((now - int(part[j:end])) / 1e6)
+            i = part.find(MARK, end)
+    if not moved:
+        time.sleep(0.005)
+lat.sort()
+def p(q):
+    return round(lat[min(len(lat) - 1, int(q * len(lat)))], 1) if lat else None
+first = timeline[0][0] if timeline else 0
+done = next((t for t, n in timeline if bulk is not None and n >= bulk), timeline[-1][0] if timeline else 0)
+seconds = (done - first) / 1e9
+print(json.dumps({"archive_lines": lines, "archive_seconds": round(seconds, 2),
+                  "archive_lines_per_s": round((bulk or lines) / seconds) if seconds > 0 else 0,
+                  "probes": len(lat), "lat_p50_ms": p(0.5), "lat_p99_ms": p(0.99),
+                  "lat_max_ms": round(lat[-1], 1) if lat else None}))
+'''
+
+PROBE = r'''
+import os, socket, sys, time
+s = socket.socket()
+s.bind((sys.argv[1], 0))
+s.connect((sys.argv[2], 514))
+n = 0
+while not os.path.exists("/work/probe.stop"):
+    line = f"<134>Nov 19 00:30:00 EXAMPLE-RELAY EXAMPLE-R2: EXAMPLE-R2 forward: ISP-E2E-PROBE {time.time_ns()} seq {n}\n"
+    s.sendall(line.encode())
+    n += 1
+    time.sleep(0.05)
+s.close()
+print(n)
+'''
 
 
 class Workspace:
@@ -194,7 +298,6 @@ class Workspace:
         self.cfg = self.dir / "cfg"
         (self.cfg / "rsyslog.d").mkdir(parents=True)
         shutil.copy(self.inventory, self.cfg / "devices.yaml")
-        os.chmod(self.cfg / "devices.yaml", 0o644)
         out = self.dir / "generated"
         run_tool([str(self.bin_dir / "isp-inventory"), "generate", "--inventory", str(self.inventory), "--out", str(out)])
         self.generated = out
@@ -214,19 +317,29 @@ class Workspace:
             vector = vector.replace(before, after, 1)
         (self.cfg / "vector.yaml").write_text(vector)
         shutil.copy(ROOT / "deploy/firewall/isp-forward-5514.nft", self.cfg / "isp-forward-5514.nft")
+        shutil.copy(ROOT / "deploy/rsyslog/preflight-forward.sh", self.cfg / "preflight-forward.sh")
+        (self.cfg / "watch.py").write_text(WATCH)
+        (self.cfg / "probe.py").write_text(PROBE)
         platform = (ROOT / "configs/platform.example.yaml").read_text()
         (self.cfg / "platform.yaml").write_text(platform.replace("- 127.0.0.1:9092", f"- {KAFKA_LOCAL}", 1))
         for path in self.cfg.rglob("*"):
             os.chmod(path, 0o755 if path.is_dir() else 0o644)
 
-    def write_rsyslog(self, reduction, queue=None):
-        forward = (ROOT / "deploy/rsyslog/90-forward-isp-platform.conf").read_text()
-        forward = forward.replace('interval="10"', 'interval="1"', 1)
-        for name, value in (queue or {}).items():
-            forward, count = re.subn(rf'{re.escape(name)}="[^"]*"', f'{name}="{value}"', forward, count=1)
-            if count != 1:
-                raise Failure(f"queue option {name} not found")
-        (self.cfg / "rsyslog.d/90-forward-isp-platform.conf").write_text(forward)
+    def write_rsyslog(self, reduction, queue=None, forward=True):
+        text = (ROOT / "deploy/rsyslog/90-forward-isp-platform.conf").read_text()
+        if forward:
+            for name, value in {**DEFAULT_TEST_QUEUE, **(queue or {})}.items():
+                text, count = re.subn(rf'{re.escape(name)}="[^"]*"', f'{name}="{value}"', text)
+                if count == 0:
+                    raise Failure(f"queue option {name} not found")
+        else:
+            # The baseline keeps the same statistics module and has no forward at all.
+            found = re.search(r'module\(load="impstats".*?\)\n', text, flags=re.S)
+            if found is None:
+                raise Failure("impstats block not found")
+            text = found.group(0)
+        text = text.replace('interval="10"', 'interval="1"', 1)
+        (self.cfg / "rsyslog.d/90-forward-isp-platform.conf").write_text(text)
         (self.cfg / "main.conf").write_text(f'''global(workDirectory="/var/lib/rsyslog" maxMessageSize="8k" processInternalMessages="on"
        internalmsg.ratelimit.interval="5" internalmsg.ratelimit.burst="200000")
 module(load="imtcp")
@@ -250,23 +363,23 @@ $template IspArchive,"/archive/%$YEAR%/%$MONTH%/%$DAY%/%$HOUR%/%$MINUTE%.log"
 
 
 class Stack:
-    """rsyslog, Vector and Kafka share one network namespace, as they share one server."""
+    """rsyslog, the receiver and Kafka share one network namespace, as they share one server."""
 
-    def __init__(self, workspace, reduction=False, queue=None, kafka_persistent=False, sample=None):
+    def __init__(self, workspace, reduction=False, queue=None, kafka_persistent=False, sample=None,
+                 receiver="rust", forward=True, spool_size="1200m"):
         self.work = workspace
+        self.nudged = 0
+        self.last_delivered = 0
         clean_up()
-        workspace.write_rsyslog(reduction, queue)
-        api("POST", "/networks/create", {
-            "Name": NETWORK, "Driver": "bridge", "Internal": True, "Labels": {LABEL: "1"},
-            "IPAM": {"Config": [{"Subnet": SUBNET, "Gateway": GATEWAY}]},
-        })
+        workspace.write_rsyslog(reduction, queue, forward)
+        ensure_network()
         binds = [f"{workspace.cfg}:/cfg:ro", f"{workspace.bin_dir}:/isp:ro"]
         self.collector = create("isp-e2e-rsyslog", {
             "Image": IMAGE, "Cmd": ["sleep", "infinity"], "Hostname": "collector",
             "HostConfig": {
-                "NetworkMode": NETWORK, "CapAdd": ["NET_ADMIN"], "Binds": binds, "Memory": 3 * 1024 ** 3,
-                "Tmpfs": {"/archive": "size=1500m", "/var/lib/rsyslog": "size=512m",
-                          "/var/log/isp-forward": "size=64m"},
+                "NetworkMode": NETWORK, "CapAdd": ["NET_ADMIN"], "Binds": binds, "Memory": 9 * 1024 ** 3 // 2,
+                "Tmpfs": {"/archive": "size=1500m", "/var/lib/rsyslog": f"size={spool_size}",
+                          "/var/log/isp-forward": "size=128m"},
             },
             "NetworkingConfig": {"EndpointsConfig": {NETWORK: {"IPAMConfig": {"IPv4Address": COLLECTOR_IP}}}},
         })
@@ -303,17 +416,24 @@ class Stack:
         self.wait_for_kafka()
         execute(self.collector, ["/isp/isp-kafka", "topics", "--config", "/cfg/platform.yaml", "--apply"])
         shell(self.collector, "nft -f /cfg/isp-forward-5514.nft")
-        self.vector = create("isp-e2e-vector", {
-            "Image": VECTOR, "Cmd": ["--config", "/cfg/vector.yaml"],
-            "HostConfig": {"NetworkMode": f"container:{self.collector}", "Binds": [f"{workspace.cfg}:/cfg:ro"],
-                           "Memory": 1024 ** 3, "Mounts": [{"Type": "volume", "Target": "/var/lib/vector"}]
-                           if sample is None else [],
-                           "Tmpfs": {} if sample is None else {"/var/lib/vector": "size=512m"}},
-        })
-        start(self.vector)
+        if receiver == "vector":
+            self.receiver = create("isp-e2e-vector", {
+                "Image": VECTOR, "Cmd": ["--config", "/cfg/vector.yaml"],
+                "HostConfig": {"NetworkMode": f"container:{self.collector}", "Binds": [f"{workspace.cfg}:/cfg:ro"],
+                               "Memory": 1024 ** 3, "Mounts": [{"Type": "volume", "Target": "/var/lib/vector"}]
+                               if sample is None else [],
+                               "Tmpfs": {} if sample is None else {"/var/lib/vector": "size=512m"}},
+            })
+        else:
+            self.receiver = create("isp-e2e-receiver", {
+                "Image": IMAGE,
+                "Cmd": ["/isp/isp-forward", "--config", "/cfg/platform.yaml", "--inventory", "/cfg/devices.yaml"],
+                "HostConfig": {"NetworkMode": f"container:{self.collector}", "Binds": binds, "Memory": 2 * 1024 ** 3},
+            })
+        self.vector = self.receiver
+        start(self.receiver)
         self.wait_for_port(5514)
-        shell(self.collector, "rsyslogd -f /cfg/main.conf -i /run/rsyslogd.pid")
-        self.wait_for_port(514)
+        self.start_rsyslog()
         sender_binds = [f"{workspace.bin_dir}:/isp:ro", f"{workspace.cfg}:/cfg:ro"]
         if sample is not None:
             sender_binds.append(f"{sample}:/sample/input.log:ro")
@@ -327,6 +447,30 @@ class Stack:
         addresses = " ".join(ROUTER_IPS + [UNKNOWN_IP])
         shell(self.sender, f"for a in {addresses}; do ip addr add $a/32 dev eth0; done")
 
+    def start_rsyslog(self):
+        shell(self.collector, "rsyslogd -f /cfg/main.conf -i /run/rsyslogd.pid")
+        self.wait_for_port(514)
+
+    def stop_rsyslog(self):
+        code, _ = shell(self.collector, "kill -TERM $(cat /run/rsyslogd.pid); for i in $(seq 1 720); do "
+                                        "pgrep -x rsyslogd >/dev/null || { rm -f /run/rsyslogd.pid; exit 0; }; sleep 0.25; done; exit 1",
+                        check=False)
+        if code != 0:
+            raise Failure("rsyslog did not stop within 180 seconds")
+
+    def pause_receiver(self):
+        api("POST", f"/containers/{self.receiver}/pause")
+
+    def resume_receiver(self):
+        api("POST", f"/containers/{self.receiver}/unpause")
+
+    def reset_connections(self, seconds=2):
+        """Resets every packet to the receiver, so live connections die mid-stream."""
+        shell(self.collector, "nft add table inet isp_reset; "
+                              "nft add chain inet isp_reset output '{ type filter hook output priority -10; }'; "
+                              "nft add rule inet isp_reset output tcp dport 5514 reject with tcp reset; "
+                              f"sleep {seconds}; nft delete table inet isp_reset")
+
     def wait_for_kafka(self, seconds=120):
         deadline = time.time() + seconds
         while time.time() < deadline:
@@ -337,7 +481,7 @@ class Stack:
             time.sleep(1)
         raise Failure("Kafka did not start")
 
-    def wait_for_port(self, port, seconds=60):
+    def wait_for_port(self, port, seconds=90):
         deadline = time.time() + seconds
         while time.time() < deadline:
             code, _ = shell(self.collector, f"exec 3<>/dev/tcp/127.0.0.1/{port}", check=False)
@@ -363,10 +507,16 @@ class Stack:
     def archive_lines(self):
         return int(shell(self.collector, "find /archive -name '*.log' -exec cat {} + 2>/dev/null | wc -l")[1].strip())
 
+    def wait_for_archive(self, expected, timeout=120):
+        deadline = time.time() + timeout
+        while time.time() < deadline and self.archive_lines() < expected:
+            time.sleep(0.25)
+        return self.archive_lines()
+
     def stats(self):
-        """Latest impstats values for the forward queue and the unknown-sender counters."""
-        _, text = shell(self.collector, "tail -n 400 /var/log/isp-forward/rsyslog-stats.log 2>/dev/null")
-        queue, unknown = {}, {}
+        """Latest impstats values: forward queues, the main queue and unknown senders."""
+        _, text = shell(self.collector, "tail -n 800 /var/log/isp-forward/rsyslog-stats.log 2>/dev/null", check=False)
+        queues, unknown, main = {}, {}, {}
         for line in text.splitlines():
             start_at = line.find("{")
             if start_at < 0:
@@ -375,74 +525,129 @@ class Stack:
                 item = json.loads(line[start_at:])
             except ValueError:
                 continue
-            if item.get("name") == "isp_forward queue" or item.get("name") == "isp_forward queue[DA]":
-                key = "disk" if "[DA]" in item["name"] else "memory"
-                queue[key] = item
-            if item.get("origin") == "dynstats.bucket" and item.get("name") == "isp_unknown_senders":
-                unknown = {k: v for k, v in item.get("values", item).items() if re.match(r"^[0-9a-f.:]+$", k)}
-            if item.get("name") == "isp_unknown_senders" and "values" in item:
+            name = item.get("name", "")
+            if item.get("origin") == "core.queue":
+                if name.startswith("isp_forward"):
+                    queues[name] = item
+                elif name == "main Q":
+                    main = item
+            if name == "isp_unknown_senders" and "values" in item:
                 unknown = item["values"]
-        return queue, unknown
+            elif item.get("origin") == "dynstats.bucket" and name == "isp_unknown_senders":
+                unknown = {k: v for k, v in item.items() if re.match(r"^[0-9a-f.:]+$", k)}
+        return queues, unknown, main
 
     def queue_totals(self):
-        queue, _ = self.stats()
-        memory, disk = queue.get("memory", {}), queue.get("disk", {})
-        return {
-            "size": memory.get("size", 0) + disk.get("size", 0),
-            "discarded_full": memory.get("discarded.full", 0) + disk.get("discarded.full", 0),
-            "discarded_nf": memory.get("discarded.nf", 0) + disk.get("discarded.nf", 0),
-        }
+        queues, _, _ = self.stats()
+        return {"size": sum(q.get("size", 0) for q in queues.values()),
+                "discarded_full": sum(q.get("discarded.full", 0) for q in queues.values()),
+                "discarded_nf": sum(q.get("discarded.nf", 0) for q in queues.values())}
 
     def audit(self, compare=True):
         arguments = ["/isp/isp-kafka", "audit", "--config", "/cfg/platform.yaml", "--inventory", "/cfg/devices.yaml"]
         if compare:
-            arguments += ["--input", "/archive"]
+            arguments += ["--input", "/archive", "--rsyslog-stats", "/var/log/isp-forward/rsyslog-stats.log"]
         return json.loads(execute(self.collector, arguments)[1])
 
-    def settle(self, expected=None, quiet_seconds=8, timeout=420):
-        """Waits until the archive and the topic stop growing."""
+    def nudge(self):
+        """rsyslog's disk queue can hold its last lines until another line arrives, so send some."""
+        self.nudged += len(ROUTER_IPS)
+        lines = "".join(f"Nov 19 00:59:59 EXAMPLE-RELAY EXAMPLE-R{i}: drain marker {self.nudged} {i}\n"
+                        for i in range(1, len(ROUTER_IPS) + 1))
+        put_text(self.sender, "/work/nudge/nudge.log", lines)
+        self.send(inputs=("/work/nudge",))
+
+    def settle(self, quiet_seconds=6, timeout=480):
+        """Waits until the forward has nothing left to do, then reconciles."""
         deadline = time.time() + timeout
-        last, stable_since = None, time.time()
-        report = None
+        last, stable_since, nudges = None, time.time(), 0
         while time.time() < deadline:
-            archive = self.archive_lines()
             queued = self.queue_totals()["size"]
-            report = self.audit(compare=False)
-            state = (archive, report["records"])
+            state = (self.archive_lines(), queued, self.delivered())
             if state != last:
                 last, stable_since = state, time.time()
-            reached = report["records"] >= (expected if expected is not None else archive)
-            if queued == 0 and reached and time.time() - stable_since >= 2:
-                break
-            if queued == 0 and time.time() - stable_since >= quiet_seconds:
-                break
-            time.sleep(1)
+            elif time.time() - stable_since >= quiet_seconds:
+                if queued == 0:
+                    break
+                if nudges >= 4:
+                    break
+                self.nudge()
+                nudges += 1
+                stable_since = time.time()
+            time.sleep(0.5)
+        time.sleep(2.2)
         return self.audit()
 
     def delivered(self):
-        """Events Vector has confirmed as written to Kafka."""
+        """Records the receiver has confirmed as written to Kafka. Keeps the last value if it is down."""
+        text = self.metrics()
+        if not text:
+            return self.last_delivered
         total = 0.0
-        for line in self.metrics().splitlines():
-            if line.startswith("vector_component_sent_events_total{") and 'component_id="kafka_raw"' in line:
-                total += float(line.rsplit(" ", 2)[1])
-        return int(total)
-
-    def wait_delivered(self, expected, timeout=600):
-        """Seconds until Vector has delivered `expected` events, or None."""
-        started = time.time()
-        while time.time() - started < timeout:
-            if self.delivered() >= expected:
-                return time.time() - started
-            time.sleep(0.5)
-        return None
+        for line in text.splitlines():
+            if line.startswith("isp_forward_kafka_acknowledged_total ") or (
+                    line.startswith("vector_component_sent_events_total{") and 'component_id="kafka_raw"' in line):
+                total += float(line.split()[-2 if line.startswith("vector") else -1])
+        self.last_delivered = int(total)
+        return self.last_delivered
 
     def metrics(self):
-        _, text = shell(self.collector, "exec 3<>/dev/tcp/127.0.0.1/9598; printf 'GET /metrics HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3")
-        return text
+        code, text = shell(self.collector, "timeout 3 bash -c \"exec 3<>/dev/tcp/127.0.0.1/9598; "
+                                           "printf 'GET /metrics HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3\"", check=False)
+        return text if code == 0 else ""
+
+    def measured_send(self, rate):
+        """Sends the synthetic lines with timed probe lines, and measures the archive directly."""
+        box = {}
+
+        def watch():
+            box["watch"] = json.loads(execute(self.collector, ["python3", "/cfg/watch.py", "420"])[1])
+
+        def probe():
+            box["probes"] = int(execute(self.sender, ["python3", "/cfg/probe.py", ROUTER_IPS[1], COLLECTOR_IP])[1])
+
+        shell(self.sender, "rm -f /work/probe.stop")
+        watcher, prober = threading.Thread(target=watch), threading.Thread(target=probe)
+        watcher.start()
+        prober.start()
+        time.sleep(0.5)
+        try:
+            sent = self.send(rate=rate)
+        finally:
+            time.sleep(0.5)
+            shell(self.sender, "touch /work/probe.stop")
+            prober.join()
+        total = sent["lines"] + box["probes"]
+        shell(self.collector, f"echo '{total} {sent['lines']}' > /var/log/isp-forward/w.tmp; "
+                              "mv /var/log/isp-forward/w.tmp /var/log/isp-forward/watch.expected")
+        watcher.join()
+        time.sleep(1.5)
+        _, _, main = self.stats()
+        forward = self.queue_totals()
+        return {"expected": total, "send_seconds": round(sent["seconds"], 2),
+                "send_mb_per_min": round(sent["megabytes_per_minute"]), **box["watch"],
+                "archive_complete": box["watch"]["archive_lines"] == total,
+                "main_queue_peak": main.get("maxqsize", 0),
+                "main_queue_discarded": main.get("discarded.full", 0) + main.get("discarded.nf", 0),
+                "forward_discarded": forward["discarded_full"] + forward["discarded_nf"]}
 
 
 def result(name, passed, **values):
     return {"scenario": name, "passed": bool(passed), **values}
+
+
+def accounted(stack, sent, report):
+    return {"sent": sent, "archive": stack.archive_lines(), "kafka_records": report["records"],
+            "unique_lines": report["unique_lines"], "retry_copies": report["retry_copies"],
+            "missing": report["missing_lines"], "extra": report["extra_lines"],
+            "rsyslog_discarded": report["rsyslog_discarded"], "rsyslog_queued": report["rsyslog_queued"],
+            "unexplained": report["unexplained_lines"]}
+
+
+def lossless(stack, sent, report):
+    """Every line sent is archived, and exactly one copy per line reached Kafka's unique set."""
+    return (stack.archive_lines() == sent + stack.nudged and report["reconciled"] and report["missing_lines"] == 0
+            and report["extra_lines"] == 0 and report["invalid_envelope"] == 0)
 
 
 def scenario_config(workspace):
@@ -460,6 +665,7 @@ def scenario_config(workspace):
     shutil.copy(enforce_dir / "rsyslog/05-isp-allowed-senders.conf", workspace.cfg / "enforce/05.conf")
     shutil.copytree(workspace.generated / "firewalld", workspace.cfg / "firewalld")
     shutil.copy(ROOT / "deploy/selinux/isp_forward.te", workspace.cfg / "isp_forward.te")
+    shutil.copy(ROOT / "deploy/rsyslog/90-forward-isp-platform.conf", workspace.cfg / "production-forward.conf")
     for path in workspace.cfg.rglob("*"):
         os.chmod(path, 0o755 if path.is_dir() else 0o644)
     checker = create("isp-e2e-config", {
@@ -471,10 +677,15 @@ def scenario_config(workspace):
         start(checker)
         shell(checker, "mkdir -p /var/lib/rsyslog/isp-forward /var/log/isp-forward /archive")
         checks["rsyslog_forward_and_monitor_allowlist"] = shell(checker, "rsyslogd -N1 -f /cfg/main.conf", check=False)[0] == 0
+        shell(checker, "mkdir -p /tmp/prod.d; cp /cfg/rsyslog.d/05-isp-allowed-senders.conf /tmp/prod.d/; "
+                       "cp /cfg/production-forward.conf /tmp/prod.d/90-forward-isp-platform.conf; "
+                       "sed 's#/cfg/rsyslog.d/\\*.conf#/tmp/prod.d/*.conf#' /cfg/main.conf > /tmp/prod.conf")
+        checks["rsyslog_unmodified_forward_file"] = shell(checker, "rsyslogd -N1 -f /tmp/prod.conf", check=False)[0] == 0
         shell(checker, "sed 's#/cfg/rsyslog.d/\\*.conf#/tmp/enforce.d/*.conf#' /cfg/main.conf > /tmp/enforce.conf; "
                        "mkdir -p /tmp/enforce.d; cp /cfg/enforce/05.conf /cfg/rsyslog.d/90-forward-isp-platform.conf /tmp/enforce.d/")
         checks["rsyslog_enforce_allowlist"] = shell(checker, "rsyslogd -N1 -f /tmp/enforce.conf", check=False)[0] == 0
         checks["nftables_rule"] = shell(checker, "nft -c -f /cfg/isp-forward-5514.nft", check=False)[0] == 0
+        checks["preflight_script_syntax"] = shell(checker, "bash -n /cfg/preflight-forward.sh", check=False)[0] == 0
         checks["selinux_module"] = shell(
             checker, "cd /tmp && checkmodule -M -m -o isp_forward.mod /cfg/isp_forward.te && semodule_package -o isp_forward.pp -m isp_forward.mod",
             check=False)[0] == 0
@@ -495,24 +706,10 @@ chmod +x /tmp/shim/firewall-cmd; cp -r /cfg/firewalld /tmp/fw; chmod +x /tmp/fw/
         checks["firewalld_rollback_clean"] = rolled[0] == 0 and rolled[1].strip() == "0"
     finally:
         api("DELETE", f"/containers/{checker}?force=1&v=1", allow=(404,))
-    pull(VECTOR)
-    validator = create("isp-e2e-vector-check", {
-        "Image": VECTOR, "Cmd": ["validate", "--no-environment", "/cfg/vector.yaml"],
-                "HostConfig": {"NetworkMode": "none", "Binds": [f"{workspace.cfg}:/cfg:ro"]},
-    })
-    try:
-        start(validator)
-        checks["vector_config"] = api("POST", f"/containers/{validator}/wait", timeout=120)["StatusCode"] == 0
-        if not checks["vector_config"]:
-            connection = UnixConnection(30)
-            connection.request("GET", f"/v1.44/containers/{validator}/logs?stdout=1&stderr=1&tail=15")
-            print(demux(connection.getresponse())[-1500:], file=sys.stderr)
-            connection.close()
-    finally:
-        api("DELETE", f"/containers/{validator}?force=1&v=1", allow=(404,))
     shutil.rmtree(workspace.cfg / "enforce")
     shutil.rmtree(workspace.cfg / "firewalld")
     os.unlink(workspace.cfg / "isp_forward.te")
+    os.unlink(workspace.cfg / "production-forward.conf")
     return result("config", all(checks.values()), **checks)
 
 
@@ -520,49 +717,53 @@ def scenario_exact(workspace, lines):
     stack = Stack(workspace)
     stack.synth(lines, repeat_percent=10)
     sent = stack.send()
-    report = stack.settle(sent["lines"])
-    archive = stack.archive_lines()
+    report = stack.settle()
     metrics = stack.metrics()
-    routers_seen = sum(f'source_address="{ip}"' in metrics for ip in ROUTER_IPS)
-    return result(
-        "exact counts", sent["lines"] == archive == report["records"] and report["missing_lines"] == 0
-        and report["extra_lines"] == 0 and report["invalid_envelope"] == 0 and routers_seen == 5,
-        sent=sent["lines"], archive=archive, kafka=report["records"], missing=report["missing_lines"],
-        extra=report["extra_lines"], per_source_metrics=routers_seen)
+    routers_seen = sum(f'isp_forward_source_lines_total{{source_address="{ip}"' in metrics for ip in ROUTER_IPS)
+    last_seen = sum(f'isp_forward_source_last_seen_seconds{{source_address="{ip}"' in metrics for ip in ROUTER_IPS)
+    return result("exact counts", lossless(stack, sent["lines"], report) and report["retry_copies"] == 0
+                  and report["records_without_id"] == 0 and routers_seen == last_seen == 5,
+                  **accounted(stack, sent["lines"], report), per_source_counters=routers_seen, last_seen_gauges=last_seen)
 
 
-RATE_TARGETS = {"2gb-min": 2000, "4gb-min": 4000, "3x-peak": 12000}
+RATE_RUNS = (("2gb-min", 2000, True), ("4gb-min", 4000, True), ("3x-peak", 12000, False))
 
 
 def scenario_rates(workspace, lines):
-    """A rate counts as reached only if the sender held it for the whole run."""
+    """2 and 4 GB/min must lose nothing. Above capacity, every missing line must be counted."""
     rows = []
-    for rate, target in RATE_TARGETS.items():
+    for rate, target, must_be_lossless in RATE_RUNS:
         stack = Stack(workspace)
         stack.synth(lines, repeat_percent=5)
+        began = time.time()
         sent = stack.send(rate=rate)
-        wait = stack.wait_delivered(sent["lines"])
-        end_to_end = sent["seconds"] + (wait if wait is not None else 0)
-        report = stack.settle(sent["lines"])
-        queue = stack.queue_totals()
-        archive = stack.archive_lines()
+        wait_until = time.time() + 240
+        done_at = None
+        while time.time() < wait_until:
+            if stack.delivered() >= sent["lines"]:
+                done_at = time.time()
+                break
+            if stack.queue_totals()["size"] == 0 and time.time() - began > sent["seconds"] + 12:
+                break
+            time.sleep(0.25)
+        seconds = (done_at or time.time()) - began
+        report = stack.settle()
         achieved = round(sent["megabytes_per_minute"])
-        rows.append(result(
-            f"rate {rate}", sent["lines"] == archive == report["records"] and report["missing_lines"] == 0
-            and report["extra_lines"] == 0 and queue["discarded_full"] == 0,
-            sent=sent["lines"], archive=archive, kafka=report["records"], missing=report["missing_lines"],
-            extra=report["extra_lines"], target_mb_per_min=target, achieved_mb_per_min=achieved,
-            target_reached=achieved >= target * 0.95, send_seconds=round(sent["seconds"], 1),
-            end_to_end_seconds=round(end_to_end, 1),
-            end_to_end_mb_per_min=round(sent["bytes"] * 60 / max(end_to_end, 0.001) / 1_000_000),
-            discarded=queue["discarded_full"]))
+        reached = achieved >= target * 0.95
+        passed = report["reconciled"] and stack.archive_lines() == sent["lines"] + stack.nudged
+        if must_be_lossless:
+            passed = passed and reached and report["missing_lines"] == 0 and done_at is not None
+        rows.append(result(f"rate {rate}", passed, **accounted(stack, sent["lines"], report),
+                           target_mb_per_min=target, achieved_mb_per_min=achieved, target_reached=reached,
+                           send_seconds=round(sent["seconds"], 1), end_to_end_seconds=round(seconds, 1),
+                           end_to_end_mb_per_min=round(sent["bytes"] * 60 / max(seconds, 0.001) / 1_000_000)))
     return rows
 
 
 def flush_repeats(stack):
     """A held repeat is only written when a different line follows from the same input."""
     lines = "".join(f"Nov 19 00:59:59 EXAMPLE-RELAY EXAMPLE-R{i}: flush marker {i}\n" for i in range(1, 6))
-    shell(stack.sender, f"mkdir -p /work/flush; printf '%s' {json.dumps(lines)} > /work/flush/flush.log")
+    put_text(stack.sender, "/work/flush/flush.log", lines)
     return stack.send(inputs=("/work/flush",))["lines"]
 
 
@@ -573,14 +774,14 @@ def scenario_repeat(workspace, lines):
     markers = flush_repeats(stack)
     time.sleep(2)
     report = stack.settle()
-    archive = stack.archive_lines()
-    total = sent["lines"] + markers
+    total = sent["lines"] + markers + stack.nudged
     return result(
-        "repeat reduction on", archive == report["records"] and report["missing_lines"] == 0
-        and report["extra_lines"] == 0 and report["expanded_events"] == total and report["repeat_lines"] > 0,
-        sent=total, archive=archive, kafka=report["records"], repeat_lines=report["repeat_lines"],
-        repeat_events=report["repeat_events"], expanded=report["expanded_events"],
-        missing=report["missing_lines"], extra=report["extra_lines"])
+        "repeat reduction on", report["reconciled"] and report["missing_lines"] == 0 and report["extra_lines"] == 0
+        and report["expanded_events"] == total and report["repeat_lines"] > 0,
+        sent=total, archive=stack.archive_lines(), unique_lines=report["unique_lines"],
+        repeat_lines=report["repeat_lines"], repeat_events=report["repeat_events"],
+        expanded=report["expanded_events"], missing=report["missing_lines"], extra=report["extra_lines"],
+        unexplained=report["unexplained_lines"])
 
 
 def background_send(stack, rate):
@@ -597,98 +798,133 @@ def background_send(stack, rate):
     return thread, holder
 
 
-def scenario_vector_down(workspace, lines):
-    stack = Stack(workspace)
+def interruption_rate(lines):
+    """A rate at which the run lasts about 20 seconds, so the failure lands mid-stream."""
+    return f"{max(1, lines * 750 // 1_000_000)}mb-min"
+
+
+def interrupted(workspace, lines, name, interrupt, **stack_options):
+    stack = Stack(workspace, **stack_options)
     stack.synth(lines, repeat_percent=0)
-    thread, holder = background_send(stack, "60mb-min")
+    thread, holder = background_send(stack, interruption_rate(lines))
     time.sleep(6)
-    kill(stack.vector)
-    time.sleep(6)
-    queued_during_outage = stack.queue_totals()["size"]
-    start(stack.vector)
+    interrupt(stack)
     thread.join()
     if "report" not in holder:
         raise Failure("sender failed")
-    sent = holder["report"]
-    report = stack.settle(sent["lines"], quiet_seconds=20)
-    archive = stack.archive_lines()
-    return result(
-        "Vector down", sent["lines"] == archive and report["records"] > 0,
-        sent=sent["lines"], archive=archive, kafka=report["records"], queued_during_outage=queued_during_outage,
-        missing=report["missing_lines"], extra=report["extra_lines"], discarded=stack.queue_totals()["discarded_full"])
+    sent = holder["report"]["lines"]
+    report = stack.settle(quiet_seconds=8)
+    metrics = stack.metrics()
+    suppressed = re.search(r"^isp_forward_retries_suppressed_total (\d+)", metrics, flags=re.M)
+    recovered = re.search(r"^isp_forward_ids_recovered_total (\d+)", metrics, flags=re.M)
+    return result(name, lossless(stack, sent, report) and report["retry_copies"] == 0,
+                  **accounted(stack, sent, report),
+                  retries_suppressed=int(suppressed.group(1)) if suppressed else None,
+                  ids_recovered=int(recovered.group(1)) if recovered else None)
 
 
-def scenario_vector_restart(workspace, lines):
-    """A planned restart: Vector is stopped cleanly while traffic flows."""
+def counter(text, name):
+    found = re.search(rf"^{name} (\d+)", text, flags=re.M)
+    return int(found.group(1)) if found else 0
+
+
+def scenario_crash_under_load(workspace, lines, crashes=4):
+    """Repeated SIGKILL while batches are in flight: nothing lost, and no line written twice."""
     stack = Stack(workspace)
     stack.synth(lines, repeat_percent=0)
-    thread, holder = background_send(stack, "60mb-min")
-    time.sleep(6)
-    api("POST", f"/containers/{stack.vector}/stop?t=30", allow=(304,), timeout=60)
+    thread, holder = background_send(stack, interruption_rate(lines))
+    suppressed = 0
+    for _ in range(crashes):
+        time.sleep(3)
+        suppressed += counter(stack.metrics(), "isp_forward_retries_suppressed_total")
+        kill(stack.receiver)
+        time.sleep(0.5)
+        start(stack.receiver)
+        stack.wait_for_port(5514)
+    thread.join()
+    if "report" not in holder:
+        raise Failure("sender failed")
+    sent = holder["report"]["lines"]
+    report = stack.settle(quiet_seconds=8)
+    suppressed += counter(stack.metrics(), "isp_forward_retries_suppressed_total")
+    # This is overload plus crashes, so counted discards are allowed. Unexplained lines and copies are not.
+    return result("receiver crash under load", report["reconciled"] and report["retry_copies"] == 0
+                  and report["invalid_envelope"] == 0 and stack.archive_lines() == sent + stack.nudged,
+                  **accounted(stack, sent, report), crashes=crashes, retries_suppressed=suppressed,
+                  offered_mb_per_min=round(holder["report"]["megabytes_per_minute"]))
+
+
+def crash_receiver(stack):
+    kill(stack.receiver)
     time.sleep(3)
-    start(stack.vector)
-    thread.join()
-    if "report" not in holder:
-        raise Failure("sender failed")
-    sent = holder["report"]
-    report = stack.settle(sent["lines"], quiet_seconds=20)
-    archive = stack.archive_lines()
-    return result(
-        "Vector planned restart", sent["lines"] == archive and report["records"] > 0,
-        sent=sent["lines"], archive=archive, kafka=report["records"], missing=report["missing_lines"],
-        extra=report["extra_lines"], discarded=stack.queue_totals()["discarded_full"])
+    start(stack.receiver)
 
 
-def scenario_kafka_down(workspace, lines):
-    stack = Stack(workspace, kafka_persistent=True)
-    stack.synth(lines, repeat_percent=0)
+def restart_receiver(stack):
+    api("POST", f"/containers/{stack.receiver}/stop?t=10", allow=(304,), timeout=40)
+    time.sleep(1)
+    start(stack.receiver)
+
+
+def crash_kafka(stack):
     kill(stack.kafka)
-    time.sleep(2)
-    sent = stack.send(rate="120mb-min")
-    archive_during_outage = stack.archive_lines()
-    time.sleep(3)
+    time.sleep(5)
     start(stack.kafka)
     stack.wait_for_kafka()
-    report = stack.settle(sent["lines"], quiet_seconds=25)
-    archive = stack.archive_lines()
-    return result(
-        "Kafka down", sent["lines"] == archive == archive_during_outage and report["missing_lines"] == 0,
-        sent=sent["lines"], archive=archive, kafka=report["records"], missing=report["missing_lines"],
-        extra=report["extra_lines"])
+
+
+def scenario_rsyslog_restart(workspace, lines):
+    """A planned rsyslog restart with the forward backed up: the saved queue keeps every line and id."""
+    stack = Stack(workspace)
+    stack.synth(lines, repeat_percent=0)
+    stack.pause_receiver()
+    sent = stack.send()["lines"]
+    stack.wait_for_archive(sent)
+    time.sleep(2)
+    stack.stop_rsyslog()
+    stack.start_rsyslog()
+    stack.resume_receiver()
+    report = stack.settle(quiet_seconds=8)
+    return result("rsyslog restart", lossless(stack, sent, report), **accounted(stack, sent, report))
 
 
 def scenario_queue_full(workspace, lines):
-    # A very small queue, so a Vector outage overflows it quickly.
-    small = {"queue.size": "2000", "queue.highWatermark": "1500", "queue.lowWatermark": "500",
-             "queue.lightDelayMark": "2000", "queue.fullDelayMark": "2000",
-             "queue.maxDiskSpace": "2m", "queue.maxFileSize": "1m", "action.resumeInterval": "1"}
-    baseline = Stack(workspace)
-    baseline.synth(lines, repeat_percent=0)
-    base_sent = baseline.send()
-    stack = Stack(workspace, queue=small)
+    stack = Stack(workspace, queue=SMALL_QUEUE)
     stack.synth(lines, repeat_percent=0)
-    kill(stack.vector)
-    time.sleep(1)
+    stack.pause_receiver()
     sent = stack.send()
-    deadline = time.time() + 30
-    while time.time() < deadline and stack.archive_lines() < sent["lines"]:
-        time.sleep(0.5)
-    archive = stack.archive_lines()
-    time.sleep(3)
-    full = stack.queue_totals()
-    start(stack.vector)
-    stack.wait_for_port(5514)
-    report = stack.settle(quiet_seconds=15)
-    final = stack.queue_totals()
-    accounted = report["records"] + final["discarded_full"] + final["discarded_nf"]
-    return result(
-        "queue full", sent["lines"] == archive and final["discarded_full"] > 0
-        and report["missing_lines"] == final["discarded_full"] + final["discarded_nf"],
-        sent=sent["lines"], archive=archive, kafka=report["records"], discarded_full=final["discarded_full"],
-        discarded_nf=final["discarded_nf"], missing=report["missing_lines"], retry_duplicates=report["extra_lines"],
-        forwarded_plus_discarded=accounted,
-        queue_at_full=full["size"], send_seconds=round(sent["seconds"], 2),
-        baseline_send_seconds=round(base_sent["seconds"], 2))
+    archive = stack.wait_for_archive(sent["lines"])
+    time.sleep(2)
+    stack.resume_receiver()
+    report = stack.settle(quiet_seconds=8)
+    return result("buffer full", archive == sent["lines"] and report["reconciled"]
+                  and (report["rsyslog_discarded"] or 0) > 0, **accounted(stack, sent["lines"], report))
+
+
+def scenario_queue_filesystem(workspace, lines):
+    """A queue limit above the filesystem size: pre-flight refuses it, and reconciliation detects it."""
+    small = {**SMALL_QUEUE, "queue.maxDiskSpace": "50g", "queue.maxFileSize": "8m"}
+    stack = Stack(workspace, queue=small, spool_size="16m")
+    refused, _ = shell(stack.collector, "bash /cfg/preflight-forward.sh --spool /var/lib/rsyslog/isp-forward "
+                                        "--limit-bytes 53687091200 --archive /archive", check=False)
+    accepted, _ = shell(stack.collector, "bash /cfg/preflight-forward.sh --spool /var/lib/rsyslog/isp-forward "
+                                         "--limit-bytes 8388608 --archive /archive", check=False)
+    stack.synth(lines, repeat_percent=0)
+    stack.pause_receiver()
+    # Slow enough that the disk queue, not the memory queue, takes the overflow and fills the disk.
+    sent = stack.send(rate=interruption_rate(lines))
+    archive = stack.wait_for_archive(sent["lines"])
+    spool_peak = shell(stack.collector, "df --output=pcent /var/lib/rsyslog | tail -1")[1].strip()
+    time.sleep(2)
+    stack.resume_receiver()
+    report = stack.settle(quiet_seconds=8)
+    errors = shell(stack.collector, "grep -ciE 'no space|write error|error.*queue|queue.*error' "
+                                    "/var/log/isp-forward/internal.log || true", check=False)[1].strip()
+    # This misconfiguration must be refused up front. If it is forced, it must never look healthy.
+    detected = report["unexplained_lines"] != 0 or (report["rsyslog_discarded"] or 0) > 0
+    return result("queue filesystem too small", refused != 0 and accepted == 0 and archive == sent["lines"] and detected,
+                  preflight_refused=refused != 0, preflight_accepts_valid_limit=accepted == 0,
+                  **accounted(stack, sent["lines"], report), rsyslog_error_lines=int(errors or 0), spool_used_at_peak=spool_peak)
 
 
 def scenario_unknown(workspace, lines):
@@ -697,44 +933,101 @@ def scenario_unknown(workspace, lines):
     made = stack.synth(lines, repeat_percent=0, unknown_lines=unknown)
     expected = made["per_router"].get("EXAMPLE-UNKNOWN", 0)
     sent = stack.send()
-    report = stack.settle(sent["lines"])
-    time.sleep(3)
-    _, counted = stack.stats()
+    report = stack.settle()
+    time.sleep(1.5)
+    _, counted, _ = stack.stats()
     return result(
-        "unknown sender", report["unknown_sender"] == expected and stack.archive_lines() == sent["lines"]
-        and report["missing_lines"] == 0 and counted.get(UNKNOWN_IP, 0) == expected,
-        sent=sent["lines"], unknown_generated=expected, unknown_in_kafka=report["unknown_sender"],
-        unknown_counted_by_rsyslog=counted.get(UNKNOWN_IP, 0), archive=stack.archive_lines())
+        "unknown sender", lossless(stack, sent["lines"], report) and report["unknown_sender"] == expected
+        and counted.get(UNKNOWN_IP, 0) == expected,
+        **accounted(stack, sent["lines"], report), unknown_generated=expected, unknown_in_kafka=report["unknown_sender"],
+        unknown_counted_by_rsyslog=counted.get(UNKNOWN_IP, 0))
 
 
-def octet(frames):
-    return "".join(f"{len(frame.encode())} {frame}" for frame in frames)
+POST_FRAMES = """
+import http.client
+body = open("/tmp/frames", "rb").read()
+connection = http.client.HTTPConnection("127.0.0.1", 5514, timeout=20)
+connection.request("POST", "/ingest", body)
+print(connection.getresponse().status)
+"""
+
+
+def post_frames(stack, frames):
+    put_text(stack.collector, "/tmp/frames", "".join(frame + "\n" for frame in frames))
+    put_text(stack.collector, "/tmp/post.py", POST_FRAMES)
+    code, out = execute(stack.collector, ["python3", "/tmp/post.py"], check=False)
+    return out.strip() if code == 0 else "failed"
 
 
 def scenario_forged(workspace):
     stack = Stack(workspace)
     good_time = "2026-11-19T00:00:00.000000+00:00"
+    ids = [f"{i:032x}" for i in range(1, 9)]
     line = "Nov 19 00:00:00 EXAMPLE-RELAY EXAMPLE-R2: EXAMPLE-R2 forward: forged"
-    malformed = ["not an envelope", f"v2 {ROUTER_IPS[0]} {good_time} {line}", f"v1 not-an-ip {good_time} {line}",
-                 f"v1 {ROUTER_IPS[0]} not-a-time {line}"]
-    wrong_router = [f"v1 {ROUTER_IPS[0]} {good_time} {line}"]
-    payload = octet(malformed + wrong_router)
-    script = ("exec 3<>/dev/tcp/127.0.0.1/5514; printf '%s' " + json.dumps(payload) + " >&3; sleep 1; exec 3>&-")
-    # Without the firewall rule's permission: an ordinary account must not reach the port.
+    malformed = ["not an envelope", f"v2 {ids[0]} {ROUTER_IPS[0]} {good_time} {line}",
+                 f"v1 {ids[1]} not-an-ip {good_time} {line}", f"v1 {ids[2]} {ROUTER_IPS[0]} not-a-time {line}",
+                 f"v1 short-id {ROUTER_IPS[0]} {good_time} {line}"]
+    wrong_router = f"v1 {ids[3]} {ROUTER_IPS[0]} {good_time} {line}"
+    identical_a = f"v1 {ids[4]} {ROUTER_IPS[1]} {good_time} {line}"
+    identical_b = f"v1 {ids[5]} {ROUTER_IPS[1]} {good_time} {line}"
     connect_user = shell(stack.collector, "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5514'", user="65534",
                          check=False)[0]
     remote = shell(stack.sender, f"timeout 3 bash -c 'exec 3<>/dev/tcp/{COLLECTOR_IP}/5514'", check=False)[0]
-    shell(stack.collector, script)
-    time.sleep(3)
+    first = post_frames(stack, [*malformed, wrong_router, identical_a, identical_b])
+    # The same ids again are a transport retry. They must not create new records.
+    retry = post_frames(stack, [wrong_router, identical_a, identical_b])
+    time.sleep(1)
     report = stack.audit(compare=False)
     counters = shell(stack.collector, "nft list counter inet isp_forward denied_local")[1]
     denied = int((re.search(r"packets (\d+)", counters) or [0, 0])[1])
-    passed = (connect_user != 0 and remote != 0 and denied > 0
-              and report["invalid_envelope"] == len(malformed) and report["reported_name_mismatch"] == 1)
+    passed = (connect_user != 0 and remote != 0 and denied > 0 and first == "200" and retry == "200"
+              and report["invalid_envelope"] == len(malformed) and report["reported_name_mismatch"] == 1
+              and report["unique_lines"] == 3 and report["records"] == len(malformed) + 3)
     return result(
         "forged envelope", passed, other_user_blocked=connect_user != 0, firewall_denied_packets=denied,
         remote_connection_blocked=remote != 0, malformed_frames=len(malformed),
-        quarantined_as_invalid=report["invalid_envelope"], wrong_router_detected=report["reported_name_mismatch"])
+        quarantined_as_invalid=report["invalid_envelope"], wrong_router_detected=report["reported_name_mismatch"],
+        identical_lines_kept=report["unique_lines"] - 1, retried_ids_written_again=report["records"] - len(malformed) - 3)
+
+
+IMPACT_CONDITIONS = ("forward healthy", "receiver stalled", "receiver down", "Kafka down", "queue full")
+
+
+def impact_run(workspace, condition, lines, rate):
+    options = {"forward": condition != "forward off"}
+    if condition == "queue full":
+        options["queue"] = SMALL_QUEUE
+    stack = Stack(workspace, **options)
+    stack.synth(lines, repeat_percent=0)
+    if condition in ("receiver stalled", "queue full"):
+        stack.pause_receiver()
+    elif condition == "receiver down":
+        kill(stack.receiver)
+    elif condition == "Kafka down":
+        kill(stack.kafka)
+    row = stack.measured_send(rate)
+    if condition in ("receiver stalled", "queue full"):
+        stack.resume_receiver()
+    return {"condition": condition, **row}
+
+
+def scenario_archive_impact(workspace, lines, rate):
+    """Hard acceptance: under every overload the archive loses nothing and does not slow down."""
+    baseline = impact_run(workspace, "forward off", lines, rate)
+    rows = [result("archive impact: forward off", baseline["archive_complete"]
+                   and baseline["main_queue_discarded"] == 0, **baseline)]
+    floor = baseline["archive_lines_per_s"] * IMPACT_MIN_RATE_RATIO
+    for condition in IMPACT_CONDITIONS:
+        row = impact_run(workspace, condition, lines, rate)
+        checks = {
+            "no_archive_loss": row["archive_complete"],
+            "no_main_queue_discards": row["main_queue_discarded"] == 0,
+            "input_never_delayed": row["main_queue_peak"] < MAIN_QUEUE_DELAY_MARK,
+            "rate_kept": row["archive_lines_per_s"] >= floor,
+            "latency_within_budget": row["lat_p99_ms"] is not None and row["lat_p99_ms"] <= IMPACT_MAX_P99_MS,
+        }
+        rows.append(result(f"archive impact: {condition}", all(checks.values()), **row, **checks))
+    return rows
 
 
 def scenario_real(workspace, sample, reduction):
@@ -743,18 +1036,19 @@ def scenario_real(workspace, sample, reduction):
     if reduction:
         flush_repeats(stack)
         time.sleep(2)
-    report = stack.settle(None if reduction else sent["lines"], quiet_seconds=30, timeout=900)
+    report = stack.settle(quiet_seconds=10, timeout=900)
     archive = stack.archive_lines()
-    queue = stack.queue_totals()
-    exact = archive == report["records"] and report["missing_lines"] == 0 and report["extra_lines"] == 0
+    exact = report["reconciled"] and report["missing_lines"] == 0 and report["extra_lines"] == 0 and report["invalid_envelope"] == 0
     if not reduction:
-        exact = exact and archive == sent["lines"]
+        exact = exact and archive == sent["lines"] + stack.nudged
     return result(
-        f"real sample, reduction {'on' if reduction else 'off'}", exact and report["invalid_envelope"] == 0,
-        sent=sent["lines"], archive=archive, kafka=report["records"], missing=report["missing_lines"],
-        extra=report["extra_lines"], repeat_lines=report["repeat_lines"], repeat_events=report["repeat_events"],
+        f"real sample, reduction {'on' if reduction else 'off'}", exact,
+        sent=sent["lines"], archive=archive, kafka_records=report["records"], unique_lines=report["unique_lines"],
+        retry_copies=report["retry_copies"], missing=report["missing_lines"], extra=report["extra_lines"],
+        repeat_lines=report["repeat_lines"], repeat_events=report["repeat_events"],
         known=report["known_sender"], unknown=report["unknown_sender"], invalid=report["invalid_envelope"],
-        discarded=queue["discarded_full"], achieved_mb_per_min=round(sent["megabytes_per_minute"]))
+        rsyslog_discarded=report["rsyslog_discarded"], unexplained=report["unexplained_lines"],
+        achieved_mb_per_min=round(sent["megabytes_per_minute"]))
 
 
 def main():
@@ -763,6 +1057,8 @@ def main():
     parser.add_argument("--inventory", type=Path, default=ROOT / "tests/e2e/devices.yaml")
     parser.add_argument("--lines", type=int, default=200_000, help="lines per synthetic scenario")
     parser.add_argument("--rate-lines", type=int, help="lines per rate run [default: --lines]")
+    parser.add_argument("--impact-lines", type=int, help="lines per archive-impact run [default: --lines]")
+    parser.add_argument("--impact-rate", default="2gb-min", help="offered load for the archive-impact runs")
     parser.add_argument("--only", action="append", default=[], help="run only these scenarios")
     parser.add_argument("--report", type=Path, help="write the results as JSON")
     parser.add_argument("--real-log", type=Path, help="real sample, sent only into memory-only containers")
@@ -775,29 +1071,33 @@ def main():
         if path and path.resolve().is_relative_to(ROOT):
             parser.error("real data must stay outside the repository")
 
-    names = ["config", "exact", "rates", "repeat", "vector-down", "vector-restart", "kafka-down", "queue-full", "unknown", "forged"]
-    selected = args.only or names
+    runners = {
+        "config": lambda: scenario_config(workspace),
+        "exact": lambda: scenario_exact(workspace, args.lines),
+        "repeat": lambda: scenario_repeat(workspace, args.lines),
+        "receiver-crash": lambda: interrupted(workspace, args.lines, "receiver crash", crash_receiver),
+        "crash-under-load": lambda: scenario_crash_under_load(workspace, args.rate_lines or args.lines),
+        "connection-reset": lambda: interrupted(workspace, args.lines, "connection reset", lambda s: s.reset_connections()),
+        "receiver-restart": lambda: interrupted(workspace, args.lines, "receiver planned restart", restart_receiver),
+        "kafka-down": lambda: interrupted(workspace, args.lines, "Kafka down", crash_kafka, kafka_persistent=True),
+        "rsyslog-restart": lambda: scenario_rsyslog_restart(workspace, args.lines),
+        "buffer-full": lambda: scenario_queue_full(workspace, args.lines),
+        "queue-filesystem": lambda: scenario_queue_filesystem(workspace, args.lines),
+        "unknown": lambda: scenario_unknown(workspace, args.lines),
+        "forged": lambda: scenario_forged(workspace),
+        "archive-impact": lambda: scenario_archive_impact(workspace, args.impact_lines or args.lines, args.impact_rate),
+        "rates": lambda: scenario_rates(workspace, args.rate_lines or args.lines),
+    }
+    selected = args.only or list(runners)
+    unknown_names = [name for name in selected if name not in runners]
+    if unknown_names:
+        parser.error(f"unknown scenarios {unknown_names}")
     results = []
     workspace = Workspace(args.bin_dir, args.inventory)
     try:
         ensure_image()
-        for image in (KAFKA, VECTOR):
-            pull(image)
-        runners = {
-            "config": lambda: scenario_config(workspace),
-            "exact": lambda: scenario_exact(workspace, args.lines),
-            "rates": lambda: scenario_rates(workspace, args.rate_lines or args.lines),
-            "repeat": lambda: scenario_repeat(workspace, args.lines),
-            "vector-down": lambda: scenario_vector_down(workspace, args.lines),
-            "vector-restart": lambda: scenario_vector_restart(workspace, args.lines),
-            "kafka-down": lambda: scenario_kafka_down(workspace, args.lines),
-            "queue-full": lambda: scenario_queue_full(workspace, args.lines),
-            "unknown": lambda: scenario_unknown(workspace, args.lines),
-            "forged": lambda: scenario_forged(workspace),
-        }
+        pull(KAFKA)
         for name in selected:
-            if name not in runners:
-                parser.error(f"unknown scenario {name}")
             started = time.time()
             try:
                 outcome = runners[name]()

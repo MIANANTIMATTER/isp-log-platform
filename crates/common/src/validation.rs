@@ -838,8 +838,9 @@ fn check_ident(r: &mut Report, field: &'static str, value: &str) {
     }
 }
 
-/// `^[a-z][a-z0-9-]{1,62}$`
-pub(crate) fn is_ident(value: &str) -> bool {
+/// True for a device, tenant or collector id: `^[a-z][a-z0-9-]{1,62}$`.
+#[must_use]
+pub fn is_ident(value: &str) -> bool {
     let bytes = value.as_bytes();
     (2..=63).contains(&bytes.len())
         && bytes.first().is_some_and(u8::is_ascii_lowercase)

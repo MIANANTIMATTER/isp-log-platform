@@ -5,6 +5,7 @@ resolver = "2"
 members = [
     "crates/catalog",
     "crates/common",
+    "crates/forward-receiver",
     "crates/inventory",
     "crates/isp-parse",
     "crates/kafka-io",
@@ -36,6 +37,7 @@ jiff = { version = "=0.2.39", default-features = false, features = ["std", "tzdb
 common = { path = "crates/common" }
 inventory = { path = "crates/inventory" }
 isp-parse = { path = "crates/isp-parse" }
+kafka-io = { path = "crates/kafka-io" }
 parser-core = { path = "crates/parser-core" }
 parser-mikrotik = { path = "crates/parser-mikrotik" }
 segment-writer = { path = "crates/segment-writer" }

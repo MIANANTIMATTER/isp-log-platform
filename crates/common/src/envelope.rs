@@ -14,6 +14,8 @@ use crate::validation::{is_canonical_ip, is_ident, is_valid_timestamp};
 pub const ENVELOPE_VERSION: u32 = 1;
 /// Room for the envelope fields around the raw line.
 pub const ENVELOPE_OVERHEAD_BYTES: usize = 1024;
+/// Length of an ingest id in hex digits.
+pub const INGEST_ID_HEX_LEN: usize = 32;
 
 /// Why an envelope was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,26 @@ impl fmt::Display for EnvelopeError {
 }
 
 impl std::error::Error for EnvelopeError {}
+
+/// Parses an ingest id: exactly 32 lowercase hex digits.
+#[must_use]
+pub fn parse_ingest_id(text: &str) -> Option<u128> {
+    let valid = text.len() == INGEST_ID_HEX_LEN
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if valid {
+        u128::from_str_radix(text, 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Formats an ingest id in its canonical text form.
+#[must_use]
+pub fn format_ingest_id(id: u128) -> String {
+    format!("{id:032x}")
+}
 
 /// Checks an envelope. `max_message_bytes` is `ingest.max_message_bytes`.
 ///
@@ -75,6 +97,9 @@ pub fn validate_envelope(
     }
     if envelope.raw_length < envelope.raw_payload.len() as u64 {
         return Err(EnvelopeError::InvalidField("raw_length"));
+    }
+    if !envelope.ingest_id.is_empty() && parse_ingest_id(&envelope.ingest_id).is_none() {
+        return Err(EnvelopeError::InvalidField("ingest_id"));
     }
     Ok(())
 }
@@ -129,6 +154,7 @@ mod tests {
             tenant_id: "tenant-example".to_owned(),
             raw_payload: b"line with a bad byte \xff and \x1a inside".to_vec(),
             raw_length: 35,
+            ingest_id: "0123456789abcdef0123456789abcdef".to_owned(),
         }
     }
 
@@ -274,5 +300,34 @@ mod tests {
         e.source_address = "secret-value".to_owned();
         let error = validate_envelope(&e, LIMIT).expect_err("invalid");
         assert!(!error.to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn ingest_ids_are_strict_and_round_trip() {
+        let id = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
+        assert_eq!(parse_ingest_id(&format_ingest_id(id)), Some(id));
+        assert_eq!(format_ingest_id(1).len(), INGEST_ID_HEX_LEN);
+        for bad in [
+            "",
+            "abc",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcdef0",
+            "+123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(parse_ingest_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_empty_ingest_id_is_accepted_and_a_bad_one_is_not() {
+        let mut envelope = good();
+        envelope.ingest_id.clear();
+        assert_eq!(validate_envelope(&envelope, LIMIT), Ok(()));
+        envelope.ingest_id = "not-an-id".to_owned();
+        assert_eq!(
+            validate_envelope(&envelope, LIMIT),
+            Err(EnvelopeError::InvalidField("ingest_id"))
+        );
     }
 }

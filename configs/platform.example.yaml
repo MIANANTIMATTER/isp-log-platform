@@ -23,6 +23,15 @@ ingest:
   late_window_seconds: 86400       # D-31: further behind than this -> CLOCK_SKEW quarantine
   receive_buffer_events: 50000     # bounded; when full -> backpressure, counted, never silent drop
 
+forward:                           # ADR 0020: isp-forward, the loopback receiver for rsyslog's forward
+  listen: 127.0.0.1:5514           # loopback only; the firewall limits who may connect
+  metrics_listen: 127.0.0.1:9598   # per-source counters and last-seen
+  max_connections: 16              # above rsyslog's 8 forward worker threads
+  max_body_bytes: 16777216         # above rsyslog's batch.maxbytes
+  max_batch_lines: 16384           # above rsyslog's batch.maxsize
+  recent_ids: 2000000              # delivered ingest ids remembered to recognize retries
+  inventory_reload_seconds: 30
+
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT
   #          answer. Use this until the NAT pools and sender IPs are confirmed (D-30).

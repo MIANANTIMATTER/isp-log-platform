@@ -1,0 +1,28 @@
+[package]
+name = "forward-receiver"
+version = "0.1.0"
+description = "Loopback receiver for rsyslog's forward: acknowledges a batch only after Kafka has every record."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "forward_receiver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-forward"
+path = "src/main.rs"
+
+[dependencies]
+common.workspace = true
+inventory.workspace = true
+jiff.workspace = true
+kafka-io.workspace = true
+parser-core.workspace = true
+pbjson-types.workspace = true
+prost.workspace = true
+rdkafka.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true

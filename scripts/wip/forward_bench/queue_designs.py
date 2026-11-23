@@ -169,6 +169,20 @@ def two_stage(limit="400m"):
                        '}\ncall isp_forward_gate\n')
 
 
+def sharded(count, limit="1200m", gate_workers=2):
+    """A memory gate, then several independent disk queues, because one disk queue has one writer."""
+    gate = NO_DELAY.format(size=300000)
+    inner = NO_DELAY.format(size=200000)
+    out = TEMPLATE + (f'ruleset(name="isp_forward_gate" queue.type="LinkedList" queue.size="300000" queue.dequeueBatchSize="2048" '
+                      f'queue.workerThreads="{gate_workers}" {gate}) {{\n  set $.isp_shard = random({count});\n')
+    for i in range(count):
+        one = OMFWD.replace('name="isp_forward"', f'name="isp_forward_{i}"')
+        files = disk(f"{int(limit[:-1]) // count}m").replace('queue.filename="isp_forward"', f'queue.filename="isp_forward_{i}"')
+        out += (f'  if $.isp_shard == {i} then {{\n    action({one} queue.type="LinkedList" queue.size="200000" queue.highWatermark="120000" '
+                f'queue.lowWatermark="60000" queue.dequeueBatchSize="2048" queue.workerThreads="1" {inner} {files})\n  }}\n')
+    return out + '}\ncall isp_forward_gate\n'
+
+
 VARIANTS = {
     "none": lambda: "",
     "action_da": action_da,
@@ -176,6 +190,10 @@ VARIANTS = {
     "action_da_tiny_fs": lambda: action_da("50g"),
     "action_mem": action_mem,
     "two_stage": two_stage,
+    "two_stage_big": lambda: two_stage("2400m"),
+    "shards2": lambda: sharded(2, "2400m"),
+    "shards4": lambda: sharded(4, "2400m"),
+    "shards6": lambda: sharded(6, "2400m"),
 }
 
 MAIN = '''global(workDirectory="/var/lib/rsyslog" maxMessageSize="8k" processInternalMessages="on"
@@ -204,8 +222,7 @@ class Lite:
             os.chmod(workspace.cfg / name, 0o644)
         for old in (workspace.cfg / "rsyslog.d").glob("*"):
             old.unlink()
-        e.api("POST", "/networks/create", {"Name": e.NETWORK, "Driver": "bridge", "Internal": True, "Labels": {e.LABEL: "1"},
-                                           "IPAM": {"Config": [{"Subnet": e.SUBNET, "Gateway": e.GATEWAY}]}})
+        e.ensure_network()
         self.collector = e.create("isp-e2e-rsyslog", {
             "Image": e.IMAGE, "Cmd": ["sleep", "infinity"], "Hostname": "collector",
             "HostConfig": {"NetworkMode": e.NETWORK, "CapAdd": ["NET_ADMIN"], "Binds": [f"{workspace.cfg}:/cfg:ro"],
@@ -244,7 +261,7 @@ class Lite:
 
     def forward_totals(self):
         s = self.stats()
-        queues = [v for k, v in s.items() if "isp_forward" in k and "queue" in k.lower() or k == "isp_forward_gate"]
+        queues = [v for k, v in s.items() if "isp_forward" in k and ("queue" in k.lower() or k == "isp_forward_gate")]
         return {"size": sum(q.get("size", 0) for q in queues),
                 "discarded": sum(q.get("discarded.full", 0) + q.get("discarded.nf", 0) for q in queues)}
 

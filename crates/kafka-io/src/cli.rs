@@ -15,6 +15,7 @@ USAGE:
   isp-kafka replay --config platform.yaml --inventory devices.yaml --tenant <id> --input <file-or-dir> ...
   isp-kafka verify --config platform.yaml --input <file-or-dir> ...
   isp-kafka audit  --config platform.yaml --inventory devices.yaml [--input <file-or-dir> ...]
+                   [--rsyslog-stats <impstats-file>] [--require-reconciled]
 
 TOPICS:
   Compares the broker with the configuration and only reports. --apply creates missing topics.
@@ -30,7 +31,9 @@ VERIFY:
 AUDIT:
   Reads the whole raw topic and prints one JSON report: valid and invalid envelopes, known and
   unknown senders, identity mismatches, repeat lines and the events they stand for. With --input,
-  also counts lines missing from the topic and lines the topic holds in excess.
+  also counts lines missing from the topic and lines the topic holds in excess. Records with an
+  ingest id already seen are transport retries: counted and left out. With --rsyslog-stats, every
+  missing line must be a counted discard or still queued. --require-reconciled exits 4 otherwise.
 
 OPTIONS:
   --archive-timezone <iana>  Zone of the archive paths [default: Asia/Karachi]
@@ -72,6 +75,10 @@ pub enum Action {
         inventory: PathBuf,
         /// Files to compare with the topic, if any.
         inputs: Vec<PathBuf>,
+        /// rsyslog impstats file to reconcile against.
+        rsyslog_stats: Option<PathBuf>,
+        /// Fail unless every line is accounted for.
+        require_reconciled: bool,
     },
 }
 
@@ -120,6 +127,7 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
         other => return Err(usage(format!("unknown command {other}"))),
     }
     let (mut config, mut inventory, mut tenant, mut apply) = (None, None, None, false);
+    let (mut rsyslog_stats, mut require_reconciled) = (None, false);
     let mut inputs = Vec::new();
     let mut archive_timezone = "Asia/Karachi".to_owned();
     while let Some(flag) = it.next() {
@@ -128,6 +136,10 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
             ("-h" | "--help", _) => return Ok(Command::Help),
             ("--config", _) => config = Some(PathBuf::from(value(&mut it, &flag)?)),
             ("--apply", "topics") => apply = true,
+            ("--rsyslog-stats", "audit") => {
+                rsyslog_stats = Some(PathBuf::from(value(&mut it, &flag)?))
+            }
+            ("--require-reconciled", "audit") => require_reconciled = true,
             ("--inventory", "replay" | "audit") => {
                 inventory = Some(PathBuf::from(value(&mut it, &flag)?))
             }
@@ -164,6 +176,8 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
         "audit" => Action::Audit {
             inventory: inventory.ok_or_else(|| usage("--inventory is required"))?,
             inputs,
+            rsyslog_stats,
+            require_reconciled,
         },
         _ => Action::Verify { inputs },
     };
@@ -203,8 +217,24 @@ pub fn run(args: &Args) -> Result<u8, KafkaIoError> {
             );
             Ok(0)
         }
-        Action::Audit { inventory, inputs } => {
-            println!("{}", audit(&settings, inventory, inputs)?.to_json());
+        Action::Audit {
+            inventory,
+            inputs,
+            rsyslog_stats,
+            require_reconciled,
+        } => {
+            if *require_reconciled && (inputs.is_empty() || rsyslog_stats.is_none()) {
+                return Err(usage(
+                    "--require-reconciled needs --input and --rsyslog-stats",
+                ));
+            }
+            let report = audit(&settings, inventory, inputs, rsyslog_stats.as_deref())?;
+            println!("{}", report.to_json());
+            if *require_reconciled && !report.is_reconciled() {
+                return Err(KafkaIoError::Mismatch(
+                    "some lines are not accounted for".to_owned(),
+                ));
+            }
             Ok(0)
         }
         Action::Verify { inputs } => {

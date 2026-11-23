@@ -1,3 +1,5 @@
+# NOT USED IN THE DEPLOYED PATH. Kept to repeat the comparison in ADR 0020. See README.md here.
+#
 # Vector: receives rsyslog's forward on loopback and produces IngestEnvelope v1 to raw.syslog
 # (ADR 0019, ADR 0020). Not applied by anything in this repository. See docs/runbooks/rsyslog-forward.md.
 #
