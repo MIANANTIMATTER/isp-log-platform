@@ -287,6 +287,7 @@ One received line, in Protobuf (ADR 0019). A record that fails these rules is qu
 | `device_id`, `tenant_id` | Both set or both empty. **Routing only**: the worker resolves identity again |
 | `raw_payload` | Original bytes, at most `ingest.max_message_bytes`. May be invalid UTF-8 |
 | `raw_length` | Original length, at least the payload length |
+| `ingest_id` | Identity of this one receipt: 32 lowercase hex digits, assigned before the first retry (ADR 0020). A retried copy has the same id; two identical lines have different ids. Empty only on records written before this field existed |
 
 ## 6. Vendor mapping: MikroTik (`mikrotik-firewall-nat` 0.2.0)
 

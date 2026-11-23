@@ -16,6 +16,7 @@ USAGE:
   isp-kafka verify --config platform.yaml --input <file-or-dir> ...
   isp-kafka audit  --config platform.yaml --inventory devices.yaml [--input <file-or-dir> ...]
                    [--rsyslog-stats <impstats-file>] [--require-reconciled]
+                   [--missing-out <new-file>]
 
 TOPICS:
   Compares the broker with the configuration and only reports. --apply creates missing topics.
@@ -34,6 +35,7 @@ AUDIT:
   also counts lines missing from the topic and lines the topic holds in excess. Records with an
   ingest id already seen are transport retries: counted and left out. With --rsyslog-stats, every
   missing line must be a counted discard or still queued. --require-reconciled exits 4 otherwise.
+  The report lists the largest missing line ranges. --missing-out writes all of them, for backfill.
 
 OPTIONS:
   --archive-timezone <iana>  Zone of the archive paths [default: Asia/Karachi]
@@ -79,6 +81,8 @@ pub enum Action {
         rsyslog_stats: Option<PathBuf>,
         /// Fail unless every line is accounted for.
         require_reconciled: bool,
+        /// New file for every missing line range.
+        missing_out: Option<PathBuf>,
     },
 }
 
@@ -127,7 +131,7 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
         other => return Err(usage(format!("unknown command {other}"))),
     }
     let (mut config, mut inventory, mut tenant, mut apply) = (None, None, None, false);
-    let (mut rsyslog_stats, mut require_reconciled) = (None, false);
+    let (mut rsyslog_stats, mut require_reconciled, mut missing_out) = (None, false, None);
     let mut inputs = Vec::new();
     let mut archive_timezone = "Asia/Karachi".to_owned();
     while let Some(flag) = it.next() {
@@ -140,6 +144,7 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
                 rsyslog_stats = Some(PathBuf::from(value(&mut it, &flag)?))
             }
             ("--require-reconciled", "audit") => require_reconciled = true,
+            ("--missing-out", "audit") => missing_out = Some(PathBuf::from(value(&mut it, &flag)?)),
             ("--inventory", "replay" | "audit") => {
                 inventory = Some(PathBuf::from(value(&mut it, &flag)?))
             }
@@ -178,6 +183,7 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, KafkaIoE
             inputs,
             rsyslog_stats,
             require_reconciled,
+            missing_out,
         },
         _ => Action::Verify { inputs },
     };
@@ -222,13 +228,23 @@ pub fn run(args: &Args) -> Result<u8, KafkaIoError> {
             inputs,
             rsyslog_stats,
             require_reconciled,
+            missing_out,
         } => {
+            if missing_out.is_some() && inputs.is_empty() {
+                return Err(usage("--missing-out needs --input"));
+            }
             if *require_reconciled && (inputs.is_empty() || rsyslog_stats.is_none()) {
                 return Err(usage(
                     "--require-reconciled needs --input and --rsyslog-stats",
                 ));
             }
-            let report = audit(&settings, inventory, inputs, rsyslog_stats.as_deref())?;
+            let report = audit(
+                &settings,
+                inventory,
+                inputs,
+                rsyslog_stats.as_deref(),
+                missing_out.as_deref(),
+            )?;
             println!("{}", report.to_json());
             if *require_reconciled && !report.is_reconciled() {
                 return Err(KafkaIoError::Mismatch(

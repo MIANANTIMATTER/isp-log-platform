@@ -245,3 +245,20 @@ Report hardware, versions, settings and data mix with every result (spec 13.1).
 | Event size p50 / p90 / p99 / max (bytes) | |
 | Number of routers; top-10 router share of events | |
 | Collapsed "message repeated" events per hour | |
+
+## 7. Forward path measured on the development laptop (Step 1.8)
+
+These are laptop numbers: Docker Desktop with 8 vCPU and 7.5 GiB, shared by every component. **They are
+not server numbers, and 4 GB/min is not claimed.** Details are in ADR 0020.
+
+| Offered rate | Lines | Result |
+|---|---:|---|
+| 2,000 MB/min | 3.6 million | 0 discards |
+| 2,200 MB/min | 3.6 million | 0 discards |
+| **2,400 MB/min** | 3.6 million | **0 discards: highest clean step** |
+| 2,600 MB/min | 3.6 million | 102,801 discards, all counted |
+
+Each run lasted under 30 seconds and the queues helped, so this is not a long-run capacity. The rate must be
+measured on the pilot VM or server (D-35). No disk size is assumed here. The forward queue stays at 50 GB
+(D-24), on its own filesystem of at least 55 GB.
+

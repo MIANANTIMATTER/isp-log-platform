@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use common::envelope::{decode_envelope, parse_ingest_id};
@@ -34,6 +34,37 @@ const REPEAT_TAIL: &[u8] = b" times: [";
 const MAX_REPEAT_DIGITS: usize = 9;
 /// Queues that belong to the forward.
 const FORWARD_QUEUE_PREFIX: &str = "isp_forward";
+
+/// A run of consecutive archive lines missing from Kafka, for backfill. Line numbers start at 1.
+/// It holds positions only, never log content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingRange {
+    /// Archive file.
+    pub file: String,
+    /// First missing line.
+    pub first_line: u64,
+    /// Last missing line.
+    pub last_line: u64,
+}
+
+impl MissingRange {
+    /// Lines in this range.
+    #[must_use]
+    pub fn lines(&self) -> u64 {
+        self.last_line - self.first_line + 1
+    }
+
+    /// The range as JSON.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "file": self.file,
+            "first_line": self.first_line,
+            "last_line": self.last_line,
+            "lines": self.lines(),
+        })
+    }
+}
 
 /// What rsyslog reports about the forward's queues.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -83,8 +114,8 @@ pub struct AuditReport {
     pub extra_lines: u64,
     /// Separate runs of consecutive missing lines, in file order.
     pub missing_runs: u64,
-    /// The longest runs as `[first line index, length]`. Positions only, never log content.
-    pub largest_missing_runs: Vec<(u64, u64)>,
+    /// The longest runs. Positions only, never log content.
+    pub missing_ranges: Vec<MissingRange>,
     /// rsyslog's counters, if a statistics file was given.
     pub rsyslog: Option<RsyslogCounts>,
 }
@@ -134,7 +165,7 @@ impl AuditReport {
             "missing_lines": self.missing_lines,
             "extra_lines": self.extra_lines,
             "missing_runs": self.missing_runs,
-            "largest_missing_runs": self.largest_missing_runs,
+            "missing_ranges": self.missing_ranges.iter().map(MissingRange::to_json).collect::<Vec<_>>(),
             "rsyslog_discarded": self.rsyslog.map(|c| c.discarded),
             "rsyslog_queued": self.rsyslog.map(|c| c.queued),
             "unexplained_lines": unexplained,
@@ -242,7 +273,8 @@ pub fn read_rsyslog_counts(path: &Path) -> Result<RsyslogCounts, KafkaIoError> {
 
 /// Reads the whole raw topic and classifies each record. With `inputs`, also finds exactly which
 /// lines differ from those files, counting identical lines one by one. With `rsyslog_stats`, also
-/// reconciles the difference against rsyslog's counters.
+/// reconciles the difference against rsyslog's counters. With `missing_out`, writes every missing
+/// range to a new file, one JSON object per line, for backfill.
 ///
 /// # Errors
 /// Fails if a file or the topic cannot be read, or the data exceeds the audit's memory limit.
@@ -251,7 +283,15 @@ pub fn audit(
     inventory_path: &Path,
     inputs: &[PathBuf],
     rsyslog_stats: Option<&Path>,
+    missing_out: Option<&Path>,
 ) -> Result<AuditReport, KafkaIoError> {
+    let writer = missing_out
+        .map(|path| {
+            File::create_new(path)
+                .map(BufWriter::new)
+                .map_err(|e| KafkaIoError::Io(format!("cannot create {}: {e}", path.display())))
+        })
+        .transpose()?;
     let inventory = load_inventory(
         inventory_path,
         &PlatformSettings::offline(AdmissionLimits::default()),
@@ -349,9 +389,73 @@ pub fn audit(
         }
     }
     if report.missing_lines > 0 {
-        locate_missing(settings, inputs, &balance, &mut report)?;
+        locate_missing(settings, inputs, &balance, writer, &mut report)?;
     }
     Ok(report)
+}
+
+/// Follows the lines of the files in order and closes a range at each gap or file change.
+#[derive(Default)]
+struct RangeTracker {
+    file: Option<PathBuf>,
+    line: u64,
+    start: Option<u64>,
+}
+
+impl RangeTracker {
+    fn close(&mut self, last_line: u64) -> Option<MissingRange> {
+        let first_line = self.start.take()?;
+        let file = self.file.as_ref()?.display().to_string();
+        Some(MissingRange {
+            file,
+            first_line,
+            last_line,
+        })
+    }
+
+    /// Records the next line and returns a range if this line ended one.
+    fn observe(&mut self, file: &Path, missing: bool) -> Option<MissingRange> {
+        let mut closed = None;
+        if self.file.as_deref() != Some(file) {
+            closed = self.close(self.line);
+            self.file = Some(file.to_path_buf());
+            self.line = 0;
+        }
+        self.line += 1;
+        if missing {
+            self.start.get_or_insert(self.line);
+        } else if closed.is_none() {
+            closed = self.close(self.line - 1);
+        }
+        closed
+    }
+
+    fn finish(&mut self) -> Option<MissingRange> {
+        self.close(self.line)
+    }
+}
+
+/// Keeps the largest ranges for the report and writes every range to the optional file.
+struct RangeSink {
+    writer: Option<BufWriter<File>>,
+    largest: Vec<MissingRange>,
+    count: u64,
+}
+
+impl RangeSink {
+    fn add(&mut self, range: MissingRange) -> Result<(), KafkaIoError> {
+        self.count += 1;
+        if let Some(writer) = &mut self.writer {
+            writeln!(writer, "{}", range.to_json())
+                .map_err(|e| KafkaIoError::Io(format!("cannot write missing ranges: {e}")))?;
+        }
+        self.largest.push(range);
+        if self.largest.len() > REPORTED_RUNS * 8 {
+            self.largest.sort_by_key(|r| std::cmp::Reverse(r.lines()));
+            self.largest.truncate(REPORTED_RUNS);
+        }
+        Ok(())
+    }
 }
 
 /// Walks the files in order and records where the missing lines are. For identical lines, the
@@ -360,6 +464,7 @@ fn locate_missing(
     settings: &KafkaSettings,
     inputs: &[PathBuf],
     balance: &HashMap<u128, i64>,
+    writer: Option<BufWriter<File>>,
     report: &mut AuditReport,
 ) -> Result<(), KafkaIoError> {
     let mut remaining: HashMap<u128, i64> = balance
@@ -376,17 +481,13 @@ fn locate_missing(
         Ok(())
     })?;
     let mut seen: HashMap<u128, i64> = HashMap::with_capacity(remaining.len());
-    let (mut index, mut run_start, mut run_length, mut count) = (0u64, 0u64, 0u64, 0u64);
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    let mut finish = |start: u64, length: u64, count: &mut u64| {
-        *count += 1;
-        runs.push((start, length));
-        if runs.len() > REPORTED_RUNS * 8 {
-            runs.sort_by_key(|run| std::cmp::Reverse(run.1));
-            runs.truncate(REPORTED_RUNS);
-        }
+    let mut tracker = RangeTracker::default();
+    let mut sink = RangeSink {
+        writer,
+        largest: Vec::new(),
+        count: 0,
     };
-    visit_lines(inputs, settings.max_message_bytes, |_, line, _| {
+    visit_lines(inputs, settings.max_message_bytes, |path, line, _| {
         let hash = line_hash(line);
         let mut missing = false;
         if let (Some(left), Some(total)) = (remaining.get_mut(&hash), copies.get(&hash)) {
@@ -397,25 +498,23 @@ fn locate_missing(
                 missing = true;
             }
         }
-        if missing {
-            if run_length == 0 {
-                run_start = index;
-            }
-            run_length += 1;
-        } else if run_length > 0 {
-            finish(run_start, run_length, &mut count);
-            run_length = 0;
+        if let Some(range) = tracker.observe(path, missing) {
+            sink.add(range)?;
         }
-        index += 1;
         Ok(())
     })?;
-    if run_length > 0 {
-        finish(run_start, run_length, &mut count);
+    if let Some(range) = tracker.finish() {
+        sink.add(range)?;
     }
-    runs.sort_by_key(|run| std::cmp::Reverse(run.1));
-    runs.truncate(REPORTED_RUNS);
-    report.missing_runs = count;
-    report.largest_missing_runs = runs;
+    if let Some(writer) = &mut sink.writer {
+        writer
+            .flush()
+            .map_err(|e| KafkaIoError::Io(format!("cannot write missing ranges: {e}")))?;
+    }
+    sink.largest.sort_by_key(|r| std::cmp::Reverse(r.lines()));
+    sink.largest.truncate(REPORTED_RUNS);
+    report.missing_runs = sink.count;
+    report.missing_ranges = sink.largest;
     Ok(())
 }
 
@@ -502,6 +601,41 @@ mod tests {
                 queued: 1
             }
         );
+    }
+
+    #[test]
+    fn missing_ranges_are_per_file_and_one_based() {
+        let (a, b) = (Path::new("/archive/00.log"), Path::new("/archive/01.log"));
+        let mut tracker = RangeTracker::default();
+        let mut ranges = Vec::new();
+        for (file, missing) in [
+            (a, false),
+            (a, true),
+            (a, true),
+            (a, false),
+            (a, true),
+            (b, true),
+            (b, true),
+            (b, false),
+            (b, true),
+        ] {
+            ranges.extend(tracker.observe(file, missing));
+        }
+        ranges.extend(tracker.finish());
+        let got: Vec<(&str, u64, u64)> = ranges
+            .iter()
+            .map(|r| (r.file.as_str(), r.first_line, r.last_line))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("/archive/00.log", 2, 3),
+                ("/archive/00.log", 5, 5),
+                ("/archive/01.log", 1, 2),
+                ("/archive/01.log", 4, 4),
+            ]
+        );
+        assert_eq!(ranges.iter().map(MissingRange::lines).sum::<u64>(), 6);
     }
 
     #[test]

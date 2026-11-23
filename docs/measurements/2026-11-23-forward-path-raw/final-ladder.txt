@@ -1,0 +1,11 @@
+[22:19:16] running rate-ladder
+[22:20:43] ladder 2000 MB/min: achieved 2000, discarded 0, unexplained 0
+[22:22:29] ladder 2200 MB/min: achieved 2200, discarded 0, unexplained 0
+[22:24:19] ladder 2400 MB/min: achieved 2400, discarded 0, unexplained 0
+[22:26:23] ladder 2600 MB/min: achieved 2600, discarded 102801, unexplained 0
+{"scenario": "ladder 2000 MB/min", "passed": true, "sent": 3600000, "archive": 3600000, "kafka_records": 3600000, "unique_lines": 3600000, "retry_copies": 0, "missing": 0, "extra": 0, "rsyslog_discarded": 0, "rsyslog_queued": 0, "unexplained": 0, "target_mb_per_min": 2000, "achieved_mb_per_min": 2000, "zero_discards": true, "send_seconds": 26.9, "elapsed_seconds": 428}
+{"scenario": "ladder 2200 MB/min", "passed": true, "sent": 3600000, "archive": 3600000, "kafka_records": 3600000, "unique_lines": 3600000, "retry_copies": 0, "missing": 0, "extra": 0, "rsyslog_discarded": 0, "rsyslog_queued": 0, "unexplained": 0, "target_mb_per_min": 2200, "achieved_mb_per_min": 2200, "zero_discards": true, "send_seconds": 24.4, "elapsed_seconds": 428}
+{"scenario": "ladder 2400 MB/min", "passed": true, "sent": 3600000, "archive": 3600000, "kafka_records": 3600000, "unique_lines": 3600000, "retry_copies": 0, "missing": 0, "extra": 0, "rsyslog_discarded": 0, "rsyslog_queued": 0, "unexplained": 0, "target_mb_per_min": 2400, "achieved_mb_per_min": 2400, "zero_discards": true, "send_seconds": 22.4, "elapsed_seconds": 428}
+{"scenario": "ladder 2600 MB/min", "passed": true, "sent": 3600000, "archive": 3600000, "kafka_records": 3497199, "unique_lines": 3497199, "retry_copies": 0, "missing": 102801, "extra": 0, "rsyslog_discarded": 102801, "rsyslog_queued": 0, "unexplained": 0, "target_mb_per_min": 2600, "achieved_mb_per_min": 2600, "zero_discards": false, "send_seconds": 20.7, "elapsed_seconds": 428}
+{"scenario": "highest rate with 0 discards", "passed": true, "highest_mb_per_min": 2400, "lines_per_step": 3600000, "elapsed_seconds": 428}
+5 of 5 scenarios passed

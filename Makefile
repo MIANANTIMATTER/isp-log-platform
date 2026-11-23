@@ -24,6 +24,15 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 STATIC_TARGET := x86_64-unknown-linux-musl
 STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay target/$(STATIC_TARGET)/release/isp-forward
 
+# Forward end-to-end test (ADR 0020). Small enough for CI. The rate runs need a real machine:
+#   python3 scripts/e2e_forward.py --only rates --only rate-ladder --rate-lines 3600000
+E2E_BIN_DIR ?= target/$(STATIC_TARGET)/release
+E2E_LINES ?= 50000
+E2E_IMPACT_LINES ?= 100000
+E2E_IMPACT_RATE ?= 200mb-min
+E2E_SCENARIOS ?= config exact byte-identical repeat receiver-crash connection-reset receiver-restart kafka-down rsyslog-restart \
+	rsyslog-restart-undrained buffer-full queue-filesystem unknown forged archive-impact
+
 # Development services (ADR 0015). The password is generated into a git-ignored file.
 DEV_COMPOSE := docker compose -f deploy/dev/compose.yaml
 DEV_ENV := deploy/dev/.env
@@ -98,6 +107,10 @@ test-integration: dev-up ## Run catalog and Kafka tests against the development 
 	@ISP_TEST_KAFKA_KILL='docker compose -f $(CURDIR)/deploy/dev/compose.yaml kill kafka' \
 		ISP_TEST_KAFKA_START='docker compose -f $(CURDIR)/deploy/dev/compose.yaml start kafka' \
 		cargo test --locked -p kafka-io --test broker -- --ignored --test-threads=1
+
+test-e2e: ## Forward path end to end in throwaway containers (needs Docker and make build-static)
+	@python3 scripts/e2e_forward.py --bin-dir $(E2E_BIN_DIR) --lines $(E2E_LINES) --impact-lines $(E2E_IMPACT_LINES) \
+		--impact-rate $(E2E_IMPACT_RATE) $(foreach s,$(E2E_SCENARIOS),--only $(s))
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)

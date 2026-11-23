@@ -42,9 +42,9 @@ parser-core = { path = "crates/parser-core" }
 parser-mikrotik = { path = "crates/parser-mikrotik" }
 segment-writer = { path = "crates/segment-writer" }
 # Segment storage. RUSTSEC-2026-0391 requires zstd >= 0.14.3 (locked in Cargo.lock).
-arrow-array = "=60.1.0"
-arrow-schema = "=60.1.0"
-parquet = { version = "=60.1.0", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "=60.2.0"
+arrow-schema = "=60.2.0"
+parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "zstd"] }
 sha2 = "=0.11.1"
 # Kafka (ADR 0019). Static C client without TLS or SASL: brokers are on loopback.
 rdkafka = { version = "=0.40.0", default-features = false, features = ["zstd", "libz-static", "naive-runtime"] }

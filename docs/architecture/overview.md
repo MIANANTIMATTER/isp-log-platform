@@ -48,7 +48,7 @@ The multi-server layout in `docs/deployment/production-plan.md` is the future sc
 | Component | Responsibility | Scales by | State |
 |---|---|---|---|
 | rsyslog (existing) | Receive syslog on :514, write the archive, forward a copy | not scaled by this platform | archive files, bounded forward queue |
-| Collector (Vector) | Receive the local forward, attach the envelope, produce to Kafka | more collectors in the multi-node path | bounded disk buffer |
+| Collector (`isp-forward`, ADR 0020) | Receive the local forward, build the envelope, produce to Kafka, acknowledge after Kafka | more collectors in the multi-node path | stateless; rsyslog's bounded queue holds unacknowledged lines |
 | Kafka | Durable decoupling, burst absorption, replay | partitions now; brokers in the multi-node path | single-copy log (ADR 0014) |
 | Parser workers | Device resolution, envelope + timestamp, vendor adapters, validation, quarantine | consumer-group members | stateless (offsets in Kafka) |
 | Segment writers | Windowing, sorting, Parquet/Zstd, checksums, publication, index | writer shards | in-progress files, catalog |
@@ -61,7 +61,7 @@ Data plane, storage, query/control plane and UI remain separate services (spec 1
 ## Tenancy (ADR 0010)
 
 - The tenant comes **only** from the transport source in device inventory. On the live path that is
-  rsyslog's `fromhost-ip`, never Vector's `127.0.0.1` peer. All devices behind one source address
+  rsyslog's `fromhost-ip`, never the receiver's `127.0.0.1` peer. All devices behind one source address
   belong to one tenant. Unknown senders are quarantined as `UNKNOWN_DEVICE`.
 - The device comes from `(source address, reported router name)`; a mismatch is quarantined, not
   guessed.

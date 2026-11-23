@@ -13,7 +13,8 @@ topic is recreated (ADR 0008), bound disk use, and state exactly what an acknowl
 
 **Envelope.** Each `raw.syslog` record is one `IngestEnvelope` (Protobuf, version 1) holding the receive
 time, collector, sender address, device, tenant and the original bytes. Non-UTF-8 bytes survive
-exactly. A Vector 0.61.0 test confirmed it can write this format. A record is size-checked before
+exactly. A Vector 0.61.0 test confirmed it can write this format (ADR 0020 later chose `isp-forward` as
+the writer and added `ingest_id`). A record is size-checked before
 decoding, and one that fails goes to quarantine as `INVALID_ENVELOPE`.
 
 **The envelope's device and tenant are for routing only.** The ingest worker resolves identity again

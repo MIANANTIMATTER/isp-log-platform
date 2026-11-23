@@ -15,7 +15,7 @@ that already runs rsyslog on port 514 and writes the current log archive
 
 1. All services run on the one host as separate, hardened systemd units, installed by Ansible so the
    host can be rebuilt from git.
-2. **Ingress:** existing rsyslog on :514 -> forwarded copy -> Vector on `127.0.0.1:5514` -> Kafka ->
+2. **Ingress** (receiver changed from Vector to `isp-forward` by ADR 0020): existing rsyslog on :514 -> forwarded copy -> Vector on `127.0.0.1:5514` -> Kafka ->
    Rust workers. Routers are not reconfigured.
 3. **The existing archive has priority over the platform.** The forward uses its own bounded,
    disk-assisted queue. If the platform is slow or down, rsyslog keeps writing files; when the queue

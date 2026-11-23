@@ -92,7 +92,7 @@ try:
     print(f"--- after rsyslog restart: delivered {before} -> {s.delivered()}")
     print("internal:", e.shell(s.collector, "cat /var/log/isp-forward/internal.log 2>/dev/null | sed -E 's/^[A-Z][a-z]+ +[0-9]+ [0-9:]+ [^ ]+ //' | cut -c1-170 | sed -E 's/[0-9]+/N/g' | sort | uniq -c | sort -rn | head -10", check=False)[1])
     report = s.audit()
-    print("--- audit", {k: report[k] for k in ("records", "missing_lines", "extra_lines", "invalid_envelope", "missing_runs", "largest_missing_runs")})
+    print("--- audit", {k: report[k] for k in ("records", "missing_lines", "extra_lines", "invalid_envelope", "missing_runs", "missing_ranges")})
 finally:
     e.clean_up()
     w.close()

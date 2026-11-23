@@ -28,13 +28,14 @@ Project dependencies (pinned in the repo, installed per checkout):
 | pbjson / pbjson-build / pbjson-types | **0.9.0** | `Cargo.toml`, `Cargo.lock` | proto3 JSON (golden fixtures) |
 | serde / serde_json | **1.0.229 / 1.0.154** | `Cargo.toml`, `Cargo.lock` | JSON in tests |
 | jiff / jiff-tzdb | **0.2.39 / 0.1.9** | `Cargo.toml`, `Cargo.lock` | Time conversion with a timezone database bundled into the binary. `chrono` is not used directly because RustSec lists it as unmaintained |
-| parquet / arrow-array / arrow-schema | **60.1.0** | `Cargo.toml`, `Cargo.lock` | Segment files |
+| parquet / arrow-array / arrow-schema | **60.2.0** (RUSTSEC-2026-0595 fixed) | `Cargo.toml`, `Cargo.lock` | Segment files |
 | zstd / zstd-safe / zstd-sys | **0.14.3 / 8.2.0 / 2.1.2** | `Cargo.lock` | Compression; RUSTSEC-2026-0391 requires zstd >= 0.14.3 |
 | sha2 | **0.11.1** | `Cargo.toml`, `Cargo.lock` | Segment checksums |
 | proptest | **1.12.0** | `Cargo.toml`, `Cargo.lock` | Property tests only |
 | criterion | **0.8.2** | `Cargo.toml`, `Cargo.lock` | Benchmarks only |
 | rdkafka | **0.40.0** (librdkafka 2.16.0, static, no TLS or SASL) | `Cargo.toml`, `Cargo.lock` | Kafka client (ADR 0019) |
 | kafka-protocol | **0.18.0** | `Cargo.toml`, `Cargo.lock` | Reads Kafka topic IDs |
+| socket2 | **0.6.5** | `Cargo.toml`, `Cargo.lock` | `isp-replay` binds each router's source address |
 | postgres | **0.19.14** | `Cargo.toml`, `Cargo.lock` | Catalog client (ADR 0017) |
 | jsonschema | **0.62.0** (no HTTP resolver) | `Cargo.toml`, `Cargo.lock` | Validates the inventory at load time (ADR 0018) |
 | serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
@@ -199,7 +200,7 @@ C library, so the static build also needs `musl-gcc`:
 
 ```bash
 sudo apt-get install -y musl-tools   # once
-make build-static                    # isp-parse, isp-segment, isp-catalog and isp-kafka
+make build-static                    # isp-parse, isp-segment, isp-catalog, isp-kafka, isp-inventory, isp-replay, isp-forward
 ```
 
 Without `musl-tools` on the machine, run the same `make build-static` in a throwaway container. The Step 1.4
@@ -249,11 +250,50 @@ make test-integration  # catalog and Kafka tests, including a broker crash
 make dev-down          # stop it and keep its data
 ```
 
+## Forward end-to-end test (ADR 0020)
+
+`scripts/e2e_forward.py` runs rsyslog, `isp-forward`, Kafka and a sender in throwaway containers on an
+internal Docker network with no route out. It uses only the Python standard library and the Docker
+Engine API, and it applies nothing to a real host.
+
+```bash
+make build-static
+make test-e2e                # the CI scenarios, with fictional data
+
+# Longer runs on a real machine:
+python3 scripts/e2e_forward.py --only rates --rate-lines 2400000
+python3 scripts/e2e_forward.py --only rate-ladder --rate-lines 3600000
+python3 scripts/e2e_forward.py --only archive-impact --impact-lines 2400000
+
+# Real sample: memory-only containers, counts only, never inside the repository.
+python3 scripts/e2e_forward.py --only config \
+  --real-log ~/isp-samples/rsys.log --real-inventory ~/isp-samples/derived-inventory.yaml
+```
+
+A run removes only the containers it created. If a run is killed, its containers stay and must be
+stopped by hand. The comparison benches behind ADR 0020 are in `scripts/bench/forward/`.
+
+These versions are installed only inside throwaway test images, never on the host:
+
+| Component | Version / pin | Used for |
+|---|---|---|
+| Rocky Linux base | `rockylinux:9.9-minimal@sha256:a406c7ac6e6e07e390e3168ba5ec5a76de7c35e9c8ba23331a78ed684f6c6097` | Test image |
+| rsyslog | 8.2604.0-4.el9_9.1 (includes `omhttp`) | Forward under test |
+| nftables | 1.0.9-9.el9_8 | Port 5514 rule |
+| firewalld | 1.3.4-20.el9_8 | L1 allowlist check |
+| iproute | 6.17.0-3.el9 | Router source addresses |
+| procps-ng | 3.3.17-15.el9 | Process checks |
+| checkpolicy | 3.6-1.el9 | SELinux module build |
+| policycoreutils | 3.6-9.el9 | SELinux module build |
+| rsyslog-kafka, rsyslog-relp | 8.2604.0-4.el9_9.1 | ADR 0020 comparison only |
+| librdkafka, librelp | 1.6.1-102.el9, 1.10.0-7.el9 | ADR 0020 comparison only |
+| Vector | `timberio/vector@sha256:f6c23b5a7e16fb2838d33619ef7acf4bad2289a7cf22bc90efc2371f520c4ea2` (0.61.0-debian) | ADR 0020 comparison only |
+
 ## CI
 
 `.github/workflows/ci.yml` installs the same pinned versions (Rust from `rust-toolchain.toml`,
 `BUF_VERSION`, `CARGO_DENY_VERSION`, `PROTOC_VERSION` + sha256, Python 3.14 via
-actions/setup-python v7.1.0), runs `make venv` and then `make check`. `buf breaking` compares
+actions/setup-python v7.1.0), runs `make venv` and then `make check`. A separate job builds the static binaries and runs `make test-e2e`. `buf breaking` compares
 against the PR base branch, or the previous commit on push (`BREAKING_REF`); it is skipped with a
 message while the baseline has no proto yet. **When you bump a tool version,
 update this file, `rust-toolchain.toml` and `ci.yml` in the same commit.**

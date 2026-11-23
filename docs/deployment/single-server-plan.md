@@ -14,7 +14,7 @@
 Routers (MikroTik / BNG / Cisco / Huawei) ──syslog──► :514
                                                        │
 ┌──────────────────────── ONE ROCKY LINUX 9 SERVER ────┼──────────────────────────┐
-│  rsyslog (existing, :514)  ──forward copy──►  Vector (127.0.0.1:5514)           │
+│  rsyslog (existing, :514)  ──forward copy──►  isp-forward (127.0.0.1:5514)      │
 │                                                   │                             │
 │                                       Kafka (single node, KRaft)                │
 │                                                   │                             │
@@ -63,26 +63,18 @@ All data volumes use **XFS**, encrypted with **LUKS**.
 
 ## 4. Same server as the current rsyslog log server (CONFIRMED by owner)
 
-If rsyslog already listens on port 514 on this same server, Vector **cannot** also listen on 514.
+If rsyslog already listens on port 514 on this same server, nothing else can listen on 514.
 
-**Plan:** leave **rsyslog on 514** as the front door. It keeps writing the existing `<log-archive>/...` files and **also forwards a copy** to Vector on `127.0.0.1:5514`. Routers don't need any change.
+**Plan:** leave **rsyslog on 514** as the front door. It keeps writing the existing `<log-archive>/...` files and **also forwards a copy** to `isp-forward` on `127.0.0.1:5514` (ADR 0020). Routers don't need any change.
 
 **Protect the existing logging. It is the current evidence store:**
 - Back up `/etc/rsyslog.conf` and `/etc/rsyslog.d/` before any change. Validate with `rsyslogd -N1` before restarting.
-- The forward action gets its **own bounded, disk-assisted queue**. If Vector or Kafka is down or slow, rsyslog must **keep writing the existing files**. The forward must never block or slow the file writing. Queue size and fill level are alerted.
+- The forward action gets its **own bounded, disk-assisted queue**. If `isp-forward` or Kafka is down or slow, rsyslog must **keep writing the existing files**. The forward must never block or slow the file writing. Queue size and fill level are alerted.
 - New-platform data goes on **different disks** from `<log-archive>`. If that is not possible, use hard disk quotas and alerts so the new platform can never fill the old log disk.
 - Cap the new services' CPU/RAM with systemd, so the existing rsyslog (2 GB/min of writes) is never starved.
 - Rollback = remove the forward snippet and restart rsyslog. The old system is exactly as before.
 
-Preview of the forward snippet. **Do not apply until Phase 1 pilot passes.** The agent finalizes it.
-```
-# /etc/rsyslog.d/90-forward-isp-platform.conf
-action(type="omfwd" target="127.0.0.1" port="5514" protocol="tcp"
-       queue.type="LinkedList" queue.filename="fwd_isp_platform"
-       queue.maxDiskSpace="50g" queue.saveOnShutdown="on"
-       queue.size="200000" queue.timeoutEnqueue="0"
-       action.resumeRetryCount="-1")
-```
+The forward is in `deploy/rsyslog/90-forward-isp-platform.conf`. **Do not apply it until the Phase 1 pilot passes.** Follow [`docs/runbooks/rsyslog-forward.md`](../runbooks/rsyslog-forward.md).
 
 Later, once the new platform is trusted, the old files can be turned off, with rsyslog kept as a forwarder only. Also turn off repeat-message suppression: `$RepeatedMsgReduction off`.
 
@@ -104,7 +96,7 @@ Later, once the new platform is trusted, the old files can be turned off, with r
 | Kafka | Disk I/O heavy; moderate RAM (page cache) |
 | PostgreSQL | Small: 4–8 GB RAM |
 | Go API + DataFusion search | Bursty CPU/RAM during searches. Cap with `MemoryMax` so a big search can't starve ingestion |
-| Vector, monitoring | Small |
+| `isp-forward`, monitoring | Small |
 
 **Ingestion has priority over search.** If the server is overloaded, searches slow down. Log collection must never stop.
 

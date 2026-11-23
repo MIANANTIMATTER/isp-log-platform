@@ -50,6 +50,8 @@ pub struct Metrics {
     pub ids_recovered: AtomicU64,
     /// Connections refused at the connection limit.
     pub connections_refused: AtomicU64,
+    /// Lines handed to Kafka and not yet acknowledged.
+    pub lines_in_flight: AtomicU64,
     /// Time spent parsing and queueing batches.
     pub batch_prepare_micros: AtomicU64,
     /// Time spent waiting for Kafka to acknowledge batches.
@@ -132,6 +134,11 @@ impl Metrics {
                 value.load(Ordering::Relaxed)
             );
         }
+        let _ = writeln!(
+            out,
+            "# TYPE isp_forward_lines_in_flight gauge\nisp_forward_lines_in_flight {}",
+            self.lines_in_flight.load(Ordering::Relaxed)
+        );
         out.push_str("# TYPE isp_forward_source_lines_total counter\n");
         out.push_str("# TYPE isp_forward_source_last_seen_seconds gauge\n");
         let sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);

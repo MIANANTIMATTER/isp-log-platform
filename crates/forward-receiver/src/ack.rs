@@ -14,6 +14,9 @@ use rdkafka::producer::{BaseRecord, DeliveryResult, Producer, ProducerContext, T
 use crate::ForwardError;
 
 const QUEUE_FULL_WAIT: Duration = Duration::from_millis(5);
+/// rsyslog waits for each batch, and replays a failed batch one line at a time, so waiting to fill
+/// Kafka batches would make recovery slow. Batches of 1,024 lines already fill them.
+const MAX_LINGER_MS: u32 = 2;
 
 #[derive(Debug)]
 struct Progress {
@@ -121,7 +124,10 @@ impl BatchProducer {
                 settings.max_in_flight.to_string(),
             )
             .set("compression.type", &settings.compression)
-            .set("linger.ms", settings.linger_ms.to_string())
+            .set(
+                "linger.ms",
+                settings.linger_ms.min(MAX_LINGER_MS).to_string(),
+            )
             .set("partitioner", &settings.partitioner)
             .set("batch.size", MAX_BATCH_BYTES.to_string())
             .set(

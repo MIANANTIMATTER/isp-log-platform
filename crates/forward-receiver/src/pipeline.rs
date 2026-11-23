@@ -193,6 +193,9 @@ pub fn process(context: &Context, body: &[u8]) -> Outcome {
         .retries_suppressed
         .fetch_add(claim.suppressed, Ordering::Relaxed);
     let provisional = Arc::new(BatchAck::new(claim.send.len() as u64));
+    metrics
+        .lines_in_flight
+        .fetch_add(claim.send.len() as u64, Ordering::Relaxed);
 
     let snapshot = context.inventory.snapshot();
     let sent = send_all(context, &snapshot, &frames, &claim.send, &provisional);
@@ -208,6 +211,9 @@ pub fn process(context: &Context, body: &[u8]) -> Outcome {
     };
     let queued = Instant::now();
     let failed = provisional.wait();
+    metrics
+        .lines_in_flight
+        .fetch_sub(claim.send.len() as u64, Ordering::Relaxed);
     let micros =
         |from: Instant, to: Instant| u64::try_from((to - from).as_micros()).unwrap_or(u64::MAX);
     metrics

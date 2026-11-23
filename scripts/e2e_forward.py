@@ -318,6 +318,8 @@ class Workspace:
         (self.cfg / "vector.yaml").write_text(vector)
         shutil.copy(ROOT / "deploy/firewall/isp-forward-5514.nft", self.cfg / "isp-forward-5514.nft")
         shutil.copy(ROOT / "deploy/rsyslog/preflight-forward.sh", self.cfg / "preflight-forward.sh")
+        shutil.copy(ROOT / "deploy/rsyslog/pre-restart-check.sh", self.cfg / "pre-restart-check.sh")
+        shutil.copy(ROOT / "tests/e2e/fixtures/empty-message.log", self.cfg / "empty-message.log")
         (self.cfg / "watch.py").write_text(WATCH)
         (self.cfg / "probe.py").write_text(PROBE)
         platform = (ROOT / "configs/platform.example.yaml").read_text()
@@ -453,7 +455,8 @@ class Stack:
 
     def stop_rsyslog(self):
         code, _ = shell(self.collector, "kill -TERM $(cat /run/rsyslogd.pid); for i in $(seq 1 720); do "
-                                        "pgrep -x rsyslogd >/dev/null || { rm -f /run/rsyslogd.pid; exit 0; }; sleep 0.25; done; exit 1",
+                                        "ps -C rsyslogd -o stat= | grep -qv '^Z' || { rm -f /run/rsyslogd.pid; exit 0; }; "
+                                        "sleep 0.25; done; exit 1",
                         check=False)
         if code != 0:
             raise Failure("rsyslog did not stop within 180 seconds")
@@ -497,9 +500,14 @@ class Stack:
         shell(self.sender, "rm -rf /work/synth")
         return json.loads(execute(self.sender, arguments)[1])
 
-    def send(self, inputs=("/work/synth",), rate="max", inventory="/cfg/devices.yaml"):
+    def pre_restart_check(self, timeout=60):
+        """Exit code of the pre-restart check script. Zero means it is safe to restart rsyslog."""
+        return shell(self.collector, f"bash /cfg/pre-restart-check.sh --timeout {timeout} --stats-max-age 5",
+                     check=False, timeout=timeout + 30)[0]
+
+    def send(self, inputs=("/work/synth",), rate="max", inventory="/cfg/devices.yaml", transport="tcp"):
         arguments = ["/isp/isp-replay", "send", "--target", f"{COLLECTOR_IP}:514", "--rate", rate,
-                     "--inventory", inventory, "--default-source", UNKNOWN_IP]
+                     "--transport", transport, "--inventory", inventory, "--default-source", UNKNOWN_IP]
         for item in inputs:
             arguments += ["--input", item]
         return json.loads(execute(self.sender, arguments)[1])
@@ -543,10 +551,12 @@ class Stack:
                 "discarded_full": sum(q.get("discarded.full", 0) for q in queues.values()),
                 "discarded_nf": sum(q.get("discarded.nf", 0) for q in queues.values())}
 
-    def audit(self, compare=True):
+    def audit(self, compare=True, missing_out=None):
         arguments = ["/isp/isp-kafka", "audit", "--config", "/cfg/platform.yaml", "--inventory", "/cfg/devices.yaml"]
         if compare:
             arguments += ["--input", "/archive", "--rsyslog-stats", "/var/log/isp-forward/rsyslog-stats.log"]
+        if missing_out:
+            arguments += ["--missing-out", missing_out]
         return json.loads(execute(self.collector, arguments)[1])
 
     def nudge(self):
@@ -557,23 +567,25 @@ class Stack:
         put_text(self.sender, "/work/nudge/nudge.log", lines)
         self.send(inputs=("/work/nudge",))
 
-    def settle(self, quiet_seconds=6, timeout=480):
+    def settle(self, quiet_seconds=6, timeout=480, stuck_limit=150):
         """Waits until the forward has nothing left to do, then reconciles."""
         deadline = time.time() + timeout
-        last, stable_since, nudges = None, time.time(), 0
+        last, stable_since, last_nudge = None, time.time(), time.time()
         while time.time() < deadline:
             queued = self.queue_totals()["size"]
             state = (self.archive_lines(), queued, self.delivered())
-            if state != last:
-                last, stable_since = state, time.time()
-            elif time.time() - stable_since >= quiet_seconds:
-                if queued == 0:
-                    break
-                if nudges >= 4:
-                    break
-                self.nudge()
-                nudges += 1
+            if state != last and state[1:] != (last or (0, None, None))[1:]:
                 stable_since = time.time()
+            last = state
+            quiet = time.time() - stable_since
+            if queued == 0 and quiet >= quiet_seconds:
+                break
+            if queued > 0 and quiet >= stuck_limit:
+                break
+            # rsyslog's disk queue can hold its last lines until another line arrives.
+            if queued > 0 and quiet >= quiet_seconds and time.time() - last_nudge >= 15:
+                self.nudge()
+                last_nudge = time.time()
             time.sleep(0.5)
         time.sleep(2.2)
         return self.audit()
@@ -726,7 +738,19 @@ def scenario_exact(workspace, lines):
                   **accounted(stack, sent["lines"], report), per_source_counters=routers_seen, last_seen_gauges=last_seen)
 
 
-RATE_RUNS = (("2gb-min", 2000, True), ("4gb-min", 4000, True), ("3x-peak", 12000, False))
+def scenario_byte_identical(workspace):
+    """An empty message: rsyslog's archive format adds a space that a normal template does not."""
+    stack = Stack(workspace)
+    sent = stack.send(inputs=("/cfg/empty-message.log",))
+    report = stack.settle(quiet_seconds=3)
+    return result("empty message stays byte-identical", lossless(stack, sent["lines"], report)
+                  and report["unique_lines"] == sent["lines"], **accounted(stack, sent["lines"], report))
+
+
+# Only 2 GB/min is a pass requirement on the test laptop. Higher rates are measured, never claimed:
+# the real capacity must be measured on the pilot server.
+RATE_RUNS = (("2gb-min", 2000, True), ("4gb-min", 4000, False), ("3x-peak", 12000, False))
+RATE_LADDER_MB_PER_MIN = (2000, 2200, 2400, 2600, 2800, 3000, 3200, 3600, 4000)
 
 
 def scenario_rates(workspace, lines):
@@ -757,6 +781,29 @@ def scenario_rates(workspace, lines):
                            target_mb_per_min=target, achieved_mb_per_min=achieved, target_reached=reached,
                            send_seconds=round(sent["seconds"], 1), end_to_end_seconds=round(seconds, 1),
                            end_to_end_mb_per_min=round(sent["bytes"] * 60 / max(seconds, 0.001) / 1_000_000)))
+    return rows
+
+
+def scenario_rate_ladder(workspace, lines):
+    """Raises the rate until the first discard. The last clean step is this machine's figure."""
+    rows, highest = [], 0
+    for rate in RATE_LADDER_MB_PER_MIN:
+        stack = Stack(workspace)
+        stack.synth(lines, repeat_percent=5)
+        sent = stack.send(rate=f"{rate}mb-min")
+        report = stack.settle()
+        achieved = round(sent["megabytes_per_minute"])
+        clean = (report["reconciled"] and report["missing_lines"] == 0 and report["retry_copies"] == 0
+                 and achieved >= rate * 0.97)
+        print(f"[{time.strftime('%H:%M:%S')}] ladder {rate} MB/min: achieved {achieved}, "
+              f"discarded {report['rsyslog_discarded']}, unexplained {report['unexplained_lines']}", file=sys.stderr, flush=True)
+        rows.append(result(f"ladder {rate} MB/min", report["reconciled"], **accounted(stack, sent["lines"], report),
+                           target_mb_per_min=rate, achieved_mb_per_min=achieved, zero_discards=clean,
+                           send_seconds=round(sent["seconds"], 1)))
+        if not clean:
+            break
+        highest = rate
+    rows.append(result("highest rate with 0 discards", highest >= 2000, highest_mb_per_min=highest, lines_per_step=lines))
     return rows
 
 
@@ -817,7 +864,7 @@ def interrupted(workspace, lines, name, interrupt, **stack_options):
     metrics = stack.metrics()
     suppressed = re.search(r"^isp_forward_retries_suppressed_total (\d+)", metrics, flags=re.M)
     recovered = re.search(r"^isp_forward_ids_recovered_total (\d+)", metrics, flags=re.M)
-    return result(name, lossless(stack, sent, report) and report["retry_copies"] == 0,
+    return result(name, lossless(stack, sent, report),
                   **accounted(stack, sent, report),
                   retries_suppressed=int(suppressed.group(1)) if suppressed else None,
                   ids_recovered=int(recovered.group(1)) if recovered else None)
@@ -848,7 +895,9 @@ def scenario_crash_under_load(workspace, lines, crashes=4):
     report = stack.settle(quiet_seconds=8)
     suppressed += counter(stack.metrics(), "isp_forward_retries_suppressed_total")
     # This is overload plus crashes, so counted discards are allowed. Unexplained lines and copies are not.
-    return result("receiver crash under load", report["reconciled"] and report["retry_copies"] == 0
+    # A record the broker was still writing when the receiver died can reach Kafka twice. It carries
+    # the same ingest id, so it is identified exactly, counted, and left out (ADR 0020).
+    return result("receiver crash under load", report["reconciled"] and report["extra_lines"] == 0
                   and report["invalid_envelope"] == 0 and stack.archive_lines() == sent + stack.nudged,
                   **accounted(stack, sent, report), crashes=crashes, retries_suppressed=suppressed,
                   offered_mb_per_min=round(holder["report"]["megabytes_per_minute"]))
@@ -874,18 +923,50 @@ def crash_kafka(stack):
 
 
 def scenario_rsyslog_restart(workspace, lines):
-    """A planned rsyslog restart with the forward backed up: the saved queue keeps every line and id."""
+    """The documented procedure: the pre-restart check passes, then rsyslog restarts under live UDP."""
     stack = Stack(workspace)
     stack.synth(lines, repeat_percent=0)
-    stack.pause_receiver()
+    holder = {}
+
+    def run():
+        holder["report"] = stack.send(rate=interruption_rate(lines), transport="udp")
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(5)
+    check = stack.pre_restart_check()
+    stack.stop_rsyslog()
+    stack.start_rsyslog()
+    thread.join()
+    report = stack.settle(quiet_seconds=8)
+    # UDP lines that arrive while rsyslog is down reach neither the archive nor Kafka.
+    return result("rsyslog restart after the check", check == 0 and report["reconciled"] and report["missing_lines"] == 0
+                  and report["extra_lines"] == 0 and report["retry_copies"] == 0,
+                  pre_restart_check_passed=check == 0, udp_refused=holder["report"]["udp_refused"],
+                  **accounted(stack, holder["report"]["lines"], report))
+
+
+def scenario_rsyslog_restart_undrained(workspace, lines):
+    """Known limitation: the check refuses, and if rsyslog restarts anyway the gap is found exactly."""
+    stack = Stack(workspace)
+    stack.synth(lines, repeat_percent=0)
+    kill(stack.receiver)
     sent = stack.send()["lines"]
     stack.wait_for_archive(sent)
     time.sleep(2)
+    check = stack.pre_restart_check(timeout=4)
     stack.stop_rsyslog()
     stack.start_rsyslog()
-    stack.resume_receiver()
-    report = stack.settle(quiet_seconds=8)
-    return result("rsyslog restart", lossless(stack, sent, report), **accounted(stack, sent, report))
+    start(stack.receiver)
+    stack.settle(quiet_seconds=8)
+    report = stack.audit(missing_out="/var/log/isp-forward/missing.jsonl")
+    _, listed = shell(stack.collector, "cat /var/log/isp-forward/missing.jsonl")
+    ranges = [json.loads(line) for line in listed.splitlines()]
+    listed_lines = sum(item["lines"] for item in ranges)
+    detected = report["missing_lines"] == listed_lines and (report["missing_lines"] == 0 or not report["reconciled"])
+    return result("rsyslog restart without the check", check != 0 and detected and stack.archive_lines() == sent + stack.nudged,
+                  pre_restart_check_refused=check != 0, loss_detected=report["missing_lines"] > 0,
+                  missing_ranges=len(ranges), lines_in_ranges=listed_lines, **accounted(stack, sent, report))
 
 
 def scenario_queue_full(workspace, lines):
@@ -1074,6 +1155,7 @@ def main():
     runners = {
         "config": lambda: scenario_config(workspace),
         "exact": lambda: scenario_exact(workspace, args.lines),
+        "byte-identical": lambda: scenario_byte_identical(workspace),
         "repeat": lambda: scenario_repeat(workspace, args.lines),
         "receiver-crash": lambda: interrupted(workspace, args.lines, "receiver crash", crash_receiver),
         "crash-under-load": lambda: scenario_crash_under_load(workspace, args.rate_lines or args.lines),
@@ -1081,14 +1163,17 @@ def main():
         "receiver-restart": lambda: interrupted(workspace, args.lines, "receiver planned restart", restart_receiver),
         "kafka-down": lambda: interrupted(workspace, args.lines, "Kafka down", crash_kafka, kafka_persistent=True),
         "rsyslog-restart": lambda: scenario_rsyslog_restart(workspace, args.lines),
+        "rsyslog-restart-undrained": lambda: scenario_rsyslog_restart_undrained(workspace, args.lines),
         "buffer-full": lambda: scenario_queue_full(workspace, args.lines),
         "queue-filesystem": lambda: scenario_queue_filesystem(workspace, args.lines),
         "unknown": lambda: scenario_unknown(workspace, args.lines),
         "forged": lambda: scenario_forged(workspace),
         "archive-impact": lambda: scenario_archive_impact(workspace, args.impact_lines or args.lines, args.impact_rate),
         "rates": lambda: scenario_rates(workspace, args.rate_lines or args.lines),
+        "rate-ladder": lambda: scenario_rate_ladder(workspace, args.rate_lines or args.lines),
     }
-    selected = args.only or list(runners)
+    # The ladder is a long measurement on a real machine, so it only runs when asked for.
+    selected = args.only or [name for name in runners if name != "rate-ladder"]
     unknown_names = [name for name in selected if name not in runners]
     if unknown_names:
         parser.error(f"unknown scenarios {unknown_names}")
@@ -1099,6 +1184,7 @@ def main():
         pull(KAFKA)
         for name in selected:
             started = time.time()
+            print(f"[{time.strftime('%H:%M:%S')}] running {name}", file=sys.stderr, flush=True)
             try:
                 outcome = runners[name]()
             except Failure as error:

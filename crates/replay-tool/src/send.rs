@@ -1,7 +1,7 @@
 //! Sends archive lines to a syslog port, each router from its own source address.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -58,6 +58,8 @@ pub struct SendReport {
     pub bytes: u64,
     /// Lines longer than the limit, sent cut.
     pub truncated: u64,
+    /// UDP datagrams refused because nothing was listening.
+    pub udp_refused: u64,
     /// Lines per source address.
     pub per_source: BTreeMap<String, u64>,
     /// Run time.
@@ -73,6 +75,7 @@ impl SendReport {
             "lines": self.lines,
             "bytes": self.bytes,
             "truncated": self.truncated,
+            "udp_refused": self.udp_refused,
             "seconds": self.seconds,
             "lines_per_second": self.lines as f64 / seconds,
             "megabytes_per_minute": self.bytes as f64 * 60.0 / seconds / 1_000_000.0,
@@ -221,9 +224,22 @@ pub fn send(options: &SendOptions) -> Result<SendReport, ReplayError> {
             }
             frame_into(&mut frame, line, options.pri);
             if let Some(link) = links.get_mut(&source) {
-                link.send(&frame).map_err(|e| {
-                    ReplayError::Io(format!("send failed after {} lines: {e}", report.lines))
-                })?;
+                match link.send(&frame) {
+                    Ok(()) => {}
+                    // UDP has no delivery promise: a listener that is restarting refuses datagrams.
+                    Err(e)
+                        if options.transport == Transport::Udp
+                            && e.kind() == ErrorKind::ConnectionRefused =>
+                    {
+                        report.udp_refused += 1;
+                    }
+                    Err(e) => {
+                        return Err(ReplayError::Io(format!(
+                            "send failed after {} lines: {e}",
+                            report.lines
+                        )));
+                    }
+                }
             }
             report.lines += 1;
             report.bytes += frame.len() as u64;

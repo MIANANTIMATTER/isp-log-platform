@@ -47,8 +47,8 @@ the design keeps the `(source, router name)` pair.
    log server; files of unknown origin must not be ingested this way. The L3 `fromhost-ip` check
    **cannot run** on this input. The name, disabled-device and L4/L5 checks still run, and the
    receive time is derived from the archive file's minute so old files are not all flagged as skew.
-8. **Live input through the local rsyslog forward (ADR 0014).** Vector sees every connection as
-   `127.0.0.1`, so its peer address **must not** be used as the source. The rsyslog forward template
+8. **Live input through the local rsyslog forward (ADR 0014, ADR 0020).** The receiver `isp-forward`
+   sees every connection as `127.0.0.1`, so its peer address **must not** be used as the source. The rsyslog forward template
    carries rsyslog's own `fromhost-ip` and receive time in a fixed envelope, and that value becomes
    `source_address`. This is trusted only because port 5514 is loopback-only and restricted to the
    rsyslog service account (step 1.8). A forwarded record without a valid envelope is quarantined

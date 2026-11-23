@@ -1,0 +1,4 @@
+{"option": "omkafka_direct", "test": "capacity 4gb-min", "lines": 1500000, "delivered": 1500000, "seconds": 108.1, "lines_per_s": 13872, "mb_per_min": 207, "offered_mb_min": 3996, "discarded": 0, "complete": true, "cpu_cores": {"rsyslog": 0.12, "vector": 0.0, "kafka": 0.17, "sender": 0.03}}
+{"option": "omkafka_direct", "test": "receiver crash", "sent": 400000, "archive": 400000, "records": 400001, "missing_lines": 0, "extra_lines": 1}
+{"option": "omrelp_relay_hop", "test": "capacity 4gb-min", "lines": 1500000, "delivered": 150033, "seconds": 240.4, "lines_per_s": 624, "mb_per_min": 9, "offered_mb_min": 3003, "discarded": 0, "complete": false, "cpu_cores": {"rsyslog": 0.26, "vector": 0.01, "kafka": 0.05, "sender": 0.02}}
+{"option": "omrelp_relay_hop", "test": "receiver crash", "sent": 400000, "archive": 400000, "records": 106496, "missing_lines": 293504, "extra_lines": 0}
