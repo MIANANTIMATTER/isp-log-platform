@@ -10,6 +10,7 @@ members = [
     "crates/inventory",
     "crates/isp-parse",
     "crates/kafka-io",
+    "crates/monitor",
     "crates/parser-core",
     "crates/parser-mikrotik",
     "crates/replay-tool",

@@ -9,6 +9,7 @@ Prometheus, Alertmanager, Grafana or exporter (owner decision, 2026-11-25).
 | `isp-forward` | `127.0.0.1:9598` | `forward.metrics_listen` |
 | `isp-ingest-worker` | `127.0.0.1:9599` | `worker.metrics_listen` |
 | `isp-segment-writer@N` | `127.0.0.1:9610 + N` | `writer_service.metrics_listen` |
+| `isp-monitor` | `127.0.0.1:9620` | `monitor.listen` |
 
 `isp-forward` also answers `GET /health` on its ingest port `127.0.0.1:5514`, for rsyslog's `checkpath`.
 
@@ -74,3 +75,25 @@ newest record. `normalized.events` is written in Kafka transactions, and each pa
 commit marker that no reader receives. A fully caught-up writer therefore shows up to 1 per partition it
 owns. `raw.syslog` has no markers, so a caught-up worker shows 0. The writer's committed position is in the catalog (ADR 0021), so a writer can read ahead of
 its last checkpoint.
+
+## 3. `isp-monitor` (ADR 0022)
+
+`isp-monitor` polls every service above every `monitor.poll_seconds` (15 s), and reads the space on each path in
+`monitor.disk_paths` itself. It only reads. `isp-monitor once --config platform.yaml` polls one time and prints
+the result as JSON. Its own metrics:
+
+| Metric | Meaning |
+|---|---|
+| `isp_monitor_target_up{target}` | 1 if the service's `/metrics` answered and was read |
+| `isp_monitor_target_ready{target}` | 1 if the service's `/ready` answered 200 |
+| `isp_monitor_target_series{target}` | Series in the service's last answer |
+| `isp_monitor_scrapes_total{target,result}` | Polls that worked (`ok`) or failed (`failed`) |
+| `isp_monitor_malformed_lines_total{target}` | Lines that broke the format, skipped |
+| `isp_monitor_series`, `isp_monitor_series_refused_total` | Series held, and new series refused at `monitor.max_series` |
+| `isp_monitor_counter_restarts_total` | Counters that went down, meaning their process restarted. Never read as silence |
+| `isp_monitor_disk_used_percent{mount}`, `isp_monitor_disk_free_bytes{mount}`, `isp_monitor_inodes_used_percent{mount}` | Space on each configured path |
+| `isp_monitor_disk_errors_total{mount}` | Paths that could not be read, for example a missing mount |
+| `isp_monitor_polls_total`, `isp_monitor_last_poll_milliseconds`, `isp_monitor_ready` | The monitor's own progress |
+
+`/ready` is 200 once a poll finished within the last three intervals. Alert rules arrive in Step 1.10b2.
+

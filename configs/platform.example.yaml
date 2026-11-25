@@ -52,6 +52,14 @@ writer_service:                    # ADR 0021: isp-segment-writer
   max_buffered_bytes: 1073741824   # 1 GiB of rows waiting to be written, per shard
   max_open_windows: 64
 
+monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alertmanager, Grafana or exporters
+  listen: 127.0.0.1:9620           # its own /metrics, /health and /ready; loopback only
+  poll_seconds: 15                 # every service's /metrics and /ready, and the disks
+  scrape_timeout_ms: 2000          # per request step; must stay below poll_seconds
+  max_scrape_bytes: 4194304        # largest answer read from one service
+  max_series: 50000                # series held in total; new ones beyond this are refused and counted
+  disk_paths: [/, /data/parquet, /data/quarantine, /var/lib/kafka, /var/lib/pgsql]   # add the rsyslog archive mount
+
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT
   #          answer. Use this until the NAT pools and sender IPs are confirmed (D-30).

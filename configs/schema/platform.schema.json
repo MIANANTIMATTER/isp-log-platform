@@ -687,6 +687,55 @@
         }
       }
     },
+    "monitor": {
+      "description": "isp-monitor (ADR 0022).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listen",
+        "poll_seconds",
+        "scrape_timeout_ms",
+        "max_scrape_bytes",
+        "max_series",
+        "disk_paths"
+      ],
+      "properties": {
+        "listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "scrape_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000
+        },
+        "max_scrape_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 268435456
+        },
+        "max_series": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "disk_paths": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^/[A-Za-z0-9._/-]{0,255}$"
+          }
+        }
+      }
+    },
     "admission": {
       "description": "Source admission (ADR 0010). monitor keeps failed L5 records flagged; enforce quarantines them.",
       "type": "object",

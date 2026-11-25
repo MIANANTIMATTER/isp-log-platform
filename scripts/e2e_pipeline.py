@@ -33,6 +33,8 @@ WORKER_PORT = 9599
 SECOND_WORKER_PORT = 9597
 WRITER_PORT = 9610
 FORWARD_PORT = 9598
+MONITOR_PORT = 9620
+MONITOR_TARGETS = ["isp-forward", "isp-ingest-worker", "isp-segment-writer@0", "isp-segment-writer@1"]
 SHARDS = 2
 PARTITIONS = 12   # kafka.partitions in configs/platform.example.yaml
 # Step 1.10a: every service must expose these on /metrics.
@@ -68,8 +70,41 @@ print(json.dumps({"rows": rows, "parquet_bytes": sum(columns.values()),
 """
 
 
+# The running scenario's pipeline and its last progress line, for diagnostics after a failure.
+LAST = {"pipeline": None, "phase": "", "since": 0.0}
+
+
 def progress(text):
+    LAST["phase"], LAST["since"] = text, time.time()
     print(f"[{time.strftime('%H:%M:%S')}] {text}", file=sys.stderr, flush=True)
+
+
+def diagnose():
+    """What the pipeline was doing when a synthetic scenario failed. Counts and service log tails only."""
+    p = LAST["pipeline"]
+    out = {"phase": LAST["phase"], "seconds_in_phase": round(time.time() - LAST["since"])}
+    if p is None:
+        return out
+    steps = {
+        "rsyslog_forward_queue": lambda: p.stack.queue_totals(),
+        "forward_delivered": lambda: p.stack.delivered(),
+        "ready": lambda: {port: p.http(port, "/ready")[0]
+                          for port in [FORWARD_PORT, WORKER_PORT] + [WRITER_PORT + s for s in range(SHARDS)]},
+        "reconcile": lambda: {k: v for k, v in p.reconcile().items()
+                              if k in ("raw_records", "parsed", "quarantined", "without_output",
+                                       "parsed_not_in_segment", "with_multiple_outputs", "unexplained")},
+        "session_failures": lambda: {"worker": p.worker_counter("session_failures"),
+                                     "writers": p.writer_counter("session_failures")},
+        "log_tails": lambda: {name: e.shell(p.collector, f"tail -n 4 {LOG_DIR}/{name}.log 2>/dev/null | cut -c1-200",
+                                            check=False, timeout=20)[1].strip().splitlines()
+                              for name in ("worker", "writer0", "writer1")},
+    }
+    for key, step in steps.items():
+        try:
+            out[key] = step()
+        except Exception as error:  # noqa: BLE001 - diagnostics must never hide the real failure
+            out[key] = f"unavailable: {error}"
+    return out
 
 
 def write_configs(workspace, changes=()):
@@ -80,6 +115,8 @@ def write_configs(workspace, changes=()):
                      ("password_file: /etc/isp-log/secrets/catalog-password", f"password_file: {PASSWORD_FILE}"),
                      ("archive_timezone: Asia/Karachi", "archive_timezone: UTC"),
                      ("max_buffered_bytes: 1073741824", "max_buffered_bytes: 268435456"),
+                     ("poll_seconds: 15", "poll_seconds: 2"),
+                     ("scrape_timeout_ms: 2000", "scrape_timeout_ms: 1000"),
                      *changes):
         if old not in base:
             raise e.Failure(f"platform example no longer contains {old}")
@@ -99,7 +136,9 @@ def write_configs(workspace, changes=()):
 class Pipeline:
     def __init__(self, workspace, data_size="1200m", pg_persistent=False, config_changes=(), **stack_options):
         write_configs(workspace, config_changes)
+        LAST["pipeline"] = None
         self.stack = e.Stack(workspace, extra_tmpfs={"/data": f"size={data_size}"}, **stack_options)
+        LAST["pipeline"] = self
         self.collector = self.stack.collector
         password = secrets.token_hex(24)
         e.put_text(self.collector, PASSWORD_FILE, password + "\n")
@@ -135,8 +174,23 @@ class Pipeline:
         raise e.Failure("PostgreSQL did not start")
 
     def spawn(self, name, command):
-        e.shell(self.collector, f"setsid nohup {command} >>{LOG_DIR}/{name}.log 2>&1 </dev/null & "
-                                f"echo $! > /run/{name}.pid")
+        """Runs `command` under a restart loop, as systemd's Restart=always does in production. The loop
+        writes the current process id to /run/<name>.pid and ends when /run/<name>.stop exists."""
+        loop = (f"while [ ! -e /run/{name}.stop ]; do {command} >>{LOG_DIR}/{name}.log 2>&1 </dev/null & "
+                f"echo $! > /run/{name}.pid; wait $!; echo \"supervisor: {name} exited with $?\" >>{LOG_DIR}/{name}.log; "
+                "sleep 1; done")
+        e.shell(self.collector, f"rm -f /run/{name}.stop; setsid nohup bash -c '{loop}' >/dev/null 2>&1 </dev/null &")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if e.shell(self.collector, f"test -s /run/{name}.pid", check=False)[0] == 0:
+                return
+            time.sleep(0.1)
+        raise e.Failure(f"{name} did not start")
+
+    def restarts(self, name):
+        """How often the restart loop had to start `name` again."""
+        return int(e.shell(self.collector, f"grep -c '^supervisor: {name} exited' {LOG_DIR}/{name}.log", check=False)[1]
+                   .strip() or 0)
 
     def start_worker(self, config=CONFIG, name="worker"):
         self.spawn(name, f"/isp/isp-ingest-worker run --config {config} --inventory /cfg/devices.yaml")
@@ -145,9 +199,25 @@ class Pipeline:
         for shard in range(SHARDS):
             self.spawn(f"writer{shard}", f"/isp/isp-segment-writer run --config {CONFIG} --shard {shard}")
 
+    def start_monitor(self):
+        self.spawn("monitor", f"/isp/isp-monitor run --config {CONFIG}")
+
     def start_services(self):
         self.start_worker()
         self.start_writers()
+        self.start_monitor()
+
+    def monitor_value(self, name, target):
+        return gauge_sum(self.http(MONITOR_PORT, "/metrics")[1], name, f'target="{target}"')
+
+    def wait_monitor(self, name, target, want, timeout=30):
+        """Waits until the monitor reports `want` for one target, after at least one fresh poll."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.monitor_value(name, target) == want:
+                return True
+            time.sleep(1)
+        return False
 
     def signal(self, name, number):
         e.shell(self.collector, f"kill -{number} $(cat /run/{name}.pid)", check=False)
@@ -162,6 +232,7 @@ class Pipeline:
             raise e.Failure(f"{name} was not running when it should have been killed (code {code})")
 
     def stop(self, name, seconds=60):
+        e.shell(self.collector, f"touch /run/{name}.stop")
         self.signal(name, 15)
         code, _ = e.shell(self.collector, f"p=$(cat /run/{name}.pid); for i in $(seq 1 {seconds * 4}); do "
                                           "s=$(ps -o stat= -p $p); case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.25; "
@@ -232,8 +303,11 @@ class Pipeline:
                                                      "--archive-root", "/archive", "--sample", str(sample)])[1])
 
     def finish(self, sample=2000):
+        progress("finish: waiting for the forward to settle")
         self.stack.settle(quiet_seconds=8, timeout=600)
+        progress("finish: waiting for every record to be searchable")
         self.drain()
+        progress("finish: reconciling against the archive")
         report = self.reconcile(archive=True)
         verify = self.verify_raw(sample)
         return report, verify
@@ -301,6 +375,17 @@ def check_endpoints(p, report):
         for name in REQUIRED_METRICS[min(port, WRITER_PORT) if port >= WRITER_PORT else port]:
             if name not in text:
                 problems.append(f"{port} lacks {name}")
+    # Step 1.10b1: isp-monitor answers, and sees every service up and ready.
+    for path in ("/health", "/ready", "/metrics"):
+        status, _ = p.http(MONITOR_PORT, path)
+        if status != 200:
+            problems.append(f"monitor{path}={status}")
+    for target in MONITOR_TARGETS:
+        for name in ("isp_monitor_target_up", "isp_monitor_target_ready"):
+            if not p.wait_monitor(name, target, 1, timeout=10):
+                problems.append(f"monitor {name} {target}={p.monitor_value(name, target)}")
+    if "isp_monitor_disk_used_percent{mount=\"/data/parquet\"}" not in p.http(MONITOR_PORT, "/metrics")[1]:
+        problems.append("monitor lacks the /data/parquet disk")
     forward = p.http(FORWARD_PORT, "/metrics")[1]
     worker = p.http(WORKER_PORT, "/metrics")[1]
     writers = [p.http(WRITER_PORT + shard, "/metrics")[1] for shard in range(SHARDS)]
@@ -348,9 +433,7 @@ def kill_worker(p, kills=3):
     for _ in range(kills):
         committed += p.worker_counter("records")
         p.kill9("worker")
-        time.sleep(1)
-        p.start_worker()
-        time.sleep(2)
+        time.sleep(3)   # the restart loop starts it again, as systemd does
     return {"kills": kills, "committed_before_kills": committed}
 
 
@@ -358,8 +441,10 @@ def check_worker(p, report, extra):
     # The last process must resume after what was committed, and must not start again from zero.
     last = p.worker_counter("records")
     total = report["raw_records"]
-    return 0 < extra["committed_before_kills"] < total and 0 < last <= total - extra["committed_before_kills"], \
-        {"records_after_last_restart": last}
+    # The monitor must read the restarted worker's lower counters as restarts, not as anything else.
+    restarts = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_counter_restarts_total")
+    good = 0 < extra["committed_before_kills"] < total and 0 < last <= total - extra["committed_before_kills"]
+    return good and restarts > 0, {"records_after_last_restart": last, "monitor_counter_restarts": int(restarts)}
 
 
 WRITER_KILL_CONFIG = (("max_batch_events: 50000", "max_batch_events: 1000"),
@@ -371,9 +456,7 @@ def kill_writer(p):
     open_files = int(e.shell(p.collector, "ls /data/parquet/.inprogress 2>/dev/null | grep -c parquet.tmp")[1].strip() or 0)
     p.kill9("writer0")
     p.kill9("writer1")
-    time.sleep(1)
-    p.start_writers()
-    time.sleep(3)
+    time.sleep(4)   # the restart loop starts them again, as systemd does
     return {"open_files_at_kill": open_files, "temp_files_moved_aside": p.writer_counter("superseded_temp_files")}
 
 
@@ -394,19 +477,23 @@ def check_receiver(p, _report, _extra):
 
 def kafka_restart(p):
     e.kill(p.stack.kafka)
+    progress("Kafka restart: broker killed")
     time.sleep(3)
     down = p.http(FORWARD_PORT, "/ready")[0]
     time.sleep(2)
     e.start(p.stack.kafka)
     p.stack.wait_for_kafka()
-    return {"forward_ready_while_kafka_down": down,
-            "forward_ready_after": 200 if p.wait_status(FORWARD_PORT, "/ready", 200) else 0}
+    progress("Kafka restart: broker answering again")
+    after = 200 if p.wait_status(FORWARD_PORT, "/ready", 200) else 0
+    progress("Kafka restart: forward ready checked")
+    return {"forward_ready_while_kafka_down": down, "forward_ready_after": after}
 
 
 def check_kafka(p, _report, extra):
     good = extra["forward_ready_while_kafka_down"] == 503 and extra["forward_ready_after"] == 200
     return good, {"worker_sessions_replayed": p.worker_counter("session_failures"),
-                  "writer_sessions_resumed": p.writer_counter("session_failures")}
+                  "writer_sessions_resumed": p.writer_counter("session_failures"),
+                  "worker_watchdog_restarts": p.restarts("worker")}
 
 
 def postgres_down(p):
@@ -414,18 +501,24 @@ def postgres_down(p):
     time.sleep(10)
     committed_while_down = p.writer_counter("rows_committed")
     not_ready = [p.http(WRITER_PORT + shard, "/ready")[0] for shard in range(SHARDS)]
+    monitor_saw = all(p.wait_monitor("isp_monitor_target_ready", f"isp-segment-writer@{shard}", 0, timeout=4)
+                      for shard in range(SHARDS))
     time.sleep(4)
     frozen = p.writer_counter("rows_committed") == committed_while_down
     e.start(p.postgres)
     p.wait_for_postgres()
     back = all(p.wait_status(WRITER_PORT + shard, "/ready", 200) for shard in range(SHARDS))
-    return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back}
+    monitor_back = all(p.wait_monitor("isp_monitor_target_ready", f"isp-segment-writer@{shard}", 1)
+                       for shard in range(SHARDS))
+    return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back,
+            "monitor_saw_not_ready": monitor_saw, "monitor_saw_ready_again": monitor_back}
 
 
 def check_postgres(p, _report, extra):
     failed = p.writer_counter("session_failures")
     superseded = p.writer_counter("superseded_segments")
-    ready_flips = all(status == 503 for status in extra["writer_ready_while_down"]) and extra["writer_ready_after"]
+    ready_flips = all(status == 503 for status in extra["writer_ready_while_down"]) and extra["writer_ready_after"] \
+        and extra["monitor_saw_not_ready"] and extra["monitor_saw_ready_again"]
     return extra["no_commit_while_down"] and failed > 0 and ready_flips, \
         {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
 
@@ -728,7 +821,7 @@ def main():
             try:
                 row = limited(args.scenario_seconds, lambda: runners[name](workspace))
             except e.Failure as error:
-                row = e.result(name, False, error=str(error))
+                row = e.result(name, False, error=str(error), diagnostics=diagnose())
             row["elapsed_seconds"] = round(time.time() - started)
             results.append(row)
             print(json.dumps(row), flush=True)

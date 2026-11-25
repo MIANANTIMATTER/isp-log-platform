@@ -1,0 +1,224 @@
+//! Monitor settings from `platform.yaml`. The targets come from the services' own `metrics_listen`
+//! settings, so there is one place to change a port.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::MonitorError;
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Doc {
+    forward: Option<Listen>,
+    worker: Option<Listen>,
+    writer_service: Option<Listen>,
+    segments: Segments,
+    monitor: Option<MonitorDoc>,
+}
+
+#[derive(Deserialize)]
+struct Listen {
+    metrics_listen: String,
+}
+
+#[derive(Deserialize)]
+struct Segments {
+    writer_shards: u32,
+}
+
+#[derive(Deserialize)]
+struct MonitorDoc {
+    listen: String,
+    poll_seconds: u64,
+    scrape_timeout_ms: u64,
+    max_scrape_bytes: usize,
+    max_series: usize,
+    disk_paths: Vec<PathBuf>,
+}
+
+/// One service to poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Service name, used as the `target` label.
+    pub name: String,
+    /// Its loopback metrics address.
+    pub address: SocketAddr,
+}
+
+/// Validated monitor settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorSettings {
+    /// The monitor's own loopback endpoint.
+    pub listen: SocketAddr,
+    /// Time between polls.
+    pub poll: Duration,
+    /// Longest wait for one request step.
+    pub timeout: Duration,
+    /// Largest answer read from one service.
+    pub max_scrape_bytes: usize,
+    /// Most series held in total.
+    pub max_series: usize,
+    /// Filesystems whose space is read.
+    pub disk_paths: Vec<PathBuf>,
+    /// Services to poll.
+    pub targets: Vec<Target>,
+}
+
+fn loopback(text: &str, what: &str) -> Result<SocketAddr, MonitorError> {
+    let address: SocketAddr = text
+        .parse()
+        .map_err(|e| MonitorError::Config(format!("invalid {what}: {e}")))?;
+    if !address.ip().is_loopback() {
+        return Err(MonitorError::Config(format!("{what} must be loopback")));
+    }
+    Ok(address)
+}
+
+impl MonitorSettings {
+    /// Builds the settings from the text of `platform.yaml`.
+    ///
+    /// # Errors
+    /// Fails on a missing `monitor` section, a non-loopback address or an unusable limit.
+    pub fn parse(text: &str) -> Result<Self, MonitorError> {
+        let doc: Doc = serde_yaml_ng::from_str(text)
+            .map_err(|e| MonitorError::Config(format!("invalid platform config: {e}")))?;
+        let m = doc.monitor.ok_or_else(|| {
+            MonitorError::Config("the platform config has no monitor section".to_owned())
+        })?;
+        if !(1..=3600).contains(&m.poll_seconds) {
+            return Err(MonitorError::Config(
+                "monitor.poll_seconds must be 1 to 3600".to_owned(),
+            ));
+        }
+        let poll = Duration::from_secs(m.poll_seconds);
+        let timeout = Duration::from_millis(m.scrape_timeout_ms);
+        if timeout.is_zero() || timeout >= poll {
+            return Err(MonitorError::Config(
+                "monitor.scrape_timeout_ms must be positive and below the poll interval".to_owned(),
+            ));
+        }
+        if m.max_scrape_bytes < 1024 || m.max_series == 0 {
+            return Err(MonitorError::Config(
+                "monitor.max_scrape_bytes and max_series are too small".to_owned(),
+            ));
+        }
+        let mut targets = Vec::new();
+        if let Some(forward) = doc.forward {
+            targets.push(Target {
+                name: "isp-forward".to_owned(),
+                address: loopback(&forward.metrics_listen, "forward.metrics_listen")?,
+            });
+        }
+        if let Some(worker) = doc.worker {
+            targets.push(Target {
+                name: "isp-ingest-worker".to_owned(),
+                address: loopback(&worker.metrics_listen, "worker.metrics_listen")?,
+            });
+        }
+        if let Some(writer) = doc.writer_service {
+            let base = loopback(&writer.metrics_listen, "writer_service.metrics_listen")?;
+            for shard in 0..doc.segments.writer_shards {
+                let port = u16::try_from(u32::from(base.port()) + shard).map_err(|_| {
+                    MonitorError::Config("writer metrics port is out of range".to_owned())
+                })?;
+                let mut address = base;
+                address.set_port(port);
+                targets.push(Target {
+                    name: format!("isp-segment-writer@{shard}"),
+                    address,
+                });
+            }
+        }
+        if targets.is_empty() {
+            return Err(MonitorError::Config(
+                "no service to monitor: configure forward, worker or writer_service".to_owned(),
+            ));
+        }
+        Ok(Self {
+            listen: loopback(&m.listen, "monitor.listen")?,
+            poll,
+            timeout,
+            max_scrape_bytes: m.max_scrape_bytes,
+            max_series: m.max_series,
+            disk_paths: m.disk_paths,
+            targets,
+        })
+    }
+
+    /// Loads `platform.yaml`.
+    ///
+    /// # Errors
+    /// Fails if the file is unreadable or invalid.
+    pub fn load(path: &Path) -> Result<Self, MonitorError> {
+        let unreadable = |e: std::io::Error| {
+            MonitorError::Config(format!("cannot read {}: {e}", path.display()))
+        };
+        if std::fs::metadata(path).map_err(unreadable)?.len() > MAX_CONFIG_BYTES {
+            return Err(MonitorError::Config(format!(
+                "{} is too large",
+                path.display()
+            )));
+        }
+        // The whole file must pass its JSON Schema, like every other service's config.
+        inventory::PlatformSettings::load(path).map_err(|e| MonitorError::Config(e.to_string()))?;
+        Self::parse(&std::fs::read_to_string(path).map_err(unreadable)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "
+forward: {metrics_listen: '127.0.0.1:9598'}
+worker: {metrics_listen: '127.0.0.1:9599'}
+writer_service: {metrics_listen: '127.0.0.1:9610'}
+segments: {writer_shards: 3}
+";
+
+    fn with_monitor(extra: &str) -> String {
+        format!(
+            "{BASE}monitor: {{listen: '127.0.0.1:9620', poll_seconds: 15, scrape_timeout_ms: 2000, \
+             max_scrape_bytes: 4194304, max_series: 50000, disk_paths: ['/', '/data/parquet']{extra}}}\n"
+        )
+    }
+
+    #[test]
+    fn targets_come_from_the_services_own_settings() {
+        let settings = MonitorSettings::parse(&with_monitor("")).expect("settings");
+        let names: Vec<(&str, u16)> = settings
+            .targets
+            .iter()
+            .map(|t| (t.name.as_str(), t.address.port()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("isp-forward", 9598),
+                ("isp-ingest-worker", 9599),
+                ("isp-segment-writer@0", 9610),
+                ("isp-segment-writer@1", 9611),
+                ("isp-segment-writer@2", 9612)
+            ]
+        );
+        assert_eq!(settings.poll, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn unsafe_or_unusable_settings_are_refused() {
+        for bad in [
+            with_monitor("").replace("127.0.0.1:9620", "0.0.0.0:9620"),
+            with_monitor("").replace("scrape_timeout_ms: 2000", "scrape_timeout_ms: 20000"),
+            with_monitor("").replace("poll_seconds: 15", "poll_seconds: 0"),
+            with_monitor("").replace("max_series: 50000", "max_series: 0"),
+            BASE.to_owned(),
+        ] {
+            assert!(MonitorSettings::parse(&bad).is_err(), "{bad}");
+        }
+    }
+}

@@ -1,0 +1,113 @@
+# ADR 0022: `isp-monitor` replaces Prometheus, Alertmanager and Grafana
+
+- **Status:** Proposed (Phase 1 Step 1.10b; not applied to production)
+- **Date:** 2026-11-25
+- **Decided by:** the owner, 2026-11-25 (no Prometheus, Alertmanager, Grafana or exporters)
+- **Changes:** monitoring and alerting in `docs/spec/MONITORING_ALERTING_SPEC.md` v0.2 (replaces v0.1), the
+  deployment plans, and the phase plan's Step 1.10 and 1.12 monitoring work
+
+## Context
+
+The platform runs on one Rocky Linux 9 server next to the existing rsyslog (ADR 0014). Version 0.1 of the
+monitoring spec planned Prometheus, Alertmanager, Grafana and several exporters. That means four more
+products to install, pin, secure, upgrade and back up on the evidence server, each with its own query
+language, storage and web port. The checks we need are a fixed, known list: device silence, pipeline down,
+disk, consumer lag, quarantine rate, NAT-pool mismatches and unknown senders. Alerts must reach email now and
+our own web UI in Phase 2 (D-25).
+
+Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/runbooks/metrics.md`).
+
+## Decision
+
+1. **One small Rust service, `isp-monitor`, does all monitoring and alerting.** No Prometheus, Alertmanager,
+   Grafana or exporter is installed (owner decision, 2026-11-25). It is one systemd unit, listening on
+   `127.0.0.1` only, and is reached by people through the Go API and nginx (Phase 2).
+2. **The collector polls every 15 s.** It reads `/metrics` and `/ready` from `isp-forward`, the worker and every
+   writer shard. It reads host facts itself, with no exporter: disk space through `statvfs` first, and SMART,
+   RAID, chrony, certificates and backup results later in Step 1.12. Every request is bounded in time and
+   size.
+3. **The text format is the one from Step 1.10a.** It is one `name{labels} value` line per series, and `#`
+   lines are comments. The parser is strict and bounded: line length, labels per series and series per scrape
+   are all capped. A malformed line is counted and skipped, and never stops the collector.
+4. **Counters are read as differences.** A `_total` value only rises. A drop means the process restarted: the
+   reading becomes the new baseline and is never read as silence or as a burst.
+5. **Cardinality is bounded.** Device labels come only from the inventory. The collector refuses series beyond
+   a configured limit and counts what it refused.
+6. **History lives in PostgreSQL, in its own schema `isp_monitor`, with a least-privilege role.**
+   - **Raw samples:** every 15 s, kept for 48 hours.
+   - **One-minute summaries:** kept for 30 days.
+   - **`alert_events`:** every alert transition, kept with no automatic removal until a retention period is
+     approved.
+   - **Not stored:** history never holds log lines or subscriber data. Expired samples and summaries are
+     removed in bounded batches, as spec section 3.1 requires.
+7. **Rules live in `configs/alert-rules.yaml`, validated by a JSON Schema.** A rule names one built-in
+   `check`, a `where` filter, a `condition`, a severity and receiver groups. There is no expression language.
+   An unknown check or an invalid file is refused with a clear error, and the running rules stay. Reloads are
+   controlled and audited, like the inventory.
+8. **The built-in checks for Step 1.10b:**
+   - `DeviceSilent`, with each device's threshold and mute from the inventory and the default from
+     `platform.yaml`;
+   - `DeviceAllQuarantined`;
+   - `PipelineDown`, from service readiness;
+   - disk use;
+   - consumer lag, tolerating up to 1 per partition, because commit markers are never read;
+   - quarantine spike;
+   - `NatPoolMismatch`;
+   - `UnknownSenderSeen`.
+
+   The other checks in spec section 3 arrive with Step 1.12.
+9. **Lifecycle:**
+   - `pending` waits out `for_seconds`, then `firing`, then `resolved`.
+   - A firing alert can be `acknowledged`, or `silenced` until a given time.
+   - **Inhibition:** `PipelineDown` suppresses per-device alerts.
+   - **Grouping:** many devices in one message.
+   - **Repeat:** every 4 hours while still firing.
+   - Each transition is stored in `alert_events`.
+10. **Notifier: email over SMTP.**
+    - **Recipients:** groups in `platform.yaml`.
+    - **Password:** a root-owned secret file, never in git.
+    - **Encryption:** TLS or STARTTLS is required unless the server is on loopback.
+    - **Tests:** a local mail catcher with a pinned image. SMTP details are owner item D-26.
+    - **Failed sends:** retried, counted and reported on `/ready`.
+    - **Content:** messages hold router names and IPs, never subscriber data.
+11. **Operators use a CLI and a loopback JSON API until the Phase 2 UI exists.**
+    - **Reading:** list alerts over the API.
+    - **Changes:** acknowledge and silence go through a Unix socket. Its file permissions decide who may use
+      them, and each change records the caller's user id.
+12. **Self-monitoring:**
+    - **Hang or crash:** systemd's watchdog restarts the service, and a "monitor restarted" email follows.
+    - **Independent check:** `deploy/status.sh` checks `/health`.
+    - **Whole server down:** a single server cannot report its own total failure. That stays owner decision
+      D-38.
+13. **`isp-monitor` only reads.** It never changes another service, the archive or the inventory. Its own
+    `/metrics`, `/health` and `/ready` follow Step 1.10a.
+
+## Options considered
+
+| Option | Result |
+|---|---|
+| Prometheus, Alertmanager, Grafana and exporters | Rejected by the owner: four more products on the evidence server |
+| Prometheus and Alertmanager only, alerts in our UI | Rejected: still two products with their own query language and storage |
+| **`isp-monitor` with a fixed set of built-in checks** | **Chosen.** We own and test the alert logic ourselves |
+
+## Consequences
+
+- We write and test every alert rule ourselves. Each built-in check needs a unit test with fake data (spec
+  section 7).
+- There is no free-form query language. Dashboards are the fixed operations pages in the Phase 2 UI.
+- History adds tables to the catalog database. They are bounded, and kept apart in their own schema and role.
+- Step 1.10b is larger than 40 minutes, so it is split into parts (see below).
+
+## Plan
+
+| Part | Scope |
+|---|---|
+| 1.10b1 | This ADR, the spec copy, the collector: config, bounded text parser, polling of every service and disk, counter restarts, series limit, and `isp-monitor`'s own endpoints |
+| 1.10b2 | Rules file and JSON Schema, the eight built-in checks, and the lifecycle (pending, firing, resolved, acknowledge, silence, mute, inhibition, grouping, repeat), unit-tested on fake data |
+| 1.10b3 | History and `alert_events` in PostgreSQL (migration, downsampling, bounded retention) |
+| 1.10b4 | Email to a local mail catcher in tests, CLI and JSON API, systemd watchdog, `status.sh` check, end-to-end: a silent device gives one email, then a resolved email |
+
+## Rollback
+
+Stop `isp-monitor`. Every other service runs unchanged, because the monitor only reads them. Its schema and
+tables can stay. No alerts are sent while it is stopped.

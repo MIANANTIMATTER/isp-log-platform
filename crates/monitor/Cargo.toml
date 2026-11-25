@@ -1,0 +1,25 @@
+[package]
+name = "monitor"
+version = "0.1.0"
+description = "isp-monitor: collects every service's metrics and the host's disk state (ADR 0022)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "monitor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-monitor"
+path = "src/main.rs"
+
+[dependencies]
+inventory.workspace = true
+kafka-io.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+signal-hook.workspace = true
