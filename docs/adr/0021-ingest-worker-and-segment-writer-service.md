@@ -18,7 +18,8 @@ Step 1.9 turns `raw.syslog` into searchable segments. The rules:
   ingest id. Identical lines have different ids and are separate events.
 - Offsets are committed only after the output is durable. A file is searchable only after the catalog commit.
 - Memory, batches and queues are bounded.
-- `raw_message` stays until exact-byte retrieval from the archive is proven (D-20).
+- The target is Parquet without `raw_message`, with the archive reference only. `raw_message` stays until
+  D-20's four removal conditions pass (decision 12).
 
 The obvious design breaks these rules in four places:
 
@@ -129,7 +130,19 @@ unfinished temp file, as in step 1.4.
   the exact bytes.
 - `isp-segment-writer verify-raw` finds the line in that minute file or the one before or after it, and
   compares the bytes.
-- `raw_message` stays in the rows.
+
+**`raw_message` is still written today.** Segment format v2 has both `raw_message` and `raw_archive_ref`, and
+the writer fills both in every row. The target (D-20) is Parquet with `raw_archive_ref` only. `raw_message` is
+removed, in a segment format v3 change, only when all four conditions pass:
+
+1. Exact-byte retrieval proven: **done** in this step, 20,000 of 20,000 real rows.
+2. Archive checksums, backup and retention (D-08): **open**.
+3. Compression never slows rsyslog: **open**.
+4. Ratios confirmed on a busy hour: **open**.
+
+The owner decided on 2026-11-25 to keep writing it until D-08 is settled. Until then the production rsyslog
+archive, which this platform does not yet back up or retain, would otherwise be the only copy of each line. The
+reference keeps the text format from ADR 0020 (D-37).
 
 **13. Reconciliation.** `isp-segment-writer reconcile` checks three things:
 
@@ -199,7 +212,7 @@ The next change is to overlap the two, then measure on the pilot server (D-35). 
 | Quarantine records live only in Kafka (168 h) | No durable quarantine store and no `NO_PARSER` replay yet | Step 1.10 |
 | Reconciliation holds at most 20 million records and compares whole topics | Suits tests and short windows | Continuous reconciliation, Step 1.10 |
 | Rows are sorted inside a row group, not across a file, and each checkpoint closes files | More, smaller files per window | Compaction, later |
-| The archive reference costs more than `raw_message` (8.9 against 6.6 bytes per row on the real sample) | Removing `raw_message` would save little | D-37, before D-20 removes it |
+| The archive reference costs more than `raw_message` (8.9 against 6.6 bytes per row on the real sample) | Rows carry both today, about 15.5 of 22.0 bytes per row | Kept as is (D-37). `raw_message` goes in format v3, after D-08 and the other D-20 conditions |
 | librdkafka still uses musl's `malloc` | The Kafka client gains nothing from mimalloc | Measured on the pilot |
 | A partition count change breaks the one-to-one mapping in decision 5 | Overlap detection would see rows from a new order | Needs a migration plan |
 | The systemd units have not run under systemd, and SELinux is unproven | Deployment risk | Pilot VM (Step 1.12) |

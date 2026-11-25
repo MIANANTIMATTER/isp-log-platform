@@ -13,15 +13,15 @@
 | Run, reconcile, verify, recover, roll back | [Ingest pipeline runbook](runbooks/ingest-pipeline.md) |
 | Measurements | [2026-11-25 ingest pipeline](measurements/2026-11-25-ingest-pipeline.md) |
 | Forward path (Step 1.8) | [ADR 0020](adr/0020-forward-receiver-and-ingest-id.md), [forward runbook](runbooks/rsyslog-forward.md) |
-| Owner decisions | [Open questions](open-questions.md): D-13, D-18, D-20, D-23, D-24, D-26, D-30, D-33 to D-37 |
+| Owner decisions | [Open questions](open-questions.md): D-13, D-18, D-23, D-24, D-26, D-30, D-33 to D-36 open; D-20 and D-37 decided 2026-11-25 |
 | Build and test commands | [Dev setup](dev-setup.md) |
 
 ## Most important open items
 
 1. **Throughput is below 2 GB/min on the laptop.** The worker commits about 50,000 lines/s, and 73% of its
    time is the Kafka transaction. Overlap parsing with the commit, then measure on the pilot (Step 1.12, D-35).
-2. **D-37:** the archive reference costs more Parquet space than `raw_message`. Decide its encoding before
-   `raw_message` is removed (D-20).
+2. **`raw_message` is still written** in every row, by the owner's decision, until D-08 (archive checksums,
+   backup and retention) is settled. The target stays Parquet with `raw_archive_ref` only (D-20, D-37).
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
