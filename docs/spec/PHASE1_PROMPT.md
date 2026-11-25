@@ -1,112 +1,159 @@
-<!-- Repository copy. Real subscriber names, router/host names, interface names, MAC and IP
-     addresses and the log-server path were replaced on 2026-11-21 using the same deterministic
-     mapping as tests/fixtures. Public IPs -> RFC 5737; subscriber 100.x pools outside 100.64/10
-     -> RFC 2544 198.18.0.0/15. Line endings normalized to LF. -->
+# Phase 1 Prompt (v2): Durable Ingestion + MikroTik Parser + Segment Writer
 
-# Phase 1 Prompt: Durable Ingestion + MikroTik Parser + Segment Writer
-
-> Put this file in the repo at `docs/spec/PHASE1_PROMPT.md`. In VS Code, tell the agent: *"Read docs/spec/PHASE1_PROMPT.md and start with Step 1.0."*
-> Phase 1 is done in **small steps**. The agent does **one step**, commits, reports, then **stops** for your "go".
+> Put this file in the repo at `docs/spec/PHASE1_PROMPT.md` (replace the old one). In VS Code, tell the agent: *"Read docs/spec/PHASE1_PROMPT.md. Continue from the first step marked NEXT."*
+> Phase 1 is done in **small steps**. The agent does **one step**, commits, pushes, reports, then **stops** for the owner's "go".
+> **Updated 25 Nov 2026:** steps 1.0 to 1.9 are done. Steps 1.10 to 1.12 are split into small parts (about 40 minutes each).
 
 ---
 
-You are starting **Phase 1** of the ISP Log Management and CGNAT Search Platform.
+You are building **Phase 1** of the ISP Log Management and CGNAT Search Platform.
 
-Before writing any code, re-read:
+Before writing any code in a new session, re-read:
 - `docs/spec/ISP_Log_Platform_Spec_v1.0.md` (especially §4–§6, §8, §11, §15 Phase 1, §17.1)
-- `docs/spec/MIKROTIK_LOG_FORMAT.md`
-- `docs/spec/VENDOR_LOG_FORMATS.md`
+- `docs/spec/MIKROTIK_LOG_FORMAT.md`, `docs/spec/VENDOR_LOG_FORMATS.md`
+- `docs/spec/SOURCE_ADMISSION_POLICY.md`, `docs/spec/MONITORING_ALERTING_SPEC.md`, `docs/deployment/DEPLOYMENT_AUTOMATION_SPEC.md`
 - `docs/deployment/single-server-plan.md`
-- all ADRs in `docs/adr/`
+- all ADRs in `docs/adr/` (latest: ADR 0021)
+- the handoff note in `~/isp-handoff/` if one exists
 
 ## Confirmed decisions (owner)
 - **Vendors:** MikroTik, BNG, Cisco, Huawei. All send **rsyslog text**. Phase 1 builds the **MikroTik adapter only**. The others come in Phase 3, from real samples.
 - **Production:** **one Rocky Linux 9 server**, SELinux enforcing. It is the **same server** as the existing rsyslog, which listens on :514 and writes `<log-archive>/YYYY/MM/DD/HH/MM.log`.
-- **Ingress path:** existing rsyslog → forward copy → Vector on `127.0.0.1:5514` → Kafka → Rust. The existing rsyslog file writing must **never** be blocked or slowed.
+- **Ingress path:** existing rsyslog → forward copy → `isp-forward` on `127.0.0.1:5514` (Rust; Vector was evaluated and not used) → Kafka → Rust. The existing rsyslog file writing must **never** be blocked or slowed.
+- **Hardware (production):** about 50 TB NVMe on 4–5 empty disks (separate from the archive disk), 128 GB RAM. RAID undecided.
+- **Admission:** only allowed routers (5 layers, monitor mode before enforce). 90-day retention planning. Forward queue 50 GB.
+- **Key search fields:** NAT IP + NAT port + protocol + time, then destination, pppoe user, private IP:port, router.
+- **Alerts:** Email + Web UI. Router-silence alert default 5 minutes per device, customizable.
+- **Live routers:** tested ONLY at the very end (after the full system and UI are built), in shadow mode for 2–4 weeks via `deploy.sh --connect-logs`. Until then use replayed real logs, the generator, failure injection and the pilot Rocky VM. Real logs are never copied into the repo and never committed.
 - **Kafka:** single node, KRaft mode. **PostgreSQL:** catalog and metadata only.
-- **Dev machine:** WSL Ubuntu. **Target:** Rocky 9. Build Rust binaries as **static musl** (`x86_64-unknown-linux-musl`) so they run on Rocky without glibc mismatches.
+- **Dev machine:** WSL Ubuntu. **Target:** Rocky 9. Rust binaries are static musl builds.
 - **License:** proprietary, `publish = false`.
-- **Router timezone:** pending. The default is Asia/Karachi (UTC+5), kept configurable per device.
+- **Router timezone:** pending. The default is Asia/Karachi (UTC+5), configurable per device.
+- **D-20 (updated 25 Nov 2026):** the **target** is Parquet **without `raw_message`**, where each row carries only `raw_archive_ref` (`rsyslog-archive:v1:<file>:sha256:<hash>`) to the compressed archive. **Transition rule:** `raw_message` is still written today and stays until all four conditions are met: (1) exact-byte retrieval proven (done, 20,000 of 20,000); (2) D-08 archive checksums, backup and retention settled (open, owner item); (3) compression never slows rsyslog (open); (4) ratios confirmed on a busy hour (open). Removal is then a small segment format v3 change (column left empty) with an ADR note and tests. Do not remove it before the owner says so.
+- **D-13:** rsyslog repeat reduction is left as is. **D-24:** keep the 50 GB forward queue.
 
 ## Working rules (in addition to spec §17.1)
-1. **One step at a time.** At the start of a step, state its scope, the files you will touch, the risks, and the acceptance tests. At the end, run `make check` and the tests, commit (`feat(phase1.N): ...`), and report. Then **stop and wait for my "go"**.
-2. Every step leaves the repo buildable, with tests passing and docs updated.
-3. Bounded everything: channels, batches, memory, message size. No `unwrap()` on input data. Malformed input goes to quarantine and never panics.
-4. Never deduplicate. Identical lines are separate events. `message repeated N times` gives `repeat_count = N`, kept as one row with N recorded.
-5. Use real samples only after they are anonymized. Never commit real IPs, pppoe names or MACs.
-6. Each step adds its metrics/counters, a config example, and rollback notes where relevant.
-7. Any change to the schema or segment format needs an ADR plus tests.
+1. **One step at a time.** At the start of a step, state its scope, the files you will touch, the risks, and the acceptance tests. At the end, run `make check` and the tests, commit (`feat(phase1.N): ...`), push, and report. Then **stop and wait for the owner's "go"**.
+2. **Time limit: no step is longer than about 40 minutes of work.** If a step is turning out bigger, stop, tell the owner, and split it. Do not run a single prompt for hours.
+3. **Test profile:** use the **quick** profile in every step. Run the **full-size suite once**, at the end of the last part of a group (1.10e, 1.11b, 1.12e) and in CI. Do not run it in every part.
+4. **Long commands:** nothing over 10 minutes in the foreground. Run long commands in the background and tell the owner what you are waiting for.
+5. Every step leaves the repo buildable, with tests passing and docs updated. One commit and one push per part. CI must be green before the owner is asked for "go".
+6. Bounded everything: channels, batches, memory, message size. No `unwrap()` on input data. Malformed input goes to quarantine and never panics.
+7. **Never deduplicate by content.** Identical lines with different ingest ids are separate events. Only an exact repeated ingest id is dropped (retry safety). `message repeated N times` gives `repeat_count = N`.
+8. Use real samples only after they are anonymized. Never commit real IPs, pppoe names or MACs. Run the leak scan before every commit.
+9. **Honest numbers:** measure, then report. Laptop numbers are not server numbers. Never claim a rate you did not measure.
+10. Each step adds its metrics/counters, a config example, and rollback notes where relevant.
+11. Any change to the schema or segment format needs an ADR plus tests.
+12. **Never delete** user data, real samples or test evidence. Test runs remove only the throwaway containers they created.
 
 ---
 
-## Step 1.0: Phase 0 gate (no code)
-- Check the Phase 0 exit criteria (spec §15) against the repo: schema v1, ADRs, fixtures, configs, capacity plan, threat model, CI.
-- List anything missing or weak. Confirm that the canonical schema covers MikroTik per-packet events **and** future per-session and port-block events (`VENDOR_LOG_FORMATS.md` §3).
-- Add the ADRs **"Single-host production on Rocky Linux 9 (accepted risks)"** and **"Dev infrastructure for Kafka/PostgreSQL"**. The second one proposes how to run Kafka and Postgres locally for tests: Docker/Podman compose versus a native install, with pinned versions.
-- Output: a gap list plus a fix plan. Fix small gaps in this step.
+## Status
 
-## Step 1.1: Canonical schema crate
-- `crates/common`: Rust types generated from `proto/canonical/v1/event.proto` (prost), plus shared validation: IP family, ports 0–65535, protocol enums, time bounds.
-- Tests: round-trip encode/decode; validation rejects bad values; `buf lint` and `buf breaking` run in CI.
-
-## Step 1.2: Parser core + MikroTik adapter (pure library, no I/O)
-- `crates/parser-core`: a `Parser` trait, a registry keyed by `parser_id`, and `ParseOutcome = Event | Quarantine{reason, raw}`. Includes message-size limits.
-- `crates/parser-mikrotik`: a token-based parser, not one giant regex. It must handle every case in `MIKROTIK_LOG_FORMAT.md` §3: double spaces, optional `packet-mark`/`src-mac`, `<pppoe-name >` with a space, non-pppoe interfaces, `message repeated N times`, TCP flags, hairpin flag, missing year/timezone (year from the receive time, with year rollover).
-- Tests: every golden fixture matches its expected JSON; every malformed fixture goes to quarantine with the correct reason; property tests (`proptest`); a `cargo fuzz` target that runs in CI for a short time.
-- Benchmark (`criterion`): lines/sec per core.
-
-## Step 1.3: `isp-parse` offline CLI
-- A static binary: `isp-parse --device <id> --input <file> --out events.jsonl --quarantine q.jsonl`.
-- It prints counts: `lines_read = parsed + quarantined`. They must always reconcile.
-- Purpose: I copy the binary to the Rocky server and run it on **real minute files** (read-only) to measure parse rate, quarantine rate and unknown formats. Write `docs/runbooks/measure-real-logs.md` explaining exactly how. Include `scp` and the commands to run. It must never modify `<log-archive>`.
-
-## Step 1.4: Segment writer (library + CLI)
-- `crates/segment-writer`: canonical events → **Parquet + Zstd**. It supports a configurable event-time window (1/5/15 min), size-based rotation (target 256–512 MiB), a configurable Zstd level, and a bounded in-memory sort/batch.
-- Safe publication (spec §6.4): temp path → flush + fsync → re-open and validate (row count, time bounds) → SHA-256 → atomic rename. Partial files are never visible.
-- Late events: handled by allowed lateness plus late-data segments. Never discarded.
-- CLI `isp-segment --input events.jsonl --out-dir ...` prints the compression ratio, file sizes, and rows per second.
-- Purpose: measure the **real compression ratio** on the server. This answers the capacity question. Add it to the measurement runbook.
-- Tests: written files are readable; time bounds are correct; a crash mid-write leaves only a temp file; the checksum matches.
-
-## Step 1.5: PostgreSQL catalog
-- `migrations/`: the tables `tenants, devices, parser_versions, segments, segment_ip_ranges, users, roles, search_audit` (identity only for now). Use least-privilege DB roles.
-- The writer registers a segment **after** publication, in one transaction. Batch the writes; never write per event.
-- Startup reconciliation: temp files, orphan files without a catalog row, and catalog rows without files are detected and reported or quarantined. Never auto-delete evidence.
-- Tests: integration tests against a local Postgres (per the Step 1.0 ADR).
-
-## Step 1.6: Device inventory
-- `configs/devices.yaml` (validated by JSON Schema) is loaded into the `devices` table, with a controlled reload and a `config_version`.
-- Source mapping: router identity / source IP → `device_id`, `tenant_id`, `parser_id`, timezone. Unknown devices are quarantined with reason `unknown_device`. Never guess.
-- Test AT-01: add and disable a device without any code change.
-
-## Step 1.7: Kafka topics + ingest envelope
-- Topics: `raw.syslog`, `normalized.events`, `quarantine.events`. Document partitions, retention (sized for the single-server disk), and key strategy (device_id, avoiding hot partitions).
-- Producer settings: `acks=all`, idempotent producer. The envelope carries receive_time, collector_id, source address, device_id, tenant_id and raw bytes.
-- Write the ADR for single-node durability limits.
-
-## Step 1.8: Vector collector config
-- `deploy/vector/vector.yaml`: listen on `127.0.0.1:5514` TCP, attach the envelope, enrich device/tenant from a CSV generated from the inventory, and send to Kafka `raw.syslog` with acks. Use a bounded disk buffer.
-- `deploy/rsyslog/90-forward-isp-platform.conf`: a forward with its own disk-assisted bounded queue, so it **never blocks the existing file writing**. Validate it with `rsyslogd -N1`. Not applied to production yet.
-- Test: replay a fixture file through rsyslog → Vector → Kafka locally, and check the counts match.
-
-## Step 1.9: `ingest-worker`
-- `crates/ingest-worker`: consumes `raw.syslog`, then parser registry, then validation, then `normalized.events` or `quarantine.events`. The writer service consumes `normalized.events`, writes segments, and updates the catalog.
-- **Offsets are committed only after the output is durably produced or written.** Idempotency key: topic + partition + offset. Never a payload hash.
-- Bounded async pipeline with backpressure. Graceful shutdown.
-
-## Step 1.10: Metrics, health, reconciliation
-- Prometheus `/metrics` and `/health` `/ready` endpoints on every service. Counters: received, accepted, parsed, quarantined, committed, segments published, bytes in/out, consumer lag, disk free.
-- A reconciliation report command: for a time range, rsyslog lines vs. Kafka vs. parsed + quarantined vs. rows in Parquet.
-
-## Step 1.11: End-to-end and failure tests
-- E2E: fixture replay → Parquet + catalog, with counters reconciling exactly.
-- Failure tests: kill the worker mid-batch, kill the writer mid-file, restart Kafka, PostgreSQL down, disk full simulation. The required behaviour is spec §11.3. There is never silent loss, and no partial segment is ever searchable.
-
-## Step 1.12: Rocky 9 pilot packaging
-- systemd units (hardened, with `MemoryMax`/`CPUQuota`), SELinux notes/policy, firewalld rules (internal ports on localhost only), and a minimal Ansible playbook for a **pilot Rocky 9 VM**.
-- `docs/runbooks/pilot-install.md` and `rollback.md`.
-- Phase 1 acceptance table (spec §15 Phase 1), with pass/fail and evidence for each row. Then **stop**. Phase 2 needs my approval.
+| Step | Scope | Status |
+|---|---|---|
+| 1.0 | Phase 0 gate | ✅ done |
+| 1.1 | Canonical schema crate | ✅ done |
+| 1.2 | Parser core + MikroTik adapter | ✅ done |
+| 1.3 | `isp-parse` offline CLI | ✅ done |
+| 1.4 | Segment writer (library + CLI) | ✅ done |
+| 1.5 | PostgreSQL catalog | ✅ done |
+| 1.6 | Device inventory + admission | ✅ done |
+| 1.7 | Kafka topics + ingest envelope | ✅ done |
+| 1.8 | rsyslog forward + `isp-forward` receiver | ✅ done, CI green |
+| 1.9 | `ingest-worker`, `segment-writer` service, reconciliation, `verify-raw` | ✅ built and tested (commit 536983e); CI green pending. Next step needs owner "go" |
+| 1.10a–e | Metrics, alerts, quarantine store, throughput, range reconciliation | **NEXT** |
+| 1.11a–b | Failure tests and end-to-end acceptance | pending |
+| 1.12a–e | Rocky 9 pilot packaging and deploy | pending |
 
 ---
 
-**Start now with Step 1.0 only.** Report and wait for my "go".
+## Steps 1.0 to 1.9 (completed; kept for reference)
+
+- **1.0** Phase 0 gate, gap list, ADRs for single-host production and dev infrastructure.
+- **1.1** `crates/common`: prost types, validation, `buf lint` + `buf breaking`.
+- **1.2** `parser-core` + `parser-mikrotik`: token-based parser, golden and malformed fixtures, proptest, fuzz, benchmark.
+- **1.3** `isp-parse` offline CLI; `docs/runbooks/measure-real-logs.md`.
+- **1.4** `segment-writer` library + CLI: Parquet + Zstd, atomic publish, SHA-256. Segment format v2 sorts by (public_ip, public_port, protocol, event_time_utc).
+- **1.5** Catalog migrations 0001–0003 (segments, checkpoints), startup reconciliation. Never auto-delete evidence.
+- **1.6** `devices.yaml` + JSON Schema, loaded into the catalog, 5-layer admission, 21 quarantine reasons, AT-01.
+- **1.7** Kafka topics `raw.syslog`, `normalized.events`, `quarantine.events`; idempotent producer, `acks=all`.
+- **1.8** `isp-forward` receiver, rsyslog forward config with its own disk queue, sender allowlists, e2e harness. Ingest id (rsyslog UUID) for at-least-once safety. Known limit: an rsyslog restart can lose up to 8,192 in-flight forward lines unless `pre-restart-check.sh` passes (the archive is unaffected; the audit detects it).
+- **1.9** `isp-ingest-worker` (Kafka transaction for output + offsets, identity from the inventory, exact-id dedupe, mimalloc), `isp-segment-writer` service (catalog checkpoints, `.superseded/`, pause on low disk), `reconcile` and `verify-raw` commands. ADR 0021. Open: throughput is about 41% of the 2 GB/min target on a laptop (addressed in 1.10d). D-37 closed: keep `raw_message` until D-08 is settled, then drop it (see D-20 above).
+
+---
+
+## Step 1.10: Metrics, alerts, quarantine store, throughput, reconciliation (split into 5 parts)
+
+### 1.10a: Metrics and health endpoints
+- Prometheus `/metrics` and `/health` `/ready` on **every** service: `isp-forward`, `isp-ingest-worker`, `isp-segment-writer`.
+- Counters/gauges: received, accepted, parsed, quarantined (by reason), committed, segments published, bytes in/out, consumer lag, disk free, per-device lines (`isp_device_lines_total`).
+- Tests: endpoints respond; counters move when lines flow. Quick profile only.
+
+### 1.10b: Alert rules and Email
+- Prometheus rules per `MONITORING_ALERTING_SPEC.md`: **DeviceSilent** (default 5 minutes per device, customizable in `devices.yaml`), PipelineDown, consumer lag, disk (platform and archive), quarantine spike, NAT-pool mismatch, unknown sender.
+- Alertmanager with **Email**. SMTP details are owner item D-26: use placeholders and a root-owned secret file, never commit credentials.
+- Tests: `promtool check rules` and `promtool test rules` pass. A test email is sent in a local container (MailHog or similar).
+
+### 1.10c: Durable quarantine store and replay
+- Quarantined lines are kept beyond the 168-hour Kafka retention (durable files + catalog rows, never auto-deleted).
+- Replay command for `NO_PARSER` (and other replayable reasons) after a parser or inventory fix.
+- Tests: quarantine survives a Kafka retention expiry simulation; a replayed line reaches Parquet exactly once.
+
+### 1.10d: Throughput fix
+- Overlap parsing with the Kafka transaction commit (pipeline the batches) in the worker; check writer shards.
+- Measure **before and after** on the same real sample and the generator, with thread/shard/partition counts.
+- Compare with the required rates: about 121,700 lines/s (2 GB/min at 274 bytes per line) and about 243,000 (4 GB/min). Report honestly.
+
+### 1.10e: Range reconciliation report and docs
+- Command: for a time range, archive lines = parsed + quarantined + counted discards + still queued, with **0 unexplained**; lift the 20 million record cap or document it.
+- Update docs: runbook, ADR if needed, Phase plan.
+- Run the **full-size suite once**, `make check`, leak scan, CI.
+
+**Each part:** one commit (`feat(phase1.10a): ...`), push, short report, **stop for the owner's "go"**.
+
+---
+
+## Step 1.11: Failure tests and end-to-end acceptance (2 parts)
+
+Most worker/writer/Kafka/PostgreSQL/disk-full failure tests already exist from 1.9. This step fills the gaps.
+
+### 1.11a: Remaining failure scenarios
+- rsyslog restart with and without `pre-restart-check.sh`, forward queue full, forward-queue replay after a long outage, clock skew bursts, oversized and binary lines, a router sending garbage, NAT-pool mismatch storm.
+- Required behaviour is spec §11.3: never silent loss, no partial segment is ever searchable.
+
+### 1.11b: End-to-end acceptance
+- E2E: fixture replay and the real sample → Parquet + catalog, counters reconcile exactly, 20,000 of 20,000 sampled rows retrievable byte for byte.
+- Acceptance table (spec §15 Phase 1): pass/fail with evidence. Run the full-size suite once.
+
+---
+
+## Step 1.12: Rocky 9 pilot packaging (5 parts)
+
+### 1.12a: systemd, SELinux, firewalld
+- Hardened systemd units (`MemoryMax`, `CPUQuota`, priority rsyslog > ingestion > search), SELinux file contexts and `semanage port`, firewalld rules (internal ports on localhost, 514 from the router ipset only; monitor mode first). SELinux is never disabled.
+
+### 1.12b: RPM packaging
+- RPMs for `isp-forward`, `isp-ingest-worker`, `isp-segment-writer`, CLIs. Install and uninstall cleanly on a Rocky 9 container.
+
+### 1.12c: Ansible roles and `deploy.sh` stages 0–5 and 7
+- Per `DEPLOYMENT_AUTOMATION_SPEC.md`: preflight, backup, dependencies (pinned), configure, start in order, health and self-test, report. `--dry-run`, idempotent, `status.sh`.
+
+### 1.12d: `--connect-logs`, rollback
+- Stage 6 on the **pilot** with a local rsyslog fed by replayed files: typed confirmation, 120 s watchdog, automatic rollback of the forward. `rollback.sh` for versions and for `--disconnect-logs`.
+
+### 1.12e: Pilot runbooks and Phase 1 acceptance
+- `docs/runbooks/pilot-install.md`, `rollback.md`. Molecule test on a Rocky 9 VM/container. Phase 1 acceptance table with pass/fail and evidence. Run the full-size suite once. Then **stop**. Phase 2 needs the owner's approval.
+
+---
+
+## Deferred (owner items, not blocking the next steps)
+- D-18: CPU, RAID, network of the production server.
+- D-30, D-33, D-34: network team answers (sender IPs, real NAT pools, private NAT IP, public source IPs, router A dominant flow). Until D-30 is answered, NAT-pool mismatches against the derived inventory are expected.
+- **D-08: archive backup, checksums and retention for `<log-archive>` (blocks removing `raw_message` from Parquet).**
+- D-26: SMTP details. D-23: backup location. D-35: pilot VM capacity. D-36: list of what restarts rsyslog. D-05: router timezone.
+- Samples for BNG, Cisco and Huawei (Phase 3).
+
+---
+
+**Start now with the first step marked NEXT (1.10a only).** Confirm CI is green on the latest commit first. Report and wait for the owner's "go".
