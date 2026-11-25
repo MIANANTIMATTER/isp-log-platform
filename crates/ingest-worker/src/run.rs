@@ -31,12 +31,17 @@ use crate::dedupe::SeenIds;
 use crate::metrics::Metrics;
 use crate::process::{Engine, Output, Processed, RawRecord, process};
 use crate::settings::WorkerSettings;
+use crate::watch;
 
 const POLL: Duration = Duration::from_millis(50);
 const KAFKA_TIMEOUT: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 const RETRY_STEP: Duration = Duration::from_millis(20);
+/// Extra time a Kafka call gets beyond its own timeout before the watchdog ends the process.
+const GRACE: Duration = Duration::from_secs(30);
+/// Reading back accepted ids at start can be long on a full topic.
+const SEED_LIMIT: Duration = Duration::from_secs(600);
 const SESSION_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_FETCH_BYTES: &str = "2097152";
 const QUEUED_KBYTES: &str = "16384";
@@ -114,6 +119,7 @@ fn create_producer(settings: &WorkerSettings) -> Result<TxProducer, WorkerError>
             settings.transaction_timeout_ms.to_string(),
         )
         .create()?;
+    let _call = watch::enter("init_transactions", KAFKA_TIMEOUT + GRACE);
     producer.init_transactions(KAFKA_TIMEOUT)?;
     Ok(producer)
 }
@@ -155,6 +161,7 @@ fn seed(
     for partition in 0..settings.kafka.partitions {
         all.add_partition(topic, partition);
     }
+    let _call = watch::enter("seed", SEED_LIMIT);
     let committed = consumer.committed_offsets(all, KAFKA_TIMEOUT)?;
     let mut ranges = Vec::new();
     for element in committed.elements() {
@@ -198,7 +205,10 @@ fn gather(
         && !stop.load(Ordering::Relaxed)
         && first.is_none_or(|t| t.elapsed() < linger)
     {
-        let polled = consumer.poll(POLL);
+        let polled = {
+            let _call = watch::enter("poll", POLL + GRACE);
+            consumer.poll(POLL)
+        };
         status.beat();
         if flag.swap(false, Ordering::SeqCst) {
             batch.clear();
@@ -274,6 +284,7 @@ fn send(
     partition: i32,
     payload: &[u8],
 ) -> Result<(), WorkerError> {
+    let _call = watch::enter("produce", SEND_TIMEOUT + GRACE);
     let deadline = Instant::now() + SEND_TIMEOUT;
     let mut record = BaseRecord::<'_, [u8], [u8]>::to(topic)
         .partition(partition)
@@ -296,6 +307,7 @@ fn send(
 fn commit(producer: &TxProducer) -> Result<(), WorkerError> {
     let deadline = Instant::now() + COMMIT_TIMEOUT;
     loop {
+        let _call = watch::enter("commit_transaction", KAFKA_TIMEOUT + GRACE);
         match producer.commit_transaction(KAFKA_TIMEOUT) {
             Ok(()) => return Ok(()),
             Err(KafkaError::Transaction(e)) if e.is_retriable() && Instant::now() < deadline => {
@@ -327,7 +339,10 @@ fn write_transaction(
 ) -> Result<BatchCounts, WorkerError> {
     let k = &settings.kafka;
     let mut counts = BatchCounts::default();
-    producer.begin_transaction()?;
+    {
+        let _call = watch::enter("begin_transaction", KAFKA_TIMEOUT + GRACE);
+        producer.begin_transaction()?;
+    }
     for (item, kept) in processed.iter().zip(keep) {
         if item.ingest_id.is_none() {
             counts.without_id += 1;
@@ -364,7 +379,10 @@ fn write_transaction(
     let group = consumer
         .group_metadata()
         .ok_or_else(|| WorkerError::Io("the consumer has no group metadata".to_owned()))?;
-    producer.send_offsets_to_transaction(&offsets, &group, KAFKA_TIMEOUT)?;
+    {
+        let _call = watch::enter("send_offsets_to_transaction", KAFKA_TIMEOUT + GRACE);
+        producer.send_offsets_to_transaction(&offsets, &group, KAFKA_TIMEOUT)?;
+    }
     commit(producer)?;
     Ok(counts)
 }
@@ -462,6 +480,7 @@ fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
             .forgotten_ids
             .store(seen.forgotten(), Ordering::Relaxed);
     }
+    let _call = watch::enter("unsubscribe", KAFKA_TIMEOUT + GRACE);
     consumer.unsubscribe();
     Ok(())
 }
@@ -472,6 +491,7 @@ fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
 /// Fails on invalid configuration.
 pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<(), WorkerError> {
     let settings = WorkerSettings::load(config)?;
+    watch::spawn_watchdog(Duration::from_secs(5));
     let platform =
         PlatformSettings::load(config).map_err(|e| WorkerError::Config(e.to_string()))?;
     let admission = platform.admission;

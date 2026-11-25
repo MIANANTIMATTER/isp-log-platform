@@ -107,6 +107,7 @@ and compares the exact bytes with `raw_message`. It reads the archive only and p
 | Situation | What happens | What to do |
 |---|---|---|
 | Worker crash | The transaction aborts. A restart resumes at the committed offsets | Nothing. Check `isp_worker_session_failures_total` |
+| Worker log says a Kafka call "has not returned ... after its deadline; exiting" | The watchdog ended the worker because the Kafka client blocked (D-39). systemd starts it again, and it resumes at the committed offsets | Nothing, unless it repeats. Then check Kafka |
 | Writer crash | Uncommitted files move to `.superseded/<run>/` at the next start | Nothing. Review `.superseded/` and remove it only by an owner decision |
 | Kafka down | Both services retry. Nothing is committed | Fix Kafka |
 | PostgreSQL down | The writer stops committing and retries. Nothing becomes searchable | Fix PostgreSQL |

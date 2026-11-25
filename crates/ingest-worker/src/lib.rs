@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod process;
 pub mod run;
 pub mod settings;
+pub mod watch;
 
 use std::fmt;
 

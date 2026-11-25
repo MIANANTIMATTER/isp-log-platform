@@ -171,6 +171,12 @@ feature, which `make build-static` turns on. It replaces only Rust's allocator. 
 still use musl's `malloc`, and the remaining gap to glibc is mostly musl's slower string functions. Other
 binaries are unchanged. The pilot server must confirm the result (Step 1.12).
 
+**15. A Kafka call that never returns ends the worker (added 2026-11-25, D-39).** After a broker restart,
+librdkafka's `send_offsets_to_transaction` was seen to block forever, ignoring its timeout. A watchdog marks every
+Kafka call with its own deadline plus 30 seconds. When one is overdue, the process logs the call and exits, and
+systemd (`Restart=always`) starts it again. That is safe because of decision 1: the new process aborts the old
+transaction and resumes at the committed offsets.
+
 ## Options considered
 
 | Option | Result |
