@@ -156,6 +156,10 @@ fn send_all(
         record
             .encode(&mut buffer)
             .map_err(|e| (position, ForwardError::Io(format!("encode: {e}"))))?;
+        context
+            .metrics
+            .bytes_produced
+            .fetch_add(buffer.len() as u64, Ordering::Relaxed);
         // A retry must reach the same partition as its first attempt, so the id picks the bucket.
         let sequence = parsed.as_ref().map_or_else(
             || context.sequence.fetch_add(1, Ordering::Relaxed),
@@ -179,6 +183,9 @@ pub fn process(context: &Context, body: &[u8]) -> Outcome {
         return Outcome::TooLarge;
     }
     let metrics = &context.metrics;
+    metrics
+        .bytes_received
+        .fetch_add(body.len() as u64, Ordering::Relaxed);
     metrics
         .lines_received
         .fetch_add(frames.len() as u64, Ordering::Relaxed);

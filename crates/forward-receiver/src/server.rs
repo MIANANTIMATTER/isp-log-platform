@@ -1,7 +1,7 @@
 //! Startup, the bounded connection loop and the metrics endpoint.
 
-use std::io::{BufReader, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::{BufReader, ErrorKind, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -11,6 +11,7 @@ use common::envelope::{decode_envelope, parse_ingest_id};
 use inventory::{InventoryHandle, PlatformSettings, ReloadOutcome};
 use kafka_io::KafkaSettings;
 use kafka_io::consumer::read_topic_tail;
+use kafka_io::metrics_http::{self, Endpoints};
 
 use crate::ForwardError;
 use crate::ack::BatchProducer;
@@ -26,7 +27,8 @@ const HEALTH_PATH: &str = "/health";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const READ_BUFFER_BYTES: usize = 256 * 1024;
 const RECOVERY_RETRY: Duration = Duration::from_secs(2);
-const METRICS_TIMEOUT: Duration = Duration::from_secs(5);
+/// `/ready` asks Kafka for metadata and waits at most this long.
+const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Reads the end of each partition, so a batch retried after a crash is recognized. It repeats
 /// until Kafka answers. The receiver does not listen until it has the answer.
@@ -121,34 +123,6 @@ fn serve_connection(
     }
 }
 
-/// Reads the request head, so closing the socket afterwards cannot reset the client's read.
-fn drain_request_head(stream: &mut TcpStream) {
-    let mut seen = Vec::with_capacity(512);
-    let mut chunk = [0u8; 512];
-    while seen.len() < http::MAX_HEAD_BYTES && !seen.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => seen.extend_from_slice(chunk.get(..read).unwrap_or_default()),
-        }
-    }
-}
-
-fn serve_metrics(listener: &TcpListener, context: &Context) {
-    for stream in listener.incoming().flatten() {
-        let mut stream = stream;
-        let _ = stream.set_read_timeout(Some(METRICS_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(METRICS_TIMEOUT));
-        drain_request_head(&mut stream);
-        let text = context.metrics.render(&context.producer.counters);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-            text.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.shutdown(Shutdown::Write);
-    }
-}
-
 fn watch_inventory(context: &Context, every: Duration) {
     loop {
         std::thread::sleep(every);
@@ -188,8 +162,13 @@ pub fn run(config: &Path, inventory_path: &Path) -> Result<(), ForwardError> {
 
     let metrics_listener = TcpListener::bind(settings.metrics_listen)
         .map_err(|e| ForwardError::Io(format!("cannot bind {}: {e}", settings.metrics_listen)))?;
-    let shared = context.clone();
-    std::thread::spawn(move || serve_metrics(&metrics_listener, &shared));
+    let (shared, probe, topic) = (context.clone(), context.clone(), kafka.raw_topic.clone());
+    let endpoints = Endpoints {
+        metrics: Box::new(move || shared.metrics.render(&shared.producer.counters)),
+        health: Box::new(|| Ok(())),
+        ready: Box::new(move || probe.producer.kafka_reachable(&topic, READY_TIMEOUT)),
+    };
+    std::thread::spawn(move || metrics_http::serve_listener(&metrics_listener, &endpoints));
     let shared = context.clone();
     let every = Duration::from_secs(settings.inventory_reload_seconds);
     std::thread::spawn(move || watch_inventory(&shared, every));

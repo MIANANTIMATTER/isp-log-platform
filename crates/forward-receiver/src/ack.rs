@@ -176,6 +176,24 @@ impl BatchProducer {
         }
     }
 
+    /// Asks Kafka for the topic's metadata, to show that batches can be delivered right now.
+    ///
+    /// # Errors
+    /// Says why Kafka cannot take records.
+    pub fn kafka_reachable(&self, topic: &str, timeout: Duration) -> Result<(), String> {
+        if let Some(fatal) = self.fatal_error() {
+            return Err(format!("fatal producer error: {fatal}"));
+        }
+        let client: &Client<Delivery> = self.producer.client();
+        let metadata = client
+            .fetch_metadata(Some(topic), timeout)
+            .map_err(|e| format!("Kafka unreachable: {e}"))?;
+        match metadata.topics().first() {
+            Some(t) if t.error().is_none() && !t.partitions().is_empty() => Ok(()),
+            _ => Err(format!("topic {topic} is not available")),
+        }
+    }
+
     /// The client's fatal error, if it has one. The process must then restart.
     #[must_use]
     pub fn fatal_error(&self) -> Option<String> {

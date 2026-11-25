@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,13 +16,15 @@ use catalog::checkpoint::{CommitOutcome, PartitionProgress, try_lock_shard};
 use catalog::{CatalogConfig, Published, commit_checkpoint, load_progress};
 use common::canonical::v1::CanonicalEvent;
 use kafka_io::metadata::topic_ids;
+use kafka_io::metrics_http::{Endpoints, Status, sum_lag};
 use kafka_io::{DurableProducer, metrics_http, stream_id};
 use parser_core::{IngestContext, ParseOutcome, ParserLimits, quarantine_invalid_envelope};
 use pbjson_types::Timestamp;
 use postgres::Client;
 use prost::Message as _;
-use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
-use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
+use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext};
+use rdkafka::statistics::Statistics;
+use rdkafka::{ClientConfig, ClientContext, Message, Offset, TopicPartitionList};
 use segment_writer::{Manifest, PublishSink, SegmentError, SegmentWriter};
 
 use crate::ServiceError;
@@ -38,10 +40,22 @@ const SEND_WAIT: Duration = Duration::from_secs(30);
 const MAX_PENDING_SEGMENTS: usize = 128;
 const MAX_FETCH_BYTES: &str = "2097152";
 const QUEUED_KBYTES: &str = "16384";
+/// How often librdkafka reports statistics, which carry the consumer lag.
+const STATS_INTERVAL_MS: &str = "5000";
+/// `/ready` fails when the loop has made no progress for this long.
+const READY_LIMIT: Duration = Duration::from_secs(60);
+/// `/health` fails after this long, which is above the longest checkpoint or retry.
+const HEALTH_LIMIT: Duration = Duration::from_secs(600);
 
 /// Service counters. Row and segment totals advance only after the catalog commit.
 #[derive(Default)]
 pub struct Metrics {
+    /// Rows accepted into open files, replays after a failed checkpoint included.
+    pub rows_received: AtomicU64,
+    /// Bytes of the records read from `normalized.events`.
+    pub bytes_consumed: AtomicU64,
+    /// Segments published to disk. A segment counts as committed only after the catalog commit.
+    pub segments_published: AtomicU64,
     /// Rows in committed segments.
     pub rows_committed: AtomicU64,
     /// Committed segments.
@@ -67,11 +81,26 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// Prometheus text format.
+    /// Prometheus text format. `lag`, `ready` and `disk` (free bytes and percent) come from the session.
     #[must_use]
-    pub fn render(&self) -> String {
+    pub fn render(&self, lag: i64, ready: bool, disk: Option<(u64, u64)>) -> String {
         let mut out = String::with_capacity(2048);
         for (name, help, counter) in [
+            (
+                "rows_received",
+                "Rows accepted into open files, replays after a failed checkpoint included",
+                &self.rows_received,
+            ),
+            (
+                "bytes_consumed",
+                "Bytes of the records read from normalized.events",
+                &self.bytes_consumed,
+            ),
+            (
+                "segments_published",
+                "Segments published to disk",
+                &self.segments_published,
+            ),
             (
                 "rows_committed",
                 "Rows in committed segments",
@@ -132,8 +161,71 @@ impl Metrics {
                 counter.load(Ordering::Relaxed)
             );
         }
+        let mut gauge = |name: &str, help: &str, value: String| {
+            let _ = writeln!(
+                out,
+                "# HELP isp_writer_{name} {help}\n# TYPE isp_writer_{name} gauge\nisp_writer_{name} {value}"
+            );
+        };
+        gauge(
+            "consumer_lag_records",
+            "Records in this shard's partitions not yet read",
+            lag.to_string(),
+        );
+        gauge(
+            "ready",
+            "1 while the writer can write and commit segments",
+            u8::from(ready).to_string(),
+        );
+        if let Some((bytes, percent)) = disk {
+            gauge(
+                "disk_free_bytes",
+                "Free bytes on the segment filesystem",
+                bytes.to_string(),
+            );
+            gauge(
+                "disk_free_percent",
+                "Free percent of the segment filesystem",
+                percent.to_string(),
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# TYPE isp_writer_build_info gauge\nisp_writer_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        );
         out
     }
+}
+
+struct WriterContext {
+    lag: Arc<AtomicI64>,
+}
+
+impl ClientContext for WriterContext {
+    fn stats(&self, statistics: Statistics) {
+        let lags = statistics
+            .topics
+            .values()
+            .flat_map(|topic| topic.partitions.values().map(|p| p.consumer_lag));
+        self.lag.store(sum_lag(lags), Ordering::Relaxed);
+    }
+}
+
+impl ConsumerContext for WriterContext {}
+
+type Reader = BaseConsumer<WriterContext>;
+
+/// Free bytes and free percent of the filesystem, for the metrics.
+fn disk_free(path: &Path) -> Option<(u64, u64)> {
+    let stats = rustix::fs::statvfs(path).ok()?;
+    let bytes = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let percent = if stats.f_blocks == 0 {
+        100
+    } else {
+        u64::try_from(u128::from(stats.f_bavail) * 100 / u128::from(stats.f_blocks)).unwrap_or(100)
+    };
+    Some((bytes, percent))
 }
 
 type Collected = Arc<Mutex<Vec<(PathBuf, Manifest)>>>;
@@ -164,7 +256,8 @@ struct Session<'a> {
     settings: &'a ServiceSettings,
     metrics: &'a Metrics,
     client: Client,
-    consumer: BaseConsumer,
+    consumer: Reader,
+    status: &'a Status,
     writer: Option<SegmentWriter>,
     collected: Collected,
     producer: DurableProducer,
@@ -251,6 +344,7 @@ impl Session<'_> {
                     match writer.push(event) {
                         Ok(()) => {
                             entry.streams.insert(stream, position);
+                            self.metrics.rows_received.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(SegmentError::InvalidEvent(_)) => {
                             self.quarantine(partition, offset, payload, broker_ms)?;
@@ -284,6 +378,9 @@ impl Session<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        self.metrics
+            .segments_published
+            .fetch_add(published.len() as u64, Ordering::Relaxed);
         let mut items = Vec::with_capacity(published.len());
         for (path, manifest) in &published {
             items.push(Published::load(&self.settings.data_root, path, manifest)?);
@@ -358,16 +455,27 @@ impl Session<'_> {
     fn pump(&mut self, stop: &AtomicBool) -> Result<(), ServiceError> {
         let every = Duration::from_secs(self.settings.checkpoint_seconds);
         let mut last_disk_check = Instant::now();
+        let mut paused = false;
         while !stop.load(Ordering::Relaxed) {
+            self.status.beat();
             if last_disk_check.elapsed() >= DISK_CHECK_EVERY {
                 last_disk_check = Instant::now();
                 if free_percent(&self.settings.data_root)? < self.settings.min_free_space_percent {
                     // Kafka keeps the input. Reading stops until space returns.
+                    if !paused {
+                        self.status
+                            .set_not_ready("paused: free disk space is below the limit");
+                        paused = true;
+                    }
                     self.metrics
                         .disk_pause_seconds
                         .fetch_add(DISK_WAIT.as_secs(), Ordering::Relaxed);
                     std::thread::sleep(DISK_WAIT);
                     continue;
+                }
+                if paused {
+                    self.status.set_ready();
+                    paused = false;
                 }
             }
             if let Some(result) = self.consumer.poll(POLL) {
@@ -376,6 +484,9 @@ impl Session<'_> {
                 let ms = message.timestamp().to_millis();
                 let payload = message.payload().unwrap_or_default().to_vec();
                 drop(message);
+                self.metrics
+                    .bytes_consumed
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 self.handle(partition, offset, &payload, ms)?;
             }
             if self.last_checkpoint.elapsed() >= every
@@ -388,7 +499,10 @@ impl Session<'_> {
     }
 }
 
-fn create_consumer(settings: &ServiceSettings) -> Result<BaseConsumer, ServiceError> {
+fn create_consumer(
+    settings: &ServiceSettings,
+    lag: Arc<AtomicI64>,
+) -> Result<Reader, ServiceError> {
     Ok(ClientConfig::new()
         .set("bootstrap.servers", &settings.kafka.bootstrap)
         .set("group.id", &settings.group)
@@ -400,7 +514,8 @@ fn create_consumer(settings: &ServiceSettings) -> Result<BaseConsumer, ServiceEr
         .set("isolation.level", "read_committed")
         .set("fetch.message.max.bytes", MAX_FETCH_BYTES)
         .set("queued.max.messages.kbytes", QUEUED_KBYTES)
-        .create()?)
+        .set("statistics.interval.ms", STATS_INTERVAL_MS)
+        .create_with_context(WriterContext { lag })?)
 }
 
 fn run_id() -> String {
@@ -414,6 +529,8 @@ fn session(
     settings: &ServiceSettings,
     catalog: &CatalogConfig,
     metrics: &Metrics,
+    status: &Status,
+    lag: &Arc<AtomicI64>,
     stop: &AtomicBool,
 ) -> Result<(), ServiceError> {
     let topic = &settings.kafka.normalized_topic;
@@ -452,7 +569,7 @@ fn session(
         .superseded_temp_files
         .fetch_add(moved.temp_files, Ordering::Relaxed);
 
-    let consumer = create_consumer(settings)?;
+    let consumer = create_consumer(settings, lag.clone())?;
     let mut assignment = TopicPartitionList::new();
     for partition in &partitions {
         let next = progress.get(partition).map_or(0, |p| p.next_offset);
@@ -464,6 +581,7 @@ fn session(
         assignment.add_partition_offset(topic, *partition, offset)?;
     }
     consumer.assign(&assignment)?;
+    status.set_ready();
 
     let collected: Collected = Arc::new(Mutex::new(Vec::new()));
     let writer = SegmentWriter::new(settings.segments.clone())?
@@ -474,6 +592,7 @@ fn session(
         metrics,
         client,
         consumer,
+        status,
         writer: Some(writer),
         collected,
         producer: DurableProducer::new(&settings.kafka)?,
@@ -502,13 +621,32 @@ pub fn run(config: &Path, shard: u32, stop: &Arc<AtomicBool>) -> Result<(), Serv
     let settings = ServiceSettings::load(config, shard)?;
     let catalog = CatalogConfig::load(config)?;
     let metrics = Arc::new(Metrics::default());
-    let shared = metrics.clone();
-    metrics_http::serve(settings.metrics_listen, move || shared.render())?;
+    let status = Arc::new(Status::default());
+    let lag = Arc::new(AtomicI64::new(0));
+    let (m, s, l, root) = (
+        metrics.clone(),
+        status.clone(),
+        lag.clone(),
+        settings.data_root.clone(),
+    );
+    let (health, ready) = (status.clone(), status.clone());
+    metrics_http::serve(
+        settings.metrics_listen,
+        Endpoints {
+            metrics: Box::new(move || {
+                m.render(l.load(Ordering::Relaxed), s.is_ready(), disk_free(&root))
+            }),
+            health: Box::new(move || health.health(HEALTH_LIMIT)),
+            ready: Box::new(move || ready.readiness(READY_LIMIT)),
+        },
+    )?;
     while !stop.load(Ordering::Relaxed) {
-        match session(&settings, &catalog, &metrics, stop) {
-            Ok(()) => {}
+        status.beat();
+        match session(&settings, &catalog, &metrics, &status, &lag, stop) {
+            Ok(()) => status.set_not_ready("stopping"),
             Err(ServiceError::Config(message)) => return Err(ServiceError::Config(message)),
             Err(error) => {
+                status.set_not_ready("session failed; resuming from the last checkpoint");
                 metrics.session_failures.fetch_add(1, Ordering::Relaxed);
                 eprintln!("isp-segment-writer: resuming from the last checkpoint after: {error}");
                 std::thread::sleep(SESSION_BACKOFF);

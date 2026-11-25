@@ -60,7 +60,14 @@ curl -s http://127.0.0.1:9599/metrics | grep -E '^isp_worker_(records|events|qua
 curl -s http://127.0.0.1:9610/metrics | grep -E '^isp_writer_(rows_committed|checkpoints|session_failures|disk_pause)'
 ```
 
-Shard N exposes metrics on port `9610 + N`.
+Shard N exposes metrics on port `9610 + N`. Each service also answers `/health` and `/ready`:
+
+```bash
+curl -s http://127.0.0.1:9599/ready   # worker: "ready", or why not
+curl -s http://127.0.0.1:9610/ready   # writer shard 0
+```
+
+Every metric, and what readiness means for each service, is in [the metrics reference](metrics.md).
 
 ## 5. Reconcile
 

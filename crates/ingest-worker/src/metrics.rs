@@ -10,6 +10,12 @@ const REASONS: usize = 32;
 /// Counters for every stage.
 #[derive(Default)]
 pub struct Metrics {
+    /// Records read from Kafka, including any that a failed transaction makes the worker read again.
+    pub records_received: AtomicU64,
+    /// Bytes of those records.
+    pub bytes_received: AtomicU64,
+    /// Bytes written to the output topics in committed transactions.
+    pub bytes_produced: AtomicU64,
     /// Records read and committed.
     pub records: AtomicU64,
     /// Records written to `normalized.events`.
@@ -45,11 +51,26 @@ impl Metrics {
         }
     }
 
-    /// Prometheus text format.
+    /// Prometheus text format. `lag` and `ready` come from the running session.
     #[must_use]
-    pub fn render(&self) -> String {
+    pub fn render(&self, lag: i64, ready: bool) -> String {
         let mut out = String::with_capacity(4096);
         for (name, help, counter) in [
+            (
+                "records_received",
+                "Records read from Kafka, re-reads after a failed transaction included",
+                &self.records_received,
+            ),
+            (
+                "bytes_received",
+                "Bytes of the records read from Kafka",
+                &self.bytes_received,
+            ),
+            (
+                "bytes_produced",
+                "Bytes written to the output topics in committed transactions",
+                &self.bytes_produced,
+            ),
             ("records", "Records read and committed", &self.records),
             (
                 "events",
@@ -100,6 +121,22 @@ impl Metrics {
         }
         let _ = writeln!(
             out,
+            "# HELP isp_worker_consumer_lag_records Records in raw.syslog not yet read by this worker\n\
+             # TYPE isp_worker_consumer_lag_records gauge\nisp_worker_consumer_lag_records {lag}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP isp_worker_ready 1 while the worker can process records\n\
+             # TYPE isp_worker_ready gauge\nisp_worker_ready {}",
+            u8::from(ready)
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE isp_worker_build_info gauge\nisp_worker_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = writeln!(
+            out,
             "# HELP isp_worker_quarantine_reason_total Quarantined records by reason"
         );
         let _ = writeln!(out, "# TYPE isp_worker_quarantine_reason_total counter");
@@ -131,7 +168,7 @@ mod tests {
     fn reasons_are_named_and_counted() {
         let metrics = Metrics::default();
         metrics.add_reason(QuarantineReason::NoParser as i32, 3);
-        let text = metrics.render();
+        let text = metrics.render(0, false);
         assert!(text.contains("isp_worker_quarantine_reason_total{reason=\"NO_PARSER\"} 3"));
     }
 
@@ -141,7 +178,7 @@ mod tests {
         metrics.add_reason(1000, 1);
         assert!(
             metrics
-                .render()
+                .render(0, false)
                 .contains("isp_worker_quarantine_reason_total{reason=\"OTHER\"} 1")
         );
     }

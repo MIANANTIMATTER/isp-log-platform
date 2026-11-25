@@ -6,7 +6,7 @@
 
 use common::canonical::v1::IngestEnvelope;
 use common::envelope::{decode_envelope, parse_ingest_id};
-use inventory::Snapshot;
+use inventory::{Observation, Snapshot};
 use jiff::tz::TimeZone;
 use kafka_io::archive_ref;
 use parser_core::admission::AdmissionLimits;
@@ -64,6 +64,8 @@ pub struct Processed {
     pub ingest_id: Option<u128>,
     /// What to write.
     pub output: Output,
+    /// What the line adds to the per-device counters, once its transaction commits.
+    pub observation: Observation,
 }
 
 fn broker_time(ms: Option<i64>) -> Timestamp {
@@ -135,11 +137,13 @@ fn invalid_envelope(
         collector_id: collector,
     };
     let outcome = quarantine_invalid_envelope(raw, raw_length, &ingest, &engine.limits, detail);
+    let observation = Observation::new(&outcome, &ingest);
     Processed {
         partition: record.partition,
         offset: record.offset,
         ingest_id,
         output: encode(outcome, None),
+        observation,
     }
 }
 
@@ -182,10 +186,12 @@ pub fn process(engine: &Engine<'_>, stream: &str, record: &RawRecord) -> Process
     let reference = complete
         .then(|| archive_ref::build(&receive, engine.archive_zone, raw))
         .flatten();
+    let observation = Observation::new(&outcome, &ingest);
     Processed {
         partition: record.partition,
         offset: record.offset,
         ingest_id: parse_ingest_id(&envelope.ingest_id),
         output: encode(outcome, reference),
+        observation,
     }
 }

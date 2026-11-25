@@ -32,7 +32,25 @@ LOG_DIR = "/var/log/isp-forward"
 WORKER_PORT = 9599
 SECOND_WORKER_PORT = 9597
 WRITER_PORT = 9610
+FORWARD_PORT = 9598
 SHARDS = 2
+PARTITIONS = 12   # kafka.partitions in configs/platform.example.yaml
+# Step 1.10a: every service must expose these on /metrics.
+REQUIRED_METRICS = {
+    FORWARD_PORT: ("isp_forward_lines_received_total", "isp_forward_kafka_acknowledged_total",
+                   "isp_forward_bytes_received_total", "isp_forward_bytes_produced_total",
+                   "isp_forward_invalid_frames_total", "isp_forward_source_lines_total", "isp_forward_build_info"),
+    WORKER_PORT: ("isp_worker_records_received_total", "isp_worker_records_total", "isp_worker_events_total",
+                  "isp_worker_quarantined_total", "isp_worker_quarantine_reason_total", "isp_worker_batches_total",
+                  "isp_worker_bytes_received_total", "isp_worker_bytes_produced_total",
+                  "isp_worker_consumer_lag_records", "isp_worker_ready", "isp_device_lines_total",
+                  "isp_device_last_seen_timestamp_seconds"),
+    WRITER_PORT: ("isp_writer_rows_received_total", "isp_writer_rows_committed_total",
+                  "isp_writer_segments_published_total", "isp_writer_segments_committed_total",
+                  "isp_writer_bytes_consumed_total", "isp_writer_bytes_committed_total",
+                  "isp_writer_consumer_lag_records", "isp_writer_disk_free_bytes", "isp_writer_disk_free_percent",
+                  "isp_writer_ready"),
+}
 
 
 # Sums the per-column sizes in the published manifests. Counts only, never content.
@@ -151,6 +169,26 @@ class Pipeline:
         if code != 0:
             raise e.Failure(f"{name} did not stop within {seconds} seconds")
 
+    def http(self, port, path):
+        """Status code and body of one GET, from inside the collector's network namespace."""
+        code, text = e.shell(self.collector, f"timeout 5 bash -c \"exec 3<>/dev/tcp/127.0.0.1/{port}; "
+                                             f"printf 'GET {path} HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3\"",
+                             check=False)
+        if code != 0 or not text.startswith("HTTP/1.1 "):
+            return 0, ""
+        head, _, body = text.partition("\r\n\r\n")
+        return int(head.split(" ")[1]), body
+
+    def wait_status(self, port, path, want, timeout=60):
+        deadline = time.time() + timeout
+        status = 0
+        while time.time() < deadline:
+            status = self.http(port, path)[0]
+            if status == want:
+                return True
+            time.sleep(1)
+        return False
+
     def scrape(self, port):
         code, text = e.shell(self.collector, f"timeout 3 bash -c \"exec 3<>/dev/tcp/127.0.0.1/{port}; "
                                              "printf 'GET /metrics HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3\"", check=False)
@@ -240,6 +278,70 @@ def interrupted(workspace, lines, name, interrupt, check=None, **options):
                     sent=holder["report"]["lines"], **summary(report, verify), **extra)
 
 
+def gauge_sum(text, name, label=None):
+    """Sum of one metric's series, optionally only those carrying `label`."""
+    total = 0
+    for line in text.splitlines():
+        if line.startswith(name) and not line.startswith("#") and (label is None or label in line):
+            if line[len(name)] in " {":
+                total += float(line.rsplit(" ", 1)[1])
+    return total
+
+
+def check_endpoints(p, report):
+    """Step 1.10a: /metrics, /health and /ready answer on every service, and the counters moved."""
+    problems = []
+    ports = [FORWARD_PORT, WORKER_PORT] + [WRITER_PORT + shard for shard in range(SHARDS)]
+    for port in ports:
+        for path, want in (("/health", 200), ("/ready", 200), ("/metrics", 200), ("/nope", 404)):
+            status, _ = p.http(port, path)
+            if status != want:
+                problems.append(f"{port}{path}={status}")
+        text = p.http(port, "/metrics")[1]
+        for name in REQUIRED_METRICS[min(port, WRITER_PORT) if port >= WRITER_PORT else port]:
+            if name not in text:
+                problems.append(f"{port} lacks {name}")
+    forward = p.http(FORWARD_PORT, "/metrics")[1]
+    worker = p.http(WORKER_PORT, "/metrics")[1]
+    writers = [p.http(WRITER_PORT + shard, "/metrics")[1] for shard in range(SHARDS)]
+    raw = report["raw_records"]
+    moved = {
+        "forward_lines_received": gauge_sum(forward, "isp_forward_lines_received_total"),
+        "forward_bytes_produced": gauge_sum(forward, "isp_forward_bytes_produced_total"),
+        "worker_records": gauge_sum(worker, "isp_worker_records_total"),
+        "worker_bytes_produced": gauge_sum(worker, "isp_worker_bytes_produced_total"),
+        "device_lines_received": gauge_sum(worker, "isp_device_lines_total", 'stage="received"'),
+        "writer_rows_committed": sum(gauge_sum(w, "isp_writer_rows_committed_total") for w in writers),
+        "writer_segments_published": sum(gauge_sum(w, "isp_writer_segments_published_total") for w in writers),
+        "writer_disk_free_bytes": min(gauge_sum(w, "isp_writer_disk_free_bytes") for w in writers),
+    }
+    expected = {"forward_lines_received": moved["forward_lines_received"] >= raw,
+                "forward_bytes_produced": moved["forward_bytes_produced"] > 0,
+                "worker_records": moved["worker_records"] == raw,
+                "worker_bytes_produced": moved["worker_bytes_produced"] > 0,
+                "device_lines_received": moved["device_lines_received"] == raw,
+                "writer_rows_committed": moved["writer_rows_committed"] == report["parsed"],
+                "writer_segments_published": moved["writer_segments_published"] >= report["segments"],
+                "writer_disk_free_bytes": moved["writer_disk_free_bytes"] > 0}
+    problems += [f"{name}={moved[name]}" for name, good in expected.items() if not good]
+    # Lag comes from librdkafka statistics every 5 seconds, so allow it to catch up. normalized.events is
+    # written in transactions: each partition ends in a commit marker that no reader receives, so a
+    # caught-up writer shows at most 1 per partition it owns. raw.syslog has no markers.
+    owned = PARTITIONS // SHARDS
+    deadline = time.time() + 20
+    lags = None
+    while time.time() < deadline:
+        lags = [gauge_sum(p.http(port, "/metrics")[1], name) for port, name in
+                [(WORKER_PORT, "isp_worker_consumer_lag_records")]
+                + [(WRITER_PORT + s, "isp_writer_consumer_lag_records") for s in range(SHARDS)]]
+        if lags[0] == 0 and all(lag <= owned for lag in lags[1:]):
+            break
+        time.sleep(1)
+    if lags is None or lags[0] != 0 or any(lag > owned for lag in lags[1:]):
+        problems.append(f"lag after drain={lags}")
+    return problems, {k: int(v) for k, v in moved.items()}
+
+
 def kill_worker(p, kills=3):
     """Repeated SIGKILL while transactions are running."""
     committed = 0
@@ -291,11 +393,19 @@ def check_receiver(p, _report, _extra):
 
 
 def kafka_restart(p):
-    e.crash_kafka(p.stack)
+    e.kill(p.stack.kafka)
+    time.sleep(3)
+    down = p.http(FORWARD_PORT, "/ready")[0]
+    time.sleep(2)
+    e.start(p.stack.kafka)
+    p.stack.wait_for_kafka()
+    return {"forward_ready_while_kafka_down": down,
+            "forward_ready_after": 200 if p.wait_status(FORWARD_PORT, "/ready", 200) else 0}
 
 
-def check_kafka(p, _report, _extra):
-    return True, {"worker_sessions_replayed": p.worker_counter("session_failures"),
+def check_kafka(p, _report, extra):
+    good = extra["forward_ready_while_kafka_down"] == 503 and extra["forward_ready_after"] == 200
+    return good, {"worker_sessions_replayed": p.worker_counter("session_failures"),
                   "writer_sessions_resumed": p.writer_counter("session_failures")}
 
 
@@ -303,17 +413,20 @@ def postgres_down(p):
     e.api("POST", f"/containers/{p.postgres}/stop?t=2", allow=(304,), timeout=30)
     time.sleep(10)
     committed_while_down = p.writer_counter("rows_committed")
+    not_ready = [p.http(WRITER_PORT + shard, "/ready")[0] for shard in range(SHARDS)]
     time.sleep(4)
     frozen = p.writer_counter("rows_committed") == committed_while_down
     e.start(p.postgres)
     p.wait_for_postgres()
-    return {"no_commit_while_down": frozen}
+    back = all(p.wait_status(WRITER_PORT + shard, "/ready", 200) for shard in range(SHARDS))
+    return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back}
 
 
 def check_postgres(p, _report, extra):
     failed = p.writer_counter("session_failures")
     superseded = p.writer_counter("superseded_segments")
-    return extra["no_commit_while_down"] and failed > 0, \
+    ready_flips = all(status == 503 for status in extra["writer_ready_while_down"]) and extra["writer_ready_after"]
+    return extra["no_commit_while_down"] and failed > 0 and ready_flips, \
         {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
 
 
@@ -338,6 +451,7 @@ def scenario_clean(workspace, lines):
     sent = p.stack.send()
     report, verify = p.finish()
     exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
+    endpoint_problems, moved = check_endpoints(p, report)
     # A clean stop: SIGTERM, the last checkpoint commits, and nothing changes afterwards.
     started = time.time()
     for name in ("worker", "writer0", "writer1"):
@@ -345,7 +459,8 @@ def scenario_clean(workspace, lines):
     stop_seconds = round(time.time() - started, 1)
     after = p.reconcile()
     stopped_clean = after["unexplained"] == 0 and after["segment_rows"] == report["segment_rows"]
-    return e.result("clean run", clean(report, verify) and exact and unknown > 0 and stopped_clean,
+    return e.result("clean run", clean(report, verify) and exact and unknown > 0 and stopped_clean
+                    and not endpoint_problems, endpoint_problems=endpoint_problems, counters=moved,
                     sent=sent["lines"], unknown_sender_lines=unknown, graceful_stop_seconds=stop_seconds,
                     **p.column_costs(), **summary(report, verify))
 

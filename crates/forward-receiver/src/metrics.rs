@@ -38,6 +38,10 @@ pub struct Metrics {
     pub batches_failed: AtomicU64,
     /// Lines received, retries included.
     pub lines_received: AtomicU64,
+    /// Request body bytes received from rsyslog.
+    pub bytes_received: AtomicU64,
+    /// Envelope bytes handed to the Kafka producer.
+    pub bytes_produced: AtomicU64,
     /// Retried lines not written again, because this ingest id is already delivered.
     pub retries_suppressed: AtomicU64,
     /// Batches refused because an earlier attempt with the same ids was still in flight.
@@ -90,6 +94,8 @@ impl Metrics {
             ("isp_forward_batches_ok_total", &self.batches_ok),
             ("isp_forward_batches_failed_total", &self.batches_failed),
             ("isp_forward_lines_received_total", &self.lines_received),
+            ("isp_forward_bytes_received_total", &self.bytes_received),
+            ("isp_forward_bytes_produced_total", &self.bytes_produced),
             (
                 "isp_forward_retries_suppressed_total",
                 &self.retries_suppressed,
@@ -138,6 +144,11 @@ impl Metrics {
             out,
             "# TYPE isp_forward_lines_in_flight gauge\nisp_forward_lines_in_flight {}",
             self.lines_in_flight.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE isp_forward_build_info gauge\nisp_forward_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
         );
         out.push_str("# TYPE isp_forward_source_lines_total counter\n");
         out.push_str("# TYPE isp_forward_source_last_seen_seconds gauge\n");

@@ -1,7 +1,8 @@
 //! Per-device counters in Prometheus text format (`docs/spec/MONITORING_ALERTING_SPEC.md`).
 //!
 //! Label values come only from the inventory. Anything else shares one `unknown` series, so a flood
-//! of forged senders cannot create unbounded metrics. The HTTP endpoint arrives in Step 1.10.
+//! of forged senders cannot create unbounded metrics. `isp-ingest-worker` serves them on `/metrics`
+//! (Step 1.10a), counting each line only after its Kafka transaction commits.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -49,6 +50,63 @@ struct State {
     /// Keyed by (device id, source address).
     series: BTreeMap<(String, String), Arc<Counters>>,
     unknown: Arc<Counters>,
+}
+
+/// How one line ended, for the per-device counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observed {
+    /// Became an event. `would_quarantine` is the reason index in monitor mode, if it failed admission.
+    Parsed {
+        /// Reason index of a monitor-mode admission failure.
+        would_quarantine: Option<usize>,
+    },
+    /// Was quarantined with this reason number.
+    Quarantined {
+        /// Quarantine reason number.
+        reason: i32,
+    },
+}
+
+/// What one processed line adds to the per-device counters. It owns its values, so it can be kept until
+/// the output that contains the line is committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    /// Device the line was attributed to, or empty.
+    pub device_id: String,
+    /// Sender address.
+    pub source_address: String,
+    /// Receive time, in seconds.
+    pub receive_seconds: i64,
+    /// Outcome.
+    pub kind: Observed,
+}
+
+impl Observation {
+    /// Describes one outcome.
+    #[must_use]
+    pub fn new(outcome: &ParseOutcome, ingest: &IngestContext<'_>) -> Self {
+        let (device_id, kind) = match outcome {
+            ParseOutcome::Event(e) => {
+                let would_quarantine = e
+                    .validation_flags
+                    .contains(&(ValidationFlag::AdmissionWouldQuarantine as i32))
+                    .then(|| e.extensions.get(WOULD_QUARANTINE_EXTENSION))
+                    .flatten()
+                    .and_then(|name| reason_index(name));
+                (e.device_id.clone(), Observed::Parsed { would_quarantine })
+            }
+            ParseOutcome::Quarantine(q) => (
+                q.device_id.clone(),
+                Observed::Quarantined { reason: q.reason },
+            ),
+        };
+        Self {
+            device_id,
+            source_address: ingest.source_address.to_owned(),
+            receive_seconds: ingest.receive_time_utc.seconds,
+            kind,
+        }
+    }
 }
 
 /// Thread-safe per-device metrics. Counters survive an inventory reload.
@@ -165,36 +223,31 @@ impl DeviceMetrics {
 
     /// Records one processed line.
     pub fn observe(&self, outcome: &ParseOutcome, ingest: &IngestContext<'_>) {
+        self.record(&Observation::new(outcome, ingest));
+    }
+
+    /// Records one line from its [`Observation`], for callers that count only after a commit.
+    pub fn record(&self, observation: &Observation) {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let device_id = match outcome {
-            ParseOutcome::Event(e) => e.device_id.as_str(),
-            ParseOutcome::Quarantine(q) => q.device_id.as_str(),
-        };
-        let counters = Self::counters(&state, device_id, ingest.source_address);
+        let counters = Self::counters(&state, &observation.device_id, &observation.source_address);
         counters.received.fetch_add(1, Ordering::Relaxed);
         counters
             .last_seen
-            .fetch_max(ingest.receive_time_utc.seconds, Ordering::Relaxed);
-        match outcome {
-            ParseOutcome::Event(e) => {
+            .fetch_max(observation.receive_seconds, Ordering::Relaxed);
+        match observation.kind {
+            Observed::Parsed { would_quarantine } => {
                 counters.parsed.fetch_add(1, Ordering::Relaxed);
-                if e.validation_flags
-                    .contains(&(ValidationFlag::AdmissionWouldQuarantine as i32))
-                    && let Some(index) = e
-                        .extensions
-                        .get(WOULD_QUARANTINE_EXTENSION)
-                        .and_then(|name| reason_index(name))
-                    && let Some(slot) = counters.would_quarantine.get(index)
+                if let Some(slot) = would_quarantine.and_then(|i| counters.would_quarantine.get(i))
                 {
                     slot.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            ParseOutcome::Quarantine(q) => {
+            Observed::Quarantined { reason } => {
                 counters.quarantined.fetch_add(1, Ordering::Relaxed);
-                if let Some(slot) = usize::try_from(q.reason)
+                if let Some(slot) = usize::try_from(reason)
                     .ok()
                     .and_then(|index| counters.reasons.get(index))
                 {

@@ -7,14 +7,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::canonical::v1::IngestEnvelope;
 use common::envelope::parse_ingest_id;
-use inventory::{InventoryHandle, PlatformSettings, ReloadOutcome};
+use inventory::{DeviceMetrics, InventoryHandle, PlatformSettings, ReloadOutcome};
 use kafka_io::consumer::read_ranges;
 use kafka_io::metadata::topic_ids;
+use kafka_io::metrics_http::{Endpoints, Status, sum_lag};
 use kafka_io::{metrics_http, stream_id};
 use parser_core::ParserRegistry;
 use parser_mikrotik::MikrotikParser;
@@ -22,6 +23,7 @@ use prost::Message as _;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedProducer};
+use rdkafka::statistics::Statistics;
 use rdkafka::{ClientConfig, ClientContext, Message, Offset, TopicPartitionList};
 
 use crate::WorkerError;
@@ -38,18 +40,35 @@ const RETRY_STEP: Duration = Duration::from_millis(20);
 const SESSION_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_FETCH_BYTES: &str = "2097152";
 const QUEUED_KBYTES: &str = "16384";
+/// How often librdkafka reports statistics, which carry the consumer lag.
+const STATS_INTERVAL_MS: &str = "5000";
+/// `/ready` fails when the loop has made no progress for this long.
+const READY_LIMIT: Duration = Duration::from_secs(60);
+/// `/health` fails after this long. It is above the longest Kafka retry, so a slow broker is not a wedged process.
+const HEALTH_LIMIT: Duration = Duration::from_secs(600);
 
-struct RebalanceFlag(Arc<AtomicBool>);
+struct WorkerContext {
+    rebalanced: Arc<AtomicBool>,
+    lag: Arc<AtomicI64>,
+}
 
-impl ClientContext for RebalanceFlag {}
-
-impl ConsumerContext for RebalanceFlag {
-    fn post_rebalance(&self, _consumer: &BaseConsumer<Self>, _rebalance: &Rebalance<'_>) {
-        self.0.store(true, Ordering::SeqCst);
+impl ClientContext for WorkerContext {
+    fn stats(&self, statistics: Statistics) {
+        let lags = statistics
+            .topics
+            .values()
+            .flat_map(|topic| topic.partitions.values().map(|p| p.consumer_lag));
+        self.lag.store(sum_lag(lags), Ordering::Relaxed);
     }
 }
 
-type Worker = BaseConsumer<RebalanceFlag>;
+impl ConsumerContext for WorkerContext {
+    fn post_rebalance(&self, _consumer: &BaseConsumer<Self>, _rebalance: &Rebalance<'_>) {
+        self.rebalanced.store(true, Ordering::SeqCst);
+    }
+}
+
+type Worker = BaseConsumer<WorkerContext>;
 type TxProducer = ThreadedProducer<DefaultProducerContext>;
 
 /// Builds the parser registry.
@@ -101,7 +120,7 @@ fn create_producer(settings: &WorkerSettings) -> Result<TxProducer, WorkerError>
 
 fn create_consumer(
     settings: &WorkerSettings,
-    flag: Arc<AtomicBool>,
+    context: WorkerContext,
 ) -> Result<Worker, WorkerError> {
     let consumer: Worker = ClientConfig::new()
         .set("bootstrap.servers", &settings.kafka.bootstrap)
@@ -115,7 +134,8 @@ fn create_consumer(
         .set("fetch.message.max.bytes", MAX_FETCH_BYTES)
         .set("queued.max.messages.kbytes", QUEUED_KBYTES)
         .set("max.poll.interval.ms", "600000")
-        .create_with_context(RebalanceFlag(flag))?;
+        .set("statistics.interval.ms", STATS_INTERVAL_MS)
+        .create_with_context(context)?;
     consumer.subscribe(&[settings.kafka.raw_topic.as_str()])?;
     Ok(consumer)
 }
@@ -167,6 +187,7 @@ fn gather(
     seen: &mut SeenIds,
     metrics: &Metrics,
     stop: &AtomicBool,
+    status: &Status,
 ) -> Result<Vec<RawRecord>, WorkerError> {
     let mut batch: Vec<RawRecord> = Vec::new();
     let mut bytes = 0usize;
@@ -178,11 +199,17 @@ fn gather(
         && first.is_none_or(|t| t.elapsed() < linger)
     {
         let polled = consumer.poll(POLL);
+        status.beat();
         if flag.swap(false, Ordering::SeqCst) {
             batch.clear();
             bytes = 0;
             first = None;
             seed(consumer, settings, seen, metrics)?;
+            if consumer.assignment().is_ok_and(|a| a.count() > 0) {
+                status.set_ready();
+            } else {
+                status.set_not_ready("no partitions assigned");
+            }
         }
         let Some(result) = polled else { continue };
         let message = match result {
@@ -192,6 +219,10 @@ fn gather(
         };
         let payload = message.payload().unwrap_or_default().to_vec();
         bytes += payload.len();
+        metrics.records_received.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .bytes_received
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         batch.push(RawRecord {
             partition: message.partition(),
             offset: message.offset(),
@@ -282,6 +313,7 @@ struct BatchCounts {
     quarantined: u64,
     repeated: u64,
     without_id: u64,
+    bytes_out: u64,
     reasons: BTreeMap<i32, u64>,
 }
 
@@ -310,10 +342,12 @@ fn write_transaction(
             Output::Event(payload) => {
                 send(producer, &k.normalized_topic, partition, payload)?;
                 counts.events += 1;
+                counts.bytes_out += payload.len() as u64;
             }
             Output::Quarantine(payload, reason) => {
                 send(producer, &k.quarantine_topic, partition, payload)?;
                 counts.quarantined += 1;
+                counts.bytes_out += payload.len() as u64;
                 *counts.reasons.entry(*reason).or_default() += 1;
             }
         }
@@ -342,6 +376,9 @@ struct Shared<'a> {
     admission: parser_core::admission::AdmissionLimits,
     streams: &'a BTreeMap<i32, String>,
     metrics: &'a Metrics,
+    devices: &'a DeviceMetrics,
+    status: &'a Status,
+    lag: &'a Arc<AtomicI64>,
     stop: &'a AtomicBool,
 }
 
@@ -350,11 +387,23 @@ fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
     let metrics = shared.metrics;
     let producer = create_producer(settings)?;
     let flag = Arc::new(AtomicBool::new(false));
-    let consumer = create_consumer(settings, flag.clone())?;
+    let context = WorkerContext {
+        rebalanced: flag.clone(),
+        lag: shared.lag.clone(),
+    };
+    let consumer = create_consumer(settings, context)?;
     let mut seen = SeenIds::new(settings.recent_ids);
 
     while !shared.stop.load(Ordering::Relaxed) {
-        let batch = gather(&consumer, settings, &flag, &mut seen, metrics, shared.stop)?;
+        let batch = gather(
+            &consumer,
+            settings,
+            &flag,
+            &mut seen,
+            metrics,
+            shared.stop,
+            shared.status,
+        )?;
         if batch.is_empty() {
             continue;
         }
@@ -373,12 +422,18 @@ fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
         let parsed = Instant::now();
         let counts = write_transaction(&producer, &consumer, settings, &batch, &processed, &keep)?;
 
-        // Only a committed record counts as accepted.
-        for (id, kept) in ids.iter().zip(&keep) {
-            if let (Some(id), true) = (id, kept) {
-                seen.insert(*id);
+        // Only a committed record counts as accepted, and only then does it reach the device counters.
+        for (item, kept) in processed.iter().zip(&keep) {
+            if *kept {
+                if let Some(id) = item.ingest_id {
+                    seen.insert(id);
+                }
+                shared.devices.record(&item.observation);
             }
         }
+        metrics
+            .bytes_produced
+            .fetch_add(counts.bytes_out, Ordering::Relaxed);
         let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
         metrics
             .parse_micros
@@ -426,17 +481,41 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
     );
     let registry = registry()?;
     let metrics = Arc::new(Metrics::default());
-    let shared_metrics = metrics.clone();
-    metrics_http::serve(settings.metrics_listen, move || shared_metrics.render())?;
+    let devices = Arc::new(DeviceMetrics::new(handle.snapshot()));
+    let status = Arc::new(Status::default());
+    let lag = Arc::new(AtomicI64::new(0));
+    let (m, d, s, l) = (
+        metrics.clone(),
+        devices.clone(),
+        status.clone(),
+        lag.clone(),
+    );
+    let (health, ready) = (status.clone(), status.clone());
+    metrics_http::serve(
+        settings.metrics_listen,
+        Endpoints {
+            metrics: Box::new(move || {
+                let mut text = m.render(l.load(Ordering::Relaxed), s.is_ready());
+                text.push_str(&d.render(jiff::Timestamp::now()));
+                text
+            }),
+            health: Box::new(move || health.health(HEALTH_LIMIT)),
+            ready: Box::new(move || ready.readiness(READY_LIMIT)),
+        },
+    )?;
 
     let reload = handle.clone();
+    let reload_devices = devices.clone();
     let every = Duration::from_secs(settings.inventory_reload_seconds.max(1));
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(every);
             match reload.reload() {
                 Ok(ReloadOutcome::Unchanged) => {}
-                Ok(_) => eprintln!("isp-ingest-worker: inventory reloaded"),
+                Ok(_) => {
+                    reload_devices.apply_snapshot(reload.snapshot());
+                    eprintln!("isp-ingest-worker: inventory reloaded");
+                }
                 Err(error) => eprintln!("isp-ingest-worker: inventory reload refused: {error}"),
             }
         }
@@ -444,6 +523,7 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
 
     let mut streams: Option<BTreeMap<i32, String>> = None;
     while !stop.load(Ordering::Relaxed) {
+        status.beat();
         if streams.is_none() {
             match topic_ids(
                 &settings.kafka.bootstrap,
@@ -463,6 +543,7 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
                     );
                 }
                 Err(error) => {
+                    status.set_not_ready("waiting for Kafka");
                     eprintln!("isp-ingest-worker: waiting for Kafka: {error}");
                     std::thread::sleep(SESSION_BACKOFF);
                     continue;
@@ -479,12 +560,16 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
             admission,
             streams: stream_names,
             metrics: &metrics,
+            devices: &devices,
+            status: &status,
+            lag: &lag,
             stop,
         };
         match session(&shared) {
-            Ok(()) => {}
+            Ok(()) => status.set_not_ready("stopping"),
             Err(WorkerError::Config(message)) => return Err(WorkerError::Config(message)),
             Err(error) => {
+                status.set_not_ready("Kafka session failed; replaying from the committed offsets");
                 metrics.session_failures.fetch_add(1, Ordering::Relaxed);
                 eprintln!("isp-ingest-worker: replaying from committed offsets after: {error}");
                 std::thread::sleep(SESSION_BACKOFF);

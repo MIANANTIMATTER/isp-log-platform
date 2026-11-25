@@ -100,6 +100,7 @@ Check it within one minute:
 
 ```bash
 curl -s http://127.0.0.1:9598/metrics | grep -E 'batches_(ok|failed)|kafka_(acknowledged|failed)|lines_in_flight'
+curl -s http://127.0.0.1:9598/ready        # "ready" only while Kafka answers (docs/runbooks/metrics.md)
 tail -n 20 /var/log/isp-forward/rsyslog-stats.log | grep isp_forward
 ls -l <log-archive>/$(date +%Y/%m/%d/%H)/      # the archive must still be growing
 ```

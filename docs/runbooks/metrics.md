@@ -1,0 +1,76 @@
+# Metrics, health and readiness
+
+**Purpose:** what each service exposes, so that `isp-monitor`'s alert rules (Step 1.10b) and operators read the
+same numbers. Every endpoint listens on loopback only, and only our own `isp-monitor` reads it. There is no
+Prometheus, Alertmanager, Grafana or exporter (owner decision, 2026-11-25).
+
+| Service | Address | Set by |
+|---|---|---|
+| `isp-forward` | `127.0.0.1:9598` | `forward.metrics_listen` |
+| `isp-ingest-worker` | `127.0.0.1:9599` | `worker.metrics_listen` |
+| `isp-segment-writer@N` | `127.0.0.1:9610 + N` | `writer_service.metrics_listen` |
+
+`isp-forward` also answers `GET /health` on its ingest port `127.0.0.1:5514`, for rsyslog's `checkpath`.
+
+## 1. Endpoints
+
+| Path | Answer |
+|---|---|
+| `/metrics` | Plain text: one `name{labels} value` line per series. Lines starting with `#` are comments |
+| `/health` | Liveness. `200 ok` while the process serves and its main loop ran in the last 10 minutes, `503` otherwise |
+| `/ready` | Readiness. `200 ready` while the service can do its work right now, `503` with the reason otherwise |
+| Any other path | `404`. Methods other than `GET` and `HEAD` get `405` |
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9599/ready
+curl -s http://127.0.0.1:9610/ready        # e.g. "paused: free disk space is below the limit"
+```
+
+| Service | `/ready` is 200 when |
+|---|---|
+| `isp-forward` | Kafka answers a metadata request for `raw.syslog` within 2 s, and the producer has no fatal error |
+| `isp-ingest-worker` | Its Kafka session is up with partitions assigned, and its loop made progress in the last 60 s |
+| `isp-segment-writer` | Its catalog and Kafka sessions are up, it is not paused for low disk, and its loop made progress in the last 60 s |
+
+The 10-minute liveness limit is above the longest Kafka retry, so a slow broker makes a service not ready,
+not dead.
+
+## 2. What is counted where
+
+Counters (`_total`) only rise, and reset to 0 when a process restarts. `isp-monitor` compares two readings,
+and treats a drop as a restart. Gauges are current values.
+
+| Meaning | `isp-forward` | `isp-ingest-worker` | `isp-segment-writer` |
+|---|---|---|---|
+| Received | `isp_forward_lines_received_total` | `isp_worker_records_received_total` | `isp_writer_rows_received_total` |
+| Accepted or committed | `isp_forward_kafka_acknowledged_total` | `isp_worker_records_total`, `isp_worker_batches_total` | `isp_writer_rows_committed_total`, `isp_writer_checkpoints_total` |
+| Parsed | — | `isp_worker_events_total` | — |
+| Quarantined | `isp_forward_invalid_frames_total` (frames kept for quarantine) | `isp_worker_quarantined_total`, `isp_worker_quarantine_reason_total{reason}` | `isp_writer_invalid_records_total` |
+| Dropped repeats | `isp_forward_retries_suppressed_total` | `isp_worker_repeated_ids_total` | `isp_writer_replay_overlap_rows_total` |
+| Segments | — | — | `isp_writer_segments_published_total`, `isp_writer_segments_committed_total` |
+| Bytes in | `isp_forward_bytes_received_total` | `isp_worker_bytes_received_total` | `isp_writer_bytes_consumed_total` |
+| Bytes out | `isp_forward_bytes_produced_total` | `isp_worker_bytes_produced_total` | `isp_writer_bytes_committed_total` (Parquet) |
+| Consumer lag (gauge, records) | — | `isp_worker_consumer_lag_records` | `isp_writer_consumer_lag_records` |
+| Disk free (gauges) | — | — | `isp_writer_disk_free_bytes`, `isp_writer_disk_free_percent` |
+| Ready (gauge, 0 or 1) | use `/ready` | `isp_worker_ready` | `isp_writer_ready` |
+| Failures | `isp_forward_batches_failed_total`, `isp_forward_kafka_failed_total` | `isp_worker_session_failures_total` | `isp_writer_session_failures_total`, `isp_writer_disk_pause_seconds_total` |
+| Version (gauge) | `isp_forward_build_info{version}` | `isp_worker_build_info{version}` | `isp_writer_build_info{version}` |
+
+**Per device.**
+- `isp-ingest-worker` exposes `isp_device_lines_total{device_id,router,source_ip,stage}`, where `stage` is
+  `received`, `parsed` or `quarantined`. It also exposes `isp_device_last_seen_timestamp_seconds` and the
+  `admission_*` counters.
+- Identity is the worker's own, resolved again from the inventory. A line counts only after the transaction
+  that contains it commits, so an aborted batch is never counted twice.
+- `isp-forward` exposes `isp_forward_source_lines_total{source_address,device_id}` and
+  `isp_forward_source_last_seen_seconds`, by sender address as received.
+
+**Bounded labels.** Device labels come only from the inventory. Every other sender shares one `unknown`
+series. `isp-forward` tracks at most 4,096 sender addresses and counts the rest in
+`isp_forward_untracked_source_lines_total`.
+
+**Consumer lag** comes from librdkafka's statistics every 5 seconds. It is how far reading is behind the
+newest record. `normalized.events` is written in Kafka transactions, and each partition ends in a
+commit marker that no reader receives. A fully caught-up writer therefore shows up to 1 per partition it
+owns. `raw.syslog` has no markers, so a caught-up worker shows 0. The writer's committed position is in the catalog (ADR 0021), so a writer can read ahead of
+its last checkpoint.
