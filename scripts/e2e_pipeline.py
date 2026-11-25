@@ -35,6 +35,21 @@ WRITER_PORT = 9610
 SHARDS = 2
 
 
+# Sums the per-column sizes in the published manifests. Counts only, never content.
+COLUMN_COSTS = r"""
+import glob, json
+rows, columns = 0, {}
+for path in glob.glob("/data/parquet/tenant=*/**/*.manifest.json", recursive=True):
+    manifest = json.load(open(path))
+    rows += manifest["row_count"]
+    for name, size in manifest["column_bytes"].items():
+        columns[name] = columns.get(name, 0) + size
+print(json.dumps({"rows": rows, "parquet_bytes": sum(columns.values()),
+                  "raw_message_bytes": columns.get("raw_message", 0),
+                  "raw_archive_ref_bytes": columns.get("raw_archive_ref", 0)}))
+"""
+
+
 def progress(text):
     print(f"[{time.strftime('%H:%M:%S')}] {text}", file=sys.stderr, flush=True)
 
@@ -166,6 +181,13 @@ class Pipeline:
         raise e.Failure("the pipeline did not drain: " + json.dumps(
             {k: report.get(k) for k in ("raw_records", "parsed", "quarantined", "without_output",
                                         "parsed_not_in_segment")}))
+
+    def column_costs(self):
+        costs = json.loads(e.execute(self.collector, ["python3", "-c", COLUMN_COSTS])[1])
+        rows = max(costs["rows"], 1)
+        return {"parquet_bytes_per_row": round(costs["parquet_bytes"] / rows, 1),
+                "raw_message_bytes_per_row": round(costs["raw_message_bytes"] / rows, 1),
+                "raw_archive_ref_bytes_per_row": round(costs["raw_archive_ref_bytes"] / rows, 1)}
 
     def verify_raw(self, sample=2000):
         return json.loads(e.execute(self.collector, ["/isp/isp-segment-writer", "verify-raw", "--config", CONFIG,
@@ -316,8 +338,16 @@ def scenario_clean(workspace, lines):
     sent = p.stack.send()
     report, verify = p.finish()
     exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
-    return e.result("clean run", clean(report, verify) and exact and unknown > 0, sent=sent["lines"],
-                    unknown_sender_lines=unknown, **summary(report, verify))
+    # A clean stop: SIGTERM, the last checkpoint commits, and nothing changes afterwards.
+    started = time.time()
+    for name in ("worker", "writer0", "writer1"):
+        p.stop(name)
+    stop_seconds = round(time.time() - started, 1)
+    after = p.reconcile()
+    stopped_clean = after["unexplained"] == 0 and after["segment_rows"] == report["segment_rows"]
+    return e.result("clean run", clean(report, verify) and exact and unknown > 0 and stopped_clean,
+                    sent=sent["lines"], unknown_sender_lines=unknown, graceful_stop_seconds=stop_seconds,
+                    **p.column_costs(), **summary(report, verify))
 
 
 def scenario_identical(workspace, lines):
@@ -403,11 +433,14 @@ def scenario_disk_full(workspace, lines):
 
 def scenario_write_failure(workspace, lines):
     """Free space stays above the guard, so the writer really gets ENOSPC in the middle of a write."""
-    p = Pipeline(workspace, data_size="32m", config_changes=(
+    # Leave 1.2% free: above the 1% guard, and less than one checkpoint's files.
+    size_mb = 32 if lines <= 60_000 else 256
+    margin_kib = size_mb * 1024 * 12 // 1000
+    p = Pipeline(workspace, data_size=f"{size_mb}m", config_changes=(
         ("min_free_space_percent: 3", "min_free_space_percent: 1"),
         ("checkpoint_seconds: 3", "checkpoint_seconds: 8")))
     e.shell(p.collector, "a=$(df --output=avail -k /data | tail -1); "
-                         "dd if=/dev/zero of=/data/ballast bs=4K count=$(( (a - 512) / 4 )) 2>/dev/null")
+                         f"dd if=/dev/zero of=/data/ballast bs=4K count=$(( (a - {margin_kib}) / 4 )) 2>/dev/null")
     p.start_services()
     p.stack.synth(lines, repeat_percent=0)
     thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
@@ -454,24 +487,59 @@ def scenario_throughput(workspace, lines):
     p.start_worker()
     worker_rate = rate_after_first(lambda: p.worker_counter("records"), loaded)
     parsed = p.worker_counter("events")
+    # Where the worker's time went: parsing, or producing and committing the transaction.
+    split = {"worker_batches": p.worker_counter("batches"),
+             "worker_parse_seconds": round(p.worker_counter("parse_micros") / 1e6, 1),
+             "worker_produce_commit_seconds": round(p.worker_counter("commit_micros") / 1e6, 1)}
     p.start_writers()
     writer_rate = rate_after_first(lambda: p.writer_counter("rows_committed"), parsed)
+    split["writer_checkpoints"] = p.writer_counter("checkpoints")
+    split["writer_checkpoint_seconds"] = round(p.writer_counter("checkpoint_micros") / 1e6, 1)
     report, verify = p.finish()
     return e.result("throughput", clean(report, verify), records=loaded, worker_lines_per_second=worker_rate,
                     writer_rows_per_second=writer_rate, parquet_bytes=p.writer_counter("bytes_committed"),
-                    **summary(report, verify))
+                    **split, **summary(report, verify))
 
 
-def scenario_real(workspace, sample):
-    p = Pipeline(workspace, sample=sample, reduction=False)
+def wait_for(read, target, timeout=900):
+    deadline = time.time() + timeout
+    value = read()
+    while value < target and time.time() < deadline:
+        time.sleep(0.5)
+        value = read()
+    if value < target:
+        raise e.Failure(f"reached {value} of {target}")
+
+
+# A replay happens days after the router wrote the lines, so every line would look late. The wider window
+# removes only that replay artefact, so enforce mode shows what admission would really quarantine.
+REAL_ENFORCE_CONFIG = (("mode: monitor", "mode: enforce"),
+                       ("late_window_seconds: 86400", "late_window_seconds: 2592000"))
+
+
+def scenario_real(workspace, sample, mode="monitor"):
+    p = Pipeline(workspace, sample=sample, reduction=False,
+                 config_changes=REAL_ENFORCE_CONFIG if mode == "enforce" else ())
     p.start_services()
     progress("real sample: sending")
+    started = time.time()
     sent = p.stack.send(inputs=("/sample/input.log",))
+    sent_seconds = time.time() - started
     progress("real sample: waiting for the pipeline to drain")
-    report, verify = p.finish(sample=20000)
-    return e.result("real sample", clean(report, verify), sent=sent["lines"], **summary(report, verify),
-                    raw_in_named_file=verify["in_named_file"], raw_in_neighbour_file=verify["in_neighbour_file"],
-                    raw_not_found=verify["not_found"])
+    raw = p.stack.settle(quiet_seconds=10, timeout=900)["records"]
+    wait_for(lambda: p.worker_counter("records"), raw)
+    events = p.worker_counter("events")
+    wait_for(lambda: p.writer_counter("rows_committed"), events)
+    searchable_seconds = time.time() - started
+    p.drain()
+    report = p.reconcile(archive=True)
+    verify = p.verify_raw(20000)
+    return e.result(f"real sample, {mode}", clean(report, verify), sent=sent["lines"],
+                    send_seconds=round(sent_seconds, 1), send_mb_per_min=round(sent["megabytes_per_minute"]),
+                    all_searchable_within_seconds=round(searchable_seconds, 1), **p.column_costs(),
+                    **summary(report, verify), raw_in_named_file=verify["in_named_file"],
+                    raw_in_neighbour_file=verify["in_neighbour_file"], raw_not_found=verify["not_found"],
+                    raw_invalid_reference=verify["invalid_reference"])
 
 
 class TimeLimit(e.Failure):
@@ -553,16 +621,20 @@ def main():
             e.clean_up()
         if args.real_log:
             real = e.Workspace(args.bin_dir, args.real_inventory)
-            started = time.time()
             try:
-                progress(f"running the real sample (limit {args.scenario_seconds * 3} s)")
-                try:
-                    row = limited(args.scenario_seconds * 3, lambda: scenario_real(real, args.real_log.resolve()))
-                except e.Failure as error:
-                    row = e.result("real sample", False, error=re.sub(r"[0-9a-fA-F:.]{7,}", "<redacted>", str(error)))
-                row["elapsed_seconds"] = round(time.time() - started)
-                results.append(row)
-                print(json.dumps(row), flush=True)
+                for mode in ("monitor", "enforce"):
+                    started = time.time()
+                    progress(f"running the real sample, {mode} (limit {args.scenario_seconds * 3} s)")
+                    try:
+                        row = limited(args.scenario_seconds * 3,
+                                      lambda: scenario_real(real, args.real_log.resolve(), mode))
+                    except e.Failure as error:
+                        row = e.result(f"real sample, {mode}", False,
+                                       error=re.sub(r"[0-9a-fA-F:.]{7,}", "<redacted>", str(error)))
+                    row["elapsed_seconds"] = round(time.time() - started)
+                    results.append(row)
+                    print(json.dumps(row), flush=True)
+                    e.clean_up()
             finally:
                 e.clean_up()
                 real.close()

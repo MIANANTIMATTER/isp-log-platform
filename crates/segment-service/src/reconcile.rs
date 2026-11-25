@@ -135,35 +135,39 @@ fn raw_partition(stream: &str, prefix: &str) -> Option<i32> {
 fn read_raw(settings: &KafkaSettings, report: &mut PipelineReport) -> Result<Ledger, ServiceError> {
     let mut ledger = Ledger::default();
     let (mut raw, mut repeated, mut without) = (0u64, 0u64, 0u64);
-    read_topic(settings, &settings.raw_topic, |partition, offset, payload| {
-        raw += 1;
-        if raw > MAX_RECORDS {
-            return Err(kafka_io::KafkaIoError::Io(format!(
-                "more than {MAX_RECORDS} raw records; continuous reconciliation is Step 1.10"
-            )));
-        }
-        let id = IngestEnvelope::decode(payload)
-            .ok()
-            .and_then(|e| parse_ingest_id(&e.ingest_id));
-        let map = |e: ServiceError| kafka_io::KafkaIoError::Io(e.to_string());
-        let logical = match id {
-            Some(id) => {
-                if let Some(existing) = ledger.ids.get(&id) {
-                    repeated += 1;
-                    *existing
-                } else {
-                    let index = ledger.add_logical().map_err(map)?;
-                    ledger.ids.insert(id, index);
-                    index
+    read_topic(
+        settings,
+        &settings.raw_topic,
+        |partition, offset, payload| {
+            raw += 1;
+            if raw > MAX_RECORDS {
+                return Err(kafka_io::KafkaIoError::Io(format!(
+                    "more than {MAX_RECORDS} raw records; continuous reconciliation is Step 1.10"
+                )));
+            }
+            let id = IngestEnvelope::decode(payload)
+                .ok()
+                .and_then(|e| parse_ingest_id(&e.ingest_id));
+            let map = |e: ServiceError| kafka_io::KafkaIoError::Io(e.to_string());
+            let logical = match id {
+                Some(id) => {
+                    if let Some(existing) = ledger.ids.get(&id) {
+                        repeated += 1;
+                        *existing
+                    } else {
+                        let index = ledger.add_logical().map_err(map)?;
+                        ledger.ids.insert(id, index);
+                        index
+                    }
                 }
-            }
-            None => {
-                without += 1;
-                ledger.add_logical().map_err(map)?
-            }
-        };
-        ledger.set(partition, offset, logical).map_err(map)
-    })?;
+                None => {
+                    without += 1;
+                    ledger.add_logical().map_err(map)?
+                }
+            };
+            ledger.set(partition, offset, logical).map_err(map)
+        },
+    )?;
     report.raw_records = raw;
     report.repeated_id_copies = repeated;
     report.records_without_id = without;
@@ -219,9 +223,7 @@ fn read_outputs(
             },
         );
         *reasons.entry(name).or_default() += 1;
-        match reference
-            .and_then(|r| ledger.find(raw_partition(&r.stream, prefix)?, r.position))
-        {
+        match reference.and_then(|r| ledger.find(raw_partition(&r.stream, prefix)?, r.position)) {
             Some(index) => {
                 if let Some(count) = ledger.outputs.get_mut(index) {
                     *count = count.saturating_add(1);
@@ -378,6 +380,7 @@ pub fn reconcile(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

@@ -73,5 +73,7 @@ would leave search, nothing is changed. A read error never quarantines a segment
 - Reconciliation assumes writers are stopped. Run it at startup, before the writers.
 - **Known limit, for Step 1.9:** the key catches an identical replay. A replay that splits the same
   offsets into different files would not match it, so the ingest worker must commit offsets only
-  after registration and must detect overlapping ranges.
+  after registration and must detect overlapping ranges. **Resolved by ADR 0021:** the segment writer
+  commits its offsets in the transaction that registers its segments, skips replayed rows by position,
+  and reconciliation never registers a segment from an uncommitted checkpoint.
 - TLS to a remote PostgreSQL is not implemented. It is not needed on the single server (ADR 0014).

@@ -973,10 +973,9 @@ mod tests {
         .map(|(ip, port, time)| (ip.to_owned(), port, time));
         assert_eq!(got, want);
 
-        let reader = parquet::file::reader::SerializedFileReader::new(
-            File::open(&path).expect("open"),
-        )
-        .expect("footer");
+        let reader =
+            parquet::file::reader::SerializedFileReader::new(File::open(&path).expect("open"))
+                .expect("footer");
         let metadata = parquet::file::reader::FileReader::metadata(&reader);
         let sorting = metadata.row_group(0).sorting_columns().expect("sorting");
         let schema = segment_schema().expect("schema");

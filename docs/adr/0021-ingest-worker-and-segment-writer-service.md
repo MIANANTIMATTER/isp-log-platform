@@ -1,0 +1,220 @@
+# ADR 0021: Ingest worker, segment writer service and segment format v2
+
+- **Status:** Proposed (implemented in Phase 1 step 1.9; not applied to production)
+- **Date:** 2026-11-25
+- **Changes:**
+  - Segment format v1 becomes v2: a new row order and one new manifest field (ADR 0005, `docs/schema/segment-v1.md`).
+  - Catalog schema becomes version 3, with the writer's checkpoints (ADR 0017).
+  - A busy router's partition key bucket now comes from the ingest id (ADR 0019).
+  - Reconciliation no longer registers a segment that a checkpoint never committed (ADR 0017).
+  - The static worker and writer link mimalloc (D-29).
+
+## Context
+
+Step 1.9 turns `raw.syslog` into searchable segments. The rules:
+
+- Nothing is lost or silently dropped. A record that cannot be used goes to quarantine with its original bytes.
+- Delivery from the forward is at least once (ADR 0020). A few records reach Kafka twice, with the same
+  ingest id. Identical lines have different ids and are separate events.
+- Offsets are committed only after the output is durable. A file is searchable only after the catalog commit.
+- Memory, batches and queues are bounded.
+- `raw_message` stays until exact-byte retrieval from the archive is proven (D-20).
+
+The obvious design breaks these rules in four places:
+
+| Problem | Why it matters |
+|---|---|
+| A worker that produces output and then commits offsets separately | A crash between the two writes the output twice |
+| A writer that holds rows in a five-minute window and commits offsets per file | A crash replays rows that are already in a published file. ADR 0017's idempotency key misses this when the replay splits the same offsets into different files |
+| Segment format v1 sorts rows by time only | A CGNAT lookup asks for one public IP, port and protocol at a time. Time order spreads that key over the whole file |
+| `isp-forward` chose a busy router's bucket from a counter | A retried line could land on a different partition from its first copy, so a per-partition memory of ids would miss it |
+
+## Decision
+
+### Ingest worker (`isp-ingest-worker`)
+
+**1. One Kafka transaction per batch.** The worker writes its outputs to `normalized.events` or
+`quarantine.events` and adds the consumer offsets to the same transaction (`send_offsets_to_transaction`).
+A crash commits both or neither. The transactional id is `isp-worker-<worker.instance_id>`, so a restarted
+worker fences its predecessor and aborts what that one left open. Consumers read with `read_committed`. After
+any broker error the session is rebuilt and resumes at the committed offsets. A batch holds at most 20,000
+records or 32 MiB, and waits at most 200 ms.
+
+**2. Identity comes from the inventory.** The envelope's device and tenant are ignored (ADR 0010, ADR 0019).
+The sender address and the current inventory snapshot decide. The worker then runs admission L3 to L5 and
+the parser registry. An unusable envelope is quarantined as `INVALID_ENVELOPE`. The record keeps the original
+line if the envelope still decodes, and the record's own bytes otherwise. A device without a parser gives
+`NO_PARSER`.
+
+**3. Repeated ingest ids are dropped, by id only.**
+
+- The worker remembers accepted ids exactly, up to `worker.recent_ids` (2,000,000).
+- At start and after a rebalance, it restores them from the raw records just before the committed offsets
+  (`worker.seed_records_per_partition`, 200,000).
+- An id counts as accepted only after its transaction commits.
+- A record whose id was already accepted is dropped and counted (`isp_worker_repeated_ids_total`).
+- Two identical lines have different ids, so both stay. A record without an id is never dropped.
+- Content is never compared.
+
+**4. A retry lands on the same partition.** `isp-forward` and `isp-kafka replay` now take a busy router's
+key bucket from the ingest id instead of a counter. The rest of the ADR 0019 key rule is unchanged.
+
+**5. One output partition per input partition.** Raw partition `p` writes to output partition
+`p mod partitions`. Positions of each input stream then rise inside an output partition, which decision 9
+relies on. Changing the partition count needs a migration plan.
+
+### Segment format v2
+
+**6. Rows are sorted by the CGNAT search key.** Inside each row group the order is `public_ip`,
+`public_port`, `protocol`, `event_time_utc`, with empty values last and equal keys in arrival order.
+
+- The Parquet footer records this in `sorting_columns`.
+- Page-level statistics (the column and offset index) are written for every column.
+- The catalog keeps each segment's public IP range (`segment_ip_ranges`).
+- Rows are sorted inside a row group, not across a whole file.
+- The sidecar index stays open (ADR 0012, D-10).
+
+The columns are unchanged, so v1 files stay readable. The manifest gains `checkpointed`.
+`SEGMENT_FORMAT_VERSION` is 2.
+
+### Segment writer service (`isp-segment-writer`)
+
+**7. Segments and offsets commit in one PostgreSQL transaction.** Every `writer_service.checkpoint_seconds`
+(60), a checkpoint runs these steps in order:
+
+1. Publish every open window: fsync, verify, SHA-256, atomic link and manifest, as before.
+2. Confirm any writer quarantine records with Kafka.
+3. In one transaction, register the segments, their IP and input ranges, and the shard's next offsets
+   (`writer_checkpoints`) with the highest positions per input stream (`writer_stream_positions`).
+
+The catalog holds the authoritative position. Kafka's group offset is updated afterwards, for lag monitoring
+only. A file is searchable only after the transaction. A checkpoint also closes files, so a window can have
+several files.
+
+**8. Each shard owns fixed partitions.** Shard `s` reads partitions `p` where `p mod writer_shards = s`.
+There is no rebalance, so open files never change hands. A PostgreSQL session lock allows one process per
+shard. A second process waits.
+
+**9. Overlapping replays are detected by position.** The writer keeps the highest committed ingest position
+per output partition and input stream. A row at or below it is a replay of a committed row. It is skipped and
+counted (`isp_writer_replay_overlap_rows_total`). This fixes the ADR 0017 limit and needs no content
+comparison.
+
+**10. Restart recovery moves work aside and never deletes it.** At start the writer moves these into
+`.superseded/<run>/` by rename:
+
+- segments it published but never committed;
+- temp files left by a killed process.
+
+Their rows are then replayed from the committed offsets. Reconciliation never registers a `checkpointed`
+manifest and reports it as `uncommitted_checkpoint`. After a handled error the process still removes its own
+unfinished temp file, as in step 1.4.
+
+**11. Backpressure and bounds.**
+
+- **Free space:** when it falls below `storage.min_free_space_percent`, the writer stops reading, and Kafka
+  keeps the input.
+- **Worker:** batch size, consumer prefetch (16 MiB per partition), producer queue and id memory are bounded.
+- **Writer:** buffered rows (`writer_service.max_buffered_bytes`), open windows and published-but-uncommitted
+  segments (128) are bounded.
+- **Shutdown:** on SIGTERM the worker finishes and commits its batch, and the writer runs a final checkpoint.
+
+### Evidence and accounting
+
+**12. Archive reference (D-20).** Every complete line carries the reference defined in ADR 0020 decision 8:
+`rsyslog-archive:v1:<YYYY/MM/DD/HH/MM.log>:sha256:<hash of the exact line>`.
+
+- The minute file comes from the receive time in `worker.archive_timezone`.
+- The live forward cannot know the line's number in the file. The reference therefore names the file and
+  the exact bytes.
+- `isp-segment-writer verify-raw` finds the line in that minute file or the one before or after it, and
+  compares the bytes.
+- `raw_message` stays in the rows.
+
+**13. Reconciliation.** `isp-segment-writer reconcile` checks three things:
+
+1. Each logical record has exactly one output. A logical record is one ingest id, or one raw record without
+   an id.
+2. Each parsed record is in exactly one searchable row.
+3. Archive lines = parsed + quarantined + counted discards + lines still queued.
+
+Every count must close with 0 unexplained. It reports counts only. It holds at most 20 million raw records.
+Continuous production reconciliation is Step 1.10.
+
+**14. The static worker and writer link mimalloc (D-29).** musl's default allocator gets **slower** as threads
+are added. The benchmark ran the worker's real processing path on the real sample: envelope, identity,
+admission, parser and encoding, without Kafka.
+
+| Allocator | 1 thread | 4 threads | 8 threads |
+|---|---:|---:|---:|
+| musl default | 79,113 lines/s | 70,323 | 52,586 |
+| **musl + mimalloc** | **98,991** | **378,691** | **614,821** |
+| glibc, for reference | 149,823 | 573,356 | 719,322 |
+
+These are medians of 3 runs on the development laptop (8 vCPU, shared). At the sample's 274 bytes per line,
+2 GB/min needs about 122,000 lines/s. The default static build cannot reach that at any thread count.
+mimalloc 0.1.52 (MIT) is linked into `isp-ingest-worker` and `isp-segment-writer` through their `mimalloc`
+feature, which `make build-static` turns on. It replaces only Rust's allocator. librdkafka and other C code
+still use musl's `malloc`, and the remaining gap to glibc is mostly musl's slower string functions. Other
+binaries are unchanged. The pilot server must confirm the result (Step 1.12).
+
+## Options considered
+
+| Option | Result |
+|---|---|
+| At-least-once worker, with the writer dropping repeated event ids | Rejected: the writer would need unbounded memory or a catalog lookup per row |
+| Writer commits Kafka offsets after each published file | Rejected: windows hold rows from many offsets for minutes, so a crash replays rows into new files |
+| Deterministic file boundaries, so a replay rewrites identical files | Rejected: late data and inventory reloads make a replay produce different files |
+| **Offsets stored in the catalog, in the same transaction as the segments** | **Chosen** |
+
+## Test results
+
+All of these ran on one development laptop. Details are in
+[`2026-11-25-ingest-pipeline.md`](../measurements/2026-11-25-ingest-pipeline.md).
+
+| Test | Result |
+|---|---|
+| Every quarantine reason through the worker's real path, both modes | 21 of 21 reasons, original bytes kept |
+| Catalog checkpoint tests (commit, retried commit, refused commit, shard lock, reconciliation) | Passed |
+| Quick profile, 13 scenarios with fictional data | 13 of 13 |
+| Full-size suite, 13 scenarios with 200,000 fictional lines each | 13 of 13 |
+| Real sample, 920,806 lines | 0 unexplained in both modes; 0 records or rows twice |
+| Exact-byte retrieval (D-20) | 20,000 of 20,000 sampled real rows |
+| Same archive replayed twice | 50,000 same-id copies, all dropped |
+
+**Throughput is not yet enough.** On the laptop the worker committed about 50,000 lines/s and the writer, with
+2 shards, 59,000 to 68,000 rows/s. 2 GB/min needs about 121,700 lines/s at the real sample's 274 bytes per
+line. In the worker, 73% of the time is producing and committing the transaction, and only 27% is parsing.
+The next change is to overlap the two, then measure on the pilot server (D-35). Neither 2 GB/min nor
+4 GB/min is claimed.
+
+## Known limits
+
+| Limit | Effect | Where it is handled |
+|---|---|---|
+| Worker and writer throughput (above) | Below 2 GB/min on the laptop | Pipelined worker, then measured on the pilot (Step 1.12, D-35) |
+| The id memory is bounded (2,000,000) and not shared between worker processes | A copy further back than that, or one that reaches another worker after an inventory change, gets through | Reconciliation reports it as `with_multiple_outputs`. Run one worker process on the single server |
+| The writer's watermark is not saved | After a restart, replayed rows can go to an on-time file instead of a late file | Rows are never lost. ADR 0011 still holds for the window |
+| Nothing cleans `.superseded/` | It grows with every crash | Visible and counted. Cleanup needs an owner decision |
+| Quarantine records live only in Kafka (168 h) | No durable quarantine store and no `NO_PARSER` replay yet | Step 1.10 |
+| Reconciliation holds at most 20 million records and compares whole topics | Suits tests and short windows | Continuous reconciliation, Step 1.10 |
+| Rows are sorted inside a row group, not across a file, and each checkpoint closes files | More, smaller files per window | Compaction, later |
+| The archive reference costs more than `raw_message` (8.9 against 6.6 bytes per row on the real sample) | Removing `raw_message` would save little | D-37, before D-20 removes it |
+| librdkafka still uses musl's `malloc` | The Kafka client gains nothing from mimalloc | Measured on the pilot |
+| A partition count change breaks the one-to-one mapping in decision 5 | Overlap detection would see rows from a new order | Needs a migration plan |
+| The systemd units have not run under systemd, and SELinux is unproven | Deployment risk | Pilot VM (Step 1.12) |
+
+## Consequences
+
+- Two new services. They keep no state of their own outside Kafka and the catalog.
+- The catalog becomes the writer's offset store. A PostgreSQL outage stops new data becoming searchable but
+  loses nothing: Kafka keeps the input.
+- Kafka transactions add the commit cost measured above.
+- Segment format v2 needs v2-aware readers. v1 files remain readable.
+
+## Rollback
+
+Stop the worker and the writers. The forward keeps writing to `raw.syslog`, and Kafka keeps 24 hours.
+Published segments, the catalog and `.superseded/` stay as they are. Migration 3 only adds tables. Keep
+v2-aware binaries to verify v2 files. Steps are in [the runbook](../runbooks/ingest-pipeline.md).
+

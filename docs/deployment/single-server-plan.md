@@ -18,7 +18,7 @@ Routers (MikroTik / BNG / Cisco / Huawei) ──syslog──► :514
 │                                                   │                             │
 │                                       Kafka (single node, KRaft)                │
 │                                                   │                             │
-│                                  Rust parser + segment writer                   │
+│            isp-ingest-worker + isp-segment-writer shards (ADR 0021)             │
 │                                     │                         │                 │
 │                    Parquet files (/data/parquet)    PostgreSQL (catalog)        │
 │                                     │                         │                 │
@@ -92,7 +92,7 @@ Later, once the new platform is trusted, the old files can be turned off, with r
 
 | Service | Share of server |
 |---|---|
-| Rust parser + writer | Most CPU (parsing + Zstd compression) |
+| `isp-ingest-worker` + `isp-segment-writer` | Most CPU (parsing, Kafka transactions, Zstd compression) |
 | Kafka | Disk I/O heavy; moderate RAM (page cache) |
 | PostgreSQL | Small: 4–8 GB RAM |
 | Go API + DataFusion search | Bursty CPU/RAM during searches. Cap with `MemoryMax` so a big search can't starve ingestion |

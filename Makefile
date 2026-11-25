@@ -32,6 +32,9 @@ E2E_IMPACT_LINES ?= 100000
 E2E_IMPACT_RATE ?= 200mb-min
 E2E_SCENARIOS ?= config exact byte-identical repeat receiver-crash connection-reset receiver-restart kafka-down rsyslog-restart \
 	rsyslog-restart-undrained buffer-full queue-filesystem unknown forged archive-impact
+# Ingest worker and segment writer end to end (ADR 0021): quick profile by default.
+E2E_PIPELINE_LINES ?= 50000
+E2E_PIPELINE_SECONDS ?= 420
 
 # Development services (ADR 0015). The password is generated into a git-ignored file.
 DEV_COMPOSE := docker compose -f deploy/dev/compose.yaml
@@ -44,7 +47,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -85,10 +88,12 @@ test: ## Run all tests (proto compiles; every expected fixture satisfies the sch
 bench: ## Measure parser throughput (lines per second on one core)
 	@cargo bench -p parser-mikrotik --bench parse
 
+# The worker and the writer use mimalloc: musl's allocator does not scale across threads (D-29, ADR 0021).
 build-static: ## Build the static platform binaries for Rocky Linux 9 (needs musl-tools)
 	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
 	@CC=musl-gcc HOST_CC=gcc CC_x86_64_unknown_linux_gnu=gcc CC_x86_64_unknown_linux_musl=musl-gcc \
-		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver -p ingest-worker -p segment-service
+		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver -p ingest-worker -p segment-service \
+		--features ingest-worker/mimalloc,segment-service/mimalloc
 	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
 	@echo "==> static binaries:"
 	@sha256sum $(STATIC_BINS)
@@ -111,6 +116,10 @@ test-integration: dev-up ## Run catalog and Kafka tests against the development 
 test-e2e: ## Forward path end to end in throwaway containers (needs Docker and make build-static)
 	@python3 scripts/e2e_forward.py --bin-dir $(E2E_BIN_DIR) --lines $(E2E_LINES) --impact-lines $(E2E_IMPACT_LINES) \
 		--impact-rate $(E2E_IMPACT_RATE) $(foreach s,$(E2E_SCENARIOS),--only $(s))
+
+test-pipeline: ## Ingest worker and segment writer end to end in throwaway containers (needs Docker and make build-static)
+	@python3 scripts/e2e_pipeline.py --bin-dir $(E2E_BIN_DIR) --lines $(E2E_PIPELINE_LINES) \
+		--scenario-seconds $(E2E_PIPELINE_SECONDS)
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)

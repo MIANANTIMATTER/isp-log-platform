@@ -51,7 +51,11 @@ impl Metrics {
         let mut out = String::with_capacity(4096);
         for (name, help, counter) in [
             ("records", "Records read and committed", &self.records),
-            ("events", "Records written to normalized.events", &self.events),
+            (
+                "events",
+                "Records written to normalized.events",
+                &self.events,
+            ),
             (
                 "quarantined",
                 "Records written to quarantine.events",
@@ -62,7 +66,11 @@ impl Metrics {
                 "Records dropped because their exact ingest id was already accepted",
                 &self.repeated_ids,
             ),
-            ("without_id", "Records with no valid ingest id", &self.without_id),
+            (
+                "without_id",
+                "Records with no valid ingest id",
+                &self.without_id,
+            ),
             ("batches", "Committed transactions", &self.batches),
             (
                 "session_failures",

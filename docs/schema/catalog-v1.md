@@ -1,7 +1,8 @@
 # Catalog schema v1
 
 - **Status:** Proposed with ADR 0017; implemented in Phase 1 step 1.5.
-- **Source of truth:** `migrations/0001_catalog.sql` and `0002_inventory.sql`, in the PostgreSQL schema `isp_catalog`.
+- **Source of truth:** `migrations/0001_catalog.sql`, `0002_inventory.sql` and `0003_writer_checkpoints.sql`
+  (schema version 3, step 1.9), in the PostgreSQL schema `isp_catalog`.
 - **Rule:** the catalog holds metadata only. No log line, subscriber name or per-event address is
   ever stored here. A test checks that no such column exists.
 
@@ -17,6 +18,8 @@
 | `segments` | One row per Parquet file | See below |
 | `segment_ip_ranges` | Min and max address per IP column per segment | 16-byte values, for pruning |
 | `segment_input_ranges` | Stream and offset range per segment | Used for replay protection |
+| `writer_checkpoints` | Next Kafka offset per writer group, topic and partition | Advanced in the same transaction that registers the segments (ADR 0021) |
+| `writer_stream_positions` | Highest committed ingest position per input stream | A row at or below it is a replay, so the writer skips it |
 | `users` | Identity only | Credentials arrive in Phase 2 |
 | `roles` | `viewer`, `investigator`, `device_admin`, `platform_admin`, `auditor` | Seeded |
 | `user_roles` | Role per user, per tenant or global | A null tenant means global |
@@ -48,6 +51,9 @@ Search reads the views `searchable_segments` and `searchable_segment_ip_ranges`,
 filter by the caller's tenant (ADR 0010).
 
 A segment with no row for an IP column **must not be pruned by that column**.
+
+`catalog_writer` may read, insert and update the two checkpoint tables, and `catalog_auditor` may read them.
+`topic` in both tables is `<name>:<topic id>`, so a recreated topic starts again from offset 0.
 
 Role permissions and the reconciliation rules are in ADR 0017. Operations are in
 `docs/runbooks/catalog-reconciliation.md`.

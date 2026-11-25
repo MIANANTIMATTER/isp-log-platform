@@ -72,7 +72,11 @@ impl Metrics {
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(2048);
         for (name, help, counter) in [
-            ("rows_committed", "Rows in committed segments", &self.rows_committed),
+            (
+                "rows_committed",
+                "Rows in committed segments",
+                &self.rows_committed,
+            ),
             (
                 "segments_committed",
                 "Committed segments",
@@ -431,7 +435,8 @@ fn session(
     let progress = load_progress(&mut client, &settings.group, &topic_key, &partitions)?;
 
     // The lock is held, so nothing else can be publishing for this writer id.
-    let registered = catalog::checkpoint::registered_paths(&mut client, &settings.segments.writer_id)?;
+    let registered =
+        catalog::checkpoint::registered_paths(&mut client, &settings.segments.writer_id)?;
     std::fs::create_dir_all(&settings.data_root)
         .map_err(|e| ServiceError::Io(format!("cannot create data root: {e}")))?;
     let moved = sweep(

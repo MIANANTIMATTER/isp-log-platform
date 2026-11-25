@@ -13,23 +13,25 @@ nothing below is deployed yet).
    | forwarded copy, own bounded disk-assisted       current evidence store; never blocked
    | queue; carries fromhost-ip + receive time
    v
- VECTOR on 127.0.0.1:5514 (restricted to the rsyslog account)
-   | attaches collector_id and the trusted envelope; bounded disk buffer
+ isp-forward on 127.0.0.1:5514 (restricted to the rsyslog account; ADR 0020)
+   | builds the trusted envelope with a unique ingest id; acknowledges only after Kafka has the batch
    v
  KAFKA raw.syslog   (single KRaft node, loopback, acks=all, idempotent producer; ADR 0003)
    v
- RUST INGEST WORKERS
+ RUST INGEST WORKERS (isp-ingest-worker; ADR 0021)
+   | output + consumer offsets in ONE Kafka transaction; a repeated ingest id is dropped, by id only
    | resolve device from (fromhost-ip, reported router name) -> tenant, vendor, parser (ADR 0010)
    | syslog envelope -> timestamp policy (ADR 0009) -> vendor adapter -> validation
    |-----------------------------------------------> QuarantineRecord -> quarantine.events
    v                                                 (original bytes + reason, never dropped)
  KAFKA normalized.events   (CanonicalEvent, Protobuf; ADR 0004)
    v
- RUST SEGMENT WRITERS
+ RUST SEGMENT WRITERS (isp-segment-writer@shard; ADR 0021)
    | event-time window (1/5/15 min) + size rotation (ADR 0007), late segments (ADR 0011)
-   | Parquet + Zstd -> fsync -> validate -> SHA-256 -> atomic rename (ADR 0005)
-   |--> sidecar index (ADR 0012)
-   |--> PostgreSQL catalog commit (metadata only; ADR 0006)   => searchable
+   | rows sorted by (public IP, public port, protocol, time); Parquet + Zstd -> fsync -> validate
+   |   -> SHA-256 -> atomic rename (ADR 0005)
+   |--> sidecar index (ADR 0012, open)
+   |--> PostgreSQL: segments + offsets in ONE transaction (metadata only; ADR 0006)   => searchable
    v
  QUERY ENGINE (Rust, DataFusion/Arrow): catalog pruning -> index -> selective row-group reads
    v
@@ -50,8 +52,8 @@ The multi-server layout in `docs/deployment/production-plan.md` is the future sc
 | rsyslog (existing) | Receive syslog on :514, write the archive, forward a copy | not scaled by this platform | archive files, bounded forward queue |
 | Collector (`isp-forward`, ADR 0020) | Receive the local forward, build the envelope, produce to Kafka, acknowledge after Kafka | more collectors in the multi-node path | stateless; rsyslog's bounded queue holds unacknowledged lines |
 | Kafka | Durable decoupling, burst absorption, replay | partitions now; brokers in the multi-node path | single-copy log (ADR 0014) |
-| Parser workers | Device resolution, envelope + timestamp, vendor adapters, validation, quarantine | consumer-group members | stateless (offsets in Kafka) |
-| Segment writers | Windowing, sorting, Parquet/Zstd, checksums, publication, index | writer shards | in-progress files, catalog |
+| Ingest workers (`isp-ingest-worker`, ADR 0021) | Device resolution, envelope + timestamp, vendor adapters, admission, quarantine, repeated-id drop | consumer-group members | offsets committed in the output transaction; bounded id memory |
+| Segment writers (`isp-segment-writer`, ADR 0021) | Windowing, sorting, Parquet/Zstd, checksums, publication, index | writer shards with fixed partitions | in-progress files; segments and offsets in the catalog |
 | Catalog (PostgreSQL) | Segments, devices, parsers, users, audit, exports, retention jobs | vertical + replicas | authoritative metadata |
 | Query engine | Pruned, selective reads; exact filters | instances | stateless |
 | Go API / UI | AuthN/Z, tenant enforcement, search, export lifecycle, audit | instances | sessions, export jobs |

@@ -1,6 +1,8 @@
-# Segment format v1
+# Segment format v2
 
-- **Status:** Proposed with ADR 0005; implemented in Phase 1 step 1.4 (`crates/segment-writer`).
+- **Status:** v1 proposed with ADR 0005 and implemented in Phase 1 step 1.4 (`crates/segment-writer`). **v2**
+  (ADR 0021, step 1.9) changes the row order and adds one manifest field. The columns are the same, so v1 files
+  stay readable. The file keeps its v1 name so that existing links still work.
 - **Rule:** any change to the columns, encoding or publication protocol needs an ADR, a version bump
   and tests (spec 17.1). `the_column_layout_is_stable` in the crate's tests guards the layout.
 
@@ -15,6 +17,7 @@
       part-<writer>-<sequence>.manifest.json     commit record
       late-<writer>-<sequence>.parquet           rows that arrived after the window closed
       late-<writer>-<sequence>.manifest.json
+  .superseded/<run>/...                          uncommitted work moved aside after a crash, never searched
 ```
 
 Partition values are in UTC. Files and directories are private (`0600` and `0700`).
@@ -39,16 +42,25 @@ A segment is published **only when its manifest exists**.
 | After step 6 | Complete, verified segment | Yes |
 
 After step 6 the writer registers the segment in the PostgreSQL catalog (`docs/schema/catalog-v1.md`).
-It is **searchable only after that commit**. A crash before it leaves a verified, unsearchable segment
-that startup reconciliation registers. Evidence is never deleted automatically (ADR 0017).
+It is **searchable only after that commit**. Evidence is never deleted automatically (ADR 0017).
+
+- **`isp-segment` (the CLI, v1 behaviour):** a crash before registration leaves a verified, unsearchable
+  segment that reconciliation registers.
+- **`isp-segment-writer` (the service, ADR 0021):** manifests carry `checkpointed: true`. A checkpoint
+  registers its segments and advances the Kafka offsets in **one** transaction. A segment whose checkpoint
+  never committed is moved to `.superseded/` at the next start, and its rows are replayed. Reconciliation
+  never registers it and reports it as `uncommitted_checkpoint`.
 
 ## 3. Windows, rotation and late data
 
 - **Window:** 1, 5 or 15 minutes, aligned to `event_time_utc`.
 - **Row groups:** each is one sorted batch, limited by rows and approximate memory.
-- **Sort order:** by `event_time_utc` inside each row group. Equal times keep arrival order.
-- **Rotation:** a file is finalized at the target size (default 384 MiB), when its window closes, or
-  at shutdown. One window can therefore span several files.
+- **Sort order (v2):** `public_ip`, `public_port`, `protocol`, `event_time_utc` inside each row group, with
+  empty values last and equal keys in arrival order. The footer records it in `sorting_columns`. v1 sorted by
+  `event_time_utc` only.
+- **Rotation:** a file is finalized at the target size (default 384 MiB), when its window closes, at a
+  service checkpoint (`writer_service.checkpoint_seconds`), or at shutdown. One window can therefore span
+  several files.
 - **Watermark:** the highest `min(event_time, receive_time)` seen. A router with a fast clock cannot
   close windows for other routers.
 - **Late data:** a window closes at `window_end + allowed_lateness`. Later rows for it are written to
@@ -101,4 +113,12 @@ Compression is Zstandard (default level 3). Page-level statistics are enabled. `
 JSON, one per Parquet file: format and schema versions, file name, SHA-256, size, rows, row groups,
 tenant, event type, window, `late`, exact event-time bounds, codec and level, writer and sequence,
 parser versions, input stream offset ranges, raw log bytes and compressed bytes per column. The
-catalog registers these fields.
+catalog registers these fields. v2 adds `checkpointed`, which is true when only a writer checkpoint may
+register the segment. A v1 manifest without it reads as false.
+
+## 6. Version history
+
+| Version | Step | Change |
+|---|---|---|
+| 1 | 1.4 | First layout. Rows sorted by `event_time_utc` |
+| 2 | 1.9 | Rows sorted by `public_ip`, `public_port`, `protocol`, `event_time_utc`. Manifest field `checkpointed`. `.superseded/` (ADR 0021) |

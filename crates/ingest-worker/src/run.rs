@@ -77,7 +77,10 @@ fn create_producer(settings: &WorkerSettings) -> Result<TxProducer, WorkerError>
         .set("enable.idempotence", "true")
         .set("compression.type", &k.compression)
         .set("linger.ms", k.linger_ms.to_string())
-        .set("batch.size", kafka_io::settings::MAX_BATCH_BYTES.to_string())
+        .set(
+            "batch.size",
+            kafka_io::settings::MAX_BATCH_BYTES.to_string(),
+        )
         .set(
             "queue.buffering.max.messages",
             k.queue_max_messages.to_string(),
@@ -96,7 +99,10 @@ fn create_producer(settings: &WorkerSettings) -> Result<TxProducer, WorkerError>
     Ok(producer)
 }
 
-fn create_consumer(settings: &WorkerSettings, flag: Arc<AtomicBool>) -> Result<Worker, WorkerError> {
+fn create_consumer(
+    settings: &WorkerSettings,
+    flag: Arc<AtomicBool>,
+) -> Result<Worker, WorkerError> {
     let consumer: Worker = ClientConfig::new()
         .set("bootstrap.servers", &settings.kafka.bootstrap)
         .set("group.id", &settings.group_id)
@@ -246,9 +252,7 @@ fn send(
             Ok(()) => return Ok(()),
             Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), returned)) => {
                 if Instant::now() >= deadline {
-                    return Err(WorkerError::Io(
-                        "the producer queue stayed full".to_owned(),
-                    ));
+                    return Err(WorkerError::Io("the producer queue stayed full".to_owned()));
                 }
                 std::thread::sleep(RETRY_STEP);
                 record = returned;
@@ -441,7 +445,10 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
     let mut streams: Option<BTreeMap<i32, String>> = None;
     while !stop.load(Ordering::Relaxed) {
         if streams.is_none() {
-            match topic_ids(&settings.kafka.bootstrap, &[settings.kafka.raw_topic.clone()]) {
+            match topic_ids(
+                &settings.kafka.bootstrap,
+                std::slice::from_ref(&settings.kafka.raw_topic),
+            ) {
                 Ok(ids) => {
                     let id = ids.get(&settings.kafka.raw_topic).ok_or_else(|| {
                         WorkerError::Config(format!(

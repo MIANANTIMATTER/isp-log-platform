@@ -48,7 +48,7 @@ Retries are removed in two places:
 - **The Step 1.9 worker must drop any record whose `ingest_id` it has already accepted.** The receiver
   cannot catch every case: in the harshest test, 8 of about 2.2 million records still reached Kafka twice,
   because the broker was finishing a write when the receiver was killed. They carried the same id, so they
-  were identified exactly.
+  were identified exactly. **Done in Step 1.9 (ADR 0021).**
 
 Content is never compared to decide that two records are the same.
 
@@ -79,7 +79,8 @@ remains owner decision D-13.
 The minute comes from `receive_time_utc` in the archive's timezone. rsyslog picks the file when it writes,
 so retrieval checks that minute and the minutes next to it. Identical lines have identical bytes, so any
 matching copy is valid evidence. **Step 1.9 must prove exact-byte retrieval before `raw_message` can be
-removed.**
+removed.** Proven in Step 1.9 on the real sample, 20,000 of 20,000 rows (ADR 0021). `raw_message` stays until
+the other D-20 conditions pass, and the reference's storage cost is open (D-37).
 
 **9. Port 5514.** The listener is loopback-only. An nftables owner-match rule allows only rsyslog's account.
 A SELinux module labels the port.
@@ -187,7 +188,7 @@ lines but cannot carry the load.
 - One more small service to run, with no state of its own. rsyslog's queue holds what is unacknowledged.
 - Vector is no longer in the path. Its config stays in `deploy/vector/` only to repeat this comparison.
 - The envelope gains an optional field. Existing records stay readable.
-- Step 1.9 must drop repeated ingest ids and prove exact-byte retrieval.
+- Step 1.9 must drop repeated ingest ids and prove exact-byte retrieval. Both are done (ADR 0021).
 - Step 1.10 must add production-scale reconciliation and range backfill. Today's audit holds at most 10
   million lines and compares a whole topic.
 - UDP was used only for the restart scenario, and UDP loss before rsyslog was not measured.

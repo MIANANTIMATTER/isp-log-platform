@@ -81,7 +81,11 @@ fn raw_bytes(case: &Case, good: &str) -> Vec<u8> {
     let mut text = case.line.clone().unwrap_or_else(|| good.to_owned());
     for (from, to) in &case.replace {
         assert!(text.contains(from.as_str()), "{}: {from}", case.id);
-        let count = if case.replace.len() > 1 { 1 } else { usize::MAX };
+        let count = if case.replace.len() > 1 {
+            1
+        } else {
+            usize::MAX
+        };
         text = text.replacen(from.as_str(), to, count);
     }
     text.into_bytes()
@@ -165,7 +169,8 @@ fn every_reason_is_produced_through_the_worker_with_the_original_bytes() {
                     if let Err(error) = validate_quarantine(&record, &validation) {
                         failures.push(format!("{}: invalid record {error:?}", case.id));
                     }
-                    if !raw.starts_with(&record.raw_payload) || record.raw_length != raw.len() as u64
+                    if !raw.starts_with(&record.raw_payload)
+                        || record.raw_length != raw.len() as u64
                     {
                         failures.push(format!("{}: evidence was not kept", case.id));
                     }
@@ -255,7 +260,10 @@ fn rows_carry_a_reference_to_their_exact_archive_line() {
     assert_eq!(event.raw_message.as_bytes(), file.good.as_bytes());
     let reference = archive_ref::parse(&event.raw_archive_ref).expect("reference");
     assert_eq!(reference.file, "2026/11/19/00/20.log");
-    assert_eq!(reference.sha256, archive_ref::line_hash(file.good.as_bytes()));
+    assert_eq!(
+        reference.sha256,
+        archive_ref::line_hash(file.good.as_bytes())
+    );
 }
 
 #[test]

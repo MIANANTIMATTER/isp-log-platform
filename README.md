@@ -62,6 +62,10 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `migrations/` | Versioned catalog schema |
 | `deploy/dev/` | Development PostgreSQL and Kafka (Compose). Never used in production |
 | `crates/segment-writer/` | Parquet + Zstd segments with crash-safe publication, and the `isp-segment` CLI |
+| `crates/forward-receiver/` | `isp-forward`: loopback receiver for rsyslog's forward, acknowledges after Kafka (ADR 0020) |
+| `crates/replay-tool/` | `isp-replay`: synthetic logs and paced sending for tests |
+| `crates/ingest-worker/` | `isp-ingest-worker`: `raw.syslog` to canonical events or quarantine, one Kafka transaction per batch (ADR 0021) |
+| `crates/segment-service/` | `isp-segment-writer`: catalogued segments, pipeline reconciliation and exact-byte archive checks (ADR 0021) |
 | `crates/parser-core/` | Parser trait, registry and shared syslog record pipeline |
 | `crates/parser-mikrotik/` | Token-based MikroTik NAT parser, golden, property and edge-case tests, benchmark |
 | `fuzz/` | Parser fuzz target (pinned nightly, separate workspace) |
@@ -88,7 +92,8 @@ make venv    # once: helper Python venv with hash-pinned dependencies
 make check   # CI gate: fmt, clippy, buf lint/format/breaking, cargo test,
              #          config schema validation, fixture checks + PII guard, cargo deny
 make bench   # parser lines per second on one core
-make build-static  # static isp-parse, isp-segment, isp-catalog and isp-kafka for Rocky Linux 9
+make build-static  # every static isp-* binary for Rocky Linux 9
+make test-pipeline # worker and writer end to end in throwaway containers (needs Docker)
 make test-integration  # catalog and Kafka tests against dev services (needs Docker)
 make help    # all targets
 ```

@@ -262,3 +262,23 @@ Each run lasted under 30 seconds and the queues helped, so this is not a long-ru
 measured on the pilot VM or server (D-35). No disk size is assumed here. The forward queue stays at 50 GB
 (D-24), on its own filesystem of at least 55 GB.
 
+## 8. Ingest worker and segment writer measured on the development laptop (Step 1.9)
+
+Laptop numbers again: 8 vCPU shared by Kafka, PostgreSQL, rsyslog, the worker and two writer shards. **They
+are not server numbers.** At the real sample's 274 bytes per line, 2 GB/min is about 121,700 lines/s.
+Details are in ADR 0021 and `docs/measurements/2026-11-25-ingest-pipeline.md`.
+
+| Stage | Measured | Share of 2 GB/min |
+|---|---:|---:|
+| Worker processing path, offline, 4 threads, mimalloc | 378,691 lines/s | 311% |
+| Worker with Kafka transactions | about 50,000 lines/s | about 41% |
+| Writer, 2 shards | 58,660 to 68,275 rows/s | about 48 to 56% |
+
+In the worker, 73% of the time is producing and committing the Kafka transaction. The worker must overlap
+parsing with its commit before Step 1.12 measures capacity on the pilot server (D-35).
+
+Parquet format v2 measured 22.0 to 22.2 bytes per row on the real sample, all columns included, with
+`raw_message` at 6.6 to 6.7. It measured 98.9 bytes per row on fictional data, whose lines are all distinct.
+The real sample compresses far better because 80.7% of its lines repeat an earlier line, so this ratio has to
+be confirmed on a busy hour before it is used for sizing (D-20).
+

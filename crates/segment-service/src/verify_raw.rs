@@ -112,10 +112,8 @@ fn collect(
         };
         let file = File::open(catalog.data_root.join(&relative)).map_err(|e| bad(&e))?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| bad(&e))?;
-        let mask = ProjectionMask::columns(
-            builder.parquet_schema(),
-            ["raw_message", "raw_archive_ref"],
-        );
+        let mask =
+            ProjectionMask::columns(builder.parquet_schema(), ["raw_message", "raw_archive_ref"]);
         for batch in builder.with_projection(mask).build().map_err(|e| bad(&e))? {
             let batch = batch.map_err(|e| bad(&e))?;
             let text = |name: &str| {
@@ -235,6 +233,7 @@ pub fn verify_raw(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

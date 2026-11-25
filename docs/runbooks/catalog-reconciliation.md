@@ -61,6 +61,7 @@ isp-catalog reconcile --config /etc/isp-log/platform.yaml
 | Finding | Meaning | What to do |
 |---|---|---|
 | `unregistered` | Published and verified, but the catalog commit never happened | `--apply` registers it |
+| `uncommitted_checkpoint` | Published by `isp-segment-writer`, whose checkpoint never committed. Its rows are replayed | Never registered. The writer moves it to `.superseded/` at its next start (ADR 0021) |
 | `temp_file` | A write was interrupted. Never searchable | Keep it. Review before any manual cleanup |
 | `orphan_parquet` | A crash before the manifest. Never searchable | Keep it. The input is replayed |
 | `manifest_without_file` | The data file is gone | Investigate the disk |

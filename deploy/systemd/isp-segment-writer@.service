@@ -1,0 +1,52 @@
+# One segment writer shard (ADR 0021); the instance name is the shard number, e.g.
+# isp-segment-writer@0. NOT installed by anything in this repository. See docs/runbooks/ingest-pipeline.md.
+[Unit]
+Description=ISP log platform segment writer, shard %i
+Documentation=file:/opt/isp-log-platform/docs/runbooks/ingest-pipeline.md
+After=network-online.target kafka.service postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=isp-writer
+Group=isp-writer
+ExecStart=/opt/isp-log-platform/bin/isp-segment-writer run --config /etc/isp-log-platform/platform.yaml --shard %i
+# Safe to restart at any time: segments and offsets commit in one PostgreSQL transaction, and
+# uncommitted work is moved to .superseded and replayed.
+Restart=always
+RestartSec=2
+# SIGTERM runs a final checkpoint first.
+TimeoutStopSec=300
+# Only the segment root is writable. The catalog password file is read-only under /etc.
+ReadWritePaths=/data/parquet
+
+# Bounded resources: writer_service.max_buffered_bytes plus Parquet buffers.
+MemoryMax=3G
+TasksMax=128
+LimitNOFILE=8192
+
+# Least privilege.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

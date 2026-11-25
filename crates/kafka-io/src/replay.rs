@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::canonical::v1::IngestEnvelope;
-use common::envelope::{ENVELOPE_VERSION, decode_envelope, encode_envelope, format_ingest_id, parse_ingest_id};
+use common::envelope::{
+    ENVELOPE_VERSION, decode_envelope, encode_envelope, format_ingest_id, parse_ingest_id,
+};
 use inventory::{PlatformSettings, Snapshot, load_inventory};
 use isp_parse::input::{
     LineInfo, LineReader, archive_path, collect_files, minute_receive_time, open_read_only,

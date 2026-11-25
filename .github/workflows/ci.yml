@@ -149,6 +149,36 @@ jobs:
       - name: Run the forward scenarios with fictional data
         run: make test-e2e
 
+  pipeline:
+    name: pipeline end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install protoc
+        run: |
+          curl -fsSLo /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+
+      - name: Build the static binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          make build-static
+
+      - name: Run the worker and writer scenarios with fictional data
+        run: make test-pipeline E2E_PIPELINE_LINES=20000
+
   fuzz:
     name: parser fuzz smoke
     runs-on: ubuntu-latest

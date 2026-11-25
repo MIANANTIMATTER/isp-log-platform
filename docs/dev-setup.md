@@ -39,6 +39,9 @@ Project dependencies (pinned in the repo, installed per checkout):
 | postgres | **0.19.14** | `Cargo.toml`, `Cargo.lock` | Catalog client (ADR 0017) |
 | jsonschema | **0.62.0** (no HTTP resolver) | `Cargo.toml`, `Cargo.lock` | Validates the inventory at load time (ADR 0018) |
 | serde_yaml_ng | **0.10.0** | `Cargo.toml`, `Cargo.lock` | Loads the device inventory and YAML fixtures |
+| signal-hook | **0.4.6** | `Cargo.toml`, `Cargo.lock` | Clean SIGTERM shutdown of the worker and the writer (ADR 0021) |
+| rustix | **1.1.6** (`fs` only) | `Cargo.toml`, `Cargo.lock` | Free-space check that pauses the writer |
+| mimalloc | **0.1.52** (optional `mimalloc` feature, off by default) | `Cargo.toml`, `Cargo.lock` | Allocator benchmark only (D-29) |
 | libfuzzer-sys | **0.4.13** | `fuzz/Cargo.toml`, `fuzz/Cargo.lock` | Fuzz target only |
 | PyYAML | **6.0.3** (cp314 manylinux x86_64 wheel) | `scripts/requirements.txt` (sha256) | YAML loading in helper scripts |
 | fastjsonschema | **2.22.3** | `scripts/requirements.txt` (sha256) | JSON Schema validation (pure Python, no compiled deps) |
@@ -200,8 +203,12 @@ C library, so the static build also needs `musl-gcc`:
 
 ```bash
 sudo apt-get install -y musl-tools   # once
-make build-static                    # isp-parse, isp-segment, isp-catalog, isp-kafka, isp-inventory, isp-replay, isp-forward
+make build-static                    # isp-parse, isp-segment, isp-catalog, isp-kafka, isp-inventory, isp-replay,
+                                     # isp-forward, isp-ingest-worker, isp-segment-writer
 ```
+
+`isp-ingest-worker` and `isp-segment-writer` are built with their `mimalloc` feature, because musl's own
+allocator gets slower as threads are added (D-29, ADR 0021).
 
 Without `musl-tools` on the machine, run the same `make build-static` in a throwaway container. The Step 1.4
 binaries were built this way, with the repository and the pinned Rust toolchain mounted, then verified on
@@ -289,11 +296,43 @@ These versions are installed only inside throwaway test images, never on the hos
 | librdkafka, librelp | 1.6.1-102.el9, 1.10.0-7.el9 | ADR 0020 comparison only |
 | Vector | `timberio/vector@sha256:f6c23b5a7e16fb2838d33619ef7acf4bad2289a7cf22bc90efc2371f520c4ea2` (0.61.0-debian) | ADR 0020 comparison only |
 
+## Pipeline end-to-end test (ADR 0021)
+
+`scripts/e2e_pipeline.py` reuses the forward test's containers and adds PostgreSQL, the ingest worker and two
+writer shards. Every scenario ends with the same reconciliation: each record has exactly one output, each
+parsed record is in exactly one searchable row, and archive lines = parsed + quarantined + counted discards.
+
+```bash
+make build-static
+make test-pipeline           # quick profile: 50,000 fictional lines per scenario, 420 s limit each
+
+# One scenario, or the full size once at the end of a step:
+python3 scripts/e2e_pipeline.py --bin-dir target/x86_64-unknown-linux-musl/release --only writer-kill
+python3 scripts/e2e_pipeline.py --bin-dir target/x86_64-unknown-linux-musl/release --lines 200000 \
+  --scenario-seconds 1200 --report /path/outside/the/repo/full.json
+
+# Real sample: memory-only containers, counts only, report outside the repository.
+python3 scripts/e2e_pipeline.py --bin-dir target/x86_64-unknown-linux-musl/release --only clean \
+  --real-log ~/isp-samples/rsys.log --real-inventory ~/isp-samples/derived-inventory.yaml \
+  --report ~/isp-handoff/phase-1.9/results/real.json
+```
+
+The PostgreSQL image is `postgres:18.7@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a`,
+the same pin as the dev service. The test password is random per run and exists only inside the containers.
+
+The allocator benchmark (D-29) uses the worker's offline mode, which runs the real processing path without
+Kafka and prints counts and timing only:
+
+```bash
+isp-ingest-worker bench --input <log file> --inventory <devices.yaml> --threads 4 --rounds 2
+```
+
 ## CI
 
 `.github/workflows/ci.yml` installs the same pinned versions (Rust from `rust-toolchain.toml`,
 `BUF_VERSION`, `CARGO_DENY_VERSION`, `PROTOC_VERSION` + sha256, Python 3.14 via
-actions/setup-python v7.1.0), runs `make venv` and then `make check`. A separate job builds the static binaries and runs `make test-e2e`. `buf breaking` compares
+actions/setup-python v7.1.0), runs `make venv` and then `make check`. Separate jobs build the static binaries and run `make test-e2e` and
+`make test-pipeline` (20,000 lines per scenario on CI). `buf breaking` compares
 against the PR base branch, or the previous commit on push (`BREAKING_REF`); it is skipped with a
 message while the baseline has no proto yet. **When you bump a tool version,
 update this file, `rust-toolchain.toml` and `ci.yml` in the same commit.**

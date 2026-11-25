@@ -24,7 +24,9 @@ from the current inventory, so a stale or forged value cannot assign a record to
 busy device sets `partitioning.key_buckets` in the inventory and uses `device_id/<bucket>`, with the
 bucket chosen per line. Unknown senders use 12 buckets. All producers use `murmur2_random`. Identity
 comes from the Kafka offset, so a device spread over partitions loses only cross-partition order. The
-writer already sorts by event time. Measured on the real sample with 12 partitions:
+writer already sorts by event time. **Changed by ADR 0021:** the per-line bucket now comes from the line's
+ingest id instead of a counter, so a retried line reaches the same partition as its first attempt. Ids are
+random per line, so the spread is unchanged. Measured on the real sample with 12 partitions:
 
 | Key | Busiest partition | Peak lines/s on one partition |
 |---|---:|---:|

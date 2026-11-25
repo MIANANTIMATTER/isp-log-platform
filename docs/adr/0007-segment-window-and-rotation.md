@@ -19,7 +19,9 @@ latency, recovery time and selective reads.
   `segments.target_file_size_mib` (start at 384 MiB compressed, inside the 256-512 MiB tuning
   range), hard cap `segments.max_file_size_mib` (512 MiB).
 - A window closes when its allowed lateness has passed (ADR 0011); a file is finalized when it hits
-  the size target, when its window closes, or on shutdown (graceful flush).
+  the size target, when its window closes, or on shutdown (graceful flush). **Added by ADR 0021:** the
+  segment writer service also finalizes every open file at each checkpoint
+  (`writer_service.checkpoint_seconds`), so a window can have several files.
 - Writer shards (`segments.writer_shards`) scale file creation; each shard writes its own sequence
   numbers, so no coordination is needed for file names.
 

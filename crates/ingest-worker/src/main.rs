@@ -11,7 +11,8 @@ use ingest_worker::{WorkerError, bench, run};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "isp-ingest-worker: parses raw.syslog into canonical events or quarantine records
+const USAGE: &str =
+    "isp-ingest-worker: parses raw.syslog into canonical events or quarantine records
 
 USAGE:
   isp-ingest-worker run --config platform.yaml --inventory devices.yaml

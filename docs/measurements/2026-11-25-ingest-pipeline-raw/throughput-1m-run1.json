@@ -1,0 +1,30 @@
+[
+  {
+    "scenario": "throughput",
+    "passed": true,
+    "records": 1000000,
+    "worker_lines_per_second": 49933,
+    "writer_rows_per_second": 68275,
+    "parquet_bytes": 103340800,
+    "raw_records": 1000000,
+    "repeated_id_copies": 0,
+    "logical_records": 1000000,
+    "parsed": 1000000,
+    "quarantined": 0,
+    "archive_lines": 1000000,
+    "counted_discards": 0,
+    "still_queued": 0,
+    "archive_unexplained": 0,
+    "extra_lines": 0,
+    "with_multiple_outputs": 0,
+    "parsed_in_multiple_rows": 0,
+    "parsed_not_in_segment": 0,
+    "segment_rows": 1000000,
+    "segments": 9,
+    "unexplained": 0,
+    "quarantine_by_reason": {},
+    "raw_sampled": 2000,
+    "raw_exact": 2000,
+    "elapsed_seconds": 135
+  }
+]

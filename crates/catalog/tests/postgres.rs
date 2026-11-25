@@ -1144,7 +1144,10 @@ fn a_refused_checkpoint_changes_nothing() {
         &BTreeMap::from([(3, 0)]),
         &progress(100, 99),
     );
-    assert!(matches!(refused, Err(CatalogError::Refused(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(CatalogError::Refused(_))),
+        "{refused:?}"
+    );
     assert_eq!(db.count("SELECT count(*) FROM isp_catalog.segments"), 0);
     let loaded = catalog::load_progress(&mut client, "group", "topic:id", &[3]).expect("load");
     assert_eq!(loaded[&3].next_offset, 50);
@@ -1176,7 +1179,10 @@ fn each_shard_can_be_locked_by_only_one_writer() {
     // PostgreSQL releases the lock when the session ends, as it does after a crash.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !catalog::checkpoint::try_lock_shard(&mut second, "g", "t", 0).expect("lock") {
-        assert!(std::time::Instant::now() < deadline, "lock was not released");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lock was not released"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

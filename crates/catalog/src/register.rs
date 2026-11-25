@@ -109,7 +109,10 @@ impl Published {
     }
 }
 
-pub(crate) fn insert(tx: &mut Transaction<'_>, item: &Published) -> Result<RegisterOutcome, CatalogError> {
+pub(crate) fn insert(
+    tx: &mut Transaction<'_>,
+    item: &Published,
+) -> Result<RegisterOutcome, CatalogError> {
     let m = &item.manifest;
     if tx
         .query_opt(

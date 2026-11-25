@@ -116,10 +116,9 @@ impl ServiceSettings {
                 "writer_service.checkpoint_seconds must be positive".to_owned(),
             ));
         }
-        let mut metrics_listen: SocketAddr = s
-            .metrics_listen
-            .parse()
-            .map_err(|e| ServiceError::Config(format!("invalid writer_service.metrics_listen: {e}")))?;
+        let mut metrics_listen: SocketAddr = s.metrics_listen.parse().map_err(|e| {
+            ServiceError::Config(format!("invalid writer_service.metrics_listen: {e}"))
+        })?;
         if !metrics_listen.ip().is_loopback() {
             return Err(ServiceError::Config(
                 "writer_service.metrics_listen must be loopback".to_owned(),
