@@ -86,14 +86,15 @@ Before writing any code in a new session, re-read:
 ## Step 1.10: Metrics, alerts, quarantine store, throughput, reconciliation (split into 5 parts)
 
 ### 1.10a: Metrics and health endpoints
-- Prometheus `/metrics` and `/health` `/ready` on **every** service: `isp-forward`, `isp-ingest-worker`, `isp-segment-writer`.
+- **No Prometheus, Alertmanager or Grafana (owner decision, 25 Nov 2026).** Monitoring is built into our own platform and UI.
+- Every service exposes `/metrics` (plain text, simple `name{labels} value` lines, read only by our own `isp-monitor`, never by an external server), `/health` and `/ready`: `isp-forward`, `isp-ingest-worker`, `isp-segment-writer`.
 - Counters/gauges: received, accepted, parsed, quarantined (by reason), committed, segments published, bytes in/out, consumer lag, disk free, per-device lines (`isp_device_lines_total`).
 - Tests: endpoints respond; counters move when lines flow. Quick profile only.
 
-### 1.10b: Alert rules and Email
-- Prometheus rules per `MONITORING_ALERTING_SPEC.md`: **DeviceSilent** (default 5 minutes per device, customizable in `devices.yaml`), PipelineDown, consumer lag, disk (platform and archive), quarantine spike, NAT-pool mismatch, unknown sender.
-- Alertmanager with **Email**. SMTP details are owner item D-26: use placeholders and a root-owned secret file, never commit credentials.
-- Tests: `promtool check rules` and `promtool test rules` pass. A test email is sent in a local container (MailHog or similar).
+### 1.10b: `isp-monitor`, alert rules and Email
+- New small service **`isp-monitor`** (Rust): scrapes the services' `/metrics` and the catalog every 15 s, reads host disk space and SMART health itself, stores history in PostgreSQL (downsampled, bounded retention), and evaluates alert rules written in `configs/alert-rules.yaml` (validated by JSON Schema). Rules: **DeviceSilent** (default 5 minutes per device, customizable in `devices.yaml`), PipelineDown, consumer lag, disk (platform and archive), quarantine spike, NAT-pool mismatch, unknown sender.
+- Alert lifecycle in the catalog: firing, resolved, acknowledged, silenced, with de-duplication and repeat interval. Channels: **Email** and the **Web UI alerts page** (Phase 2; until then a CLI and a JSON API `isp-monitor` exposes). SMTP details are owner item D-26: use placeholders and a root-owned secret file, never commit credentials.
+- Tests: rule-file validation; rule unit tests with fake metric series (DeviceSilent fires after 5 min and resolves; disk; lag; quarantine spike); a test email is sent to a local mail container. `isp-monitor` itself is watched by a systemd watchdog and an independent "monitor is alive" check in `deploy/status.sh`.
 
 ### 1.10c: Durable quarantine store and replay
 - Quarantined lines are kept beyond the 168-hour Kafka retention (durable files + catalog rows, never auto-deleted).

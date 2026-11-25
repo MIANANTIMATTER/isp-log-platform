@@ -1,10 +1,7 @@
-<!-- Repository copy. Real subscriber names, router/host names, interface names, MAC and IP
-     addresses and the log-server path were replaced on 2026-11-21 using the same deterministic
-     mapping as tests/fixtures. Public IPs -> RFC 5737; subscriber 100.x pools outside 100.64/10
-     -> RFC 2544 198.18.0.0/15. Line endings normalized to LF. -->
+# Production Deployment Plan: Rocky Linux, Future Multi-Server Scale-Out (v0.2, updated 25 Nov 2026)
 
-# Production Deployment Plan: Rocky Linux (v0.1)
-
+> **Status:** this is the **future scale-out path**. Today production is **one server** (`single-server-plan.md`, `DEPLOYMENT_AUTOMATION_SPEC.md`). Use this plan only if the ISP later needs high availability.
+> Monitoring is built into our own platform and UI (`isp-monitor`). **No Prometheus, Alertmanager or Grafana** (owner decision, 25 Nov 2026). The collector is our own `isp-forward`, not Vector.
 > Put this file in the repo at `docs/deployment/production-plan.md`. It is a planning document. Server counts and sizes are **provisional** until real MB/min, EPS and compression are measured (spec §13).
 
 ## 1. Path to production
@@ -26,7 +23,7 @@ Rules:
                  Routers (MikroTik / BNG / Cisco / Huawei)
                                 │ syslog → one Virtual IP
                     ┌───────────┴───────────┐
-               collector-1             collector-2        Vector + keepalived (VIP fails over)
+               collector-1             collector-2        isp-forward + keepalived (VIP fails over)
                     └───────────┬───────────┘
               ┌─────────────────┼─────────────────┐
            kafka-1           kafka-2           kafka-3     Kafka KRaft, replication 3, min ISR 2
@@ -35,7 +32,7 @@ Rules:
                writer-1                 writer-2          Rust parser + segment writer + Parquet storage
                     └───────────┬───────────┘
                  api-1 (Go API + web UI)   pg-1 (+ pg-2 replica)     search + catalog
-                 mon-1 (Prometheus, Grafana, Alertmanager)
+                 mon-1 (isp-monitor: metrics, alert rules, Email)
                  backup target (separate server/site)
 ```
 
@@ -60,14 +57,14 @@ Roughly 10–12 servers or VMs. Hardware sizes are decided **after** measuring r
 
 | Service | Install method on Rocky 9 | Runs as |
 |---|---|---|
-| Vector (collector) | Official Vector RPM repo | systemd `vector.service` |
+| `isp-forward` (collector) | **Our RPM** from CI | systemd, hardened unit |
 | keepalived | dnf (AppStream) | systemd |
 | Kafka (KRaft, no ZooKeeper) | Official Apache tarball + Java 17/21 from dnf; Ansible role | systemd `kafka.service` |
 | PostgreSQL | Official PGDG repo (pinned major version) | systemd; streaming replica on pg-2 |
 | Rust parser/writer | **Our RPM** from CI | systemd, hardened unit |
 | Go API + UI | **Our RPM** from CI | systemd behind nginx (TLS) |
 | nginx | dnf | reverse proxy, TLS 1.2+/1.3 |
-| Prometheus / Alertmanager / Grafana / node_exporter | Official repos/tarballs | systemd on mon-1 |
+| `isp-monitor` | **Our RPM** from CI | systemd on mon-1 (also reads host disk and SMART health itself) |
 
 Our systemd units use hardening options: `NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths=` for data dirs only, `PrivateTmp`, `MemoryMax`, `Restart=on-failure`.
 
@@ -77,7 +74,7 @@ Our systemd units use hardening options: `NoNewPrivileges`, `ProtectSystem=stric
 deploy/
   ansible/
     inventories/{pilot,staging,production}/hosts.yml + group_vars/
-    roles/{base,firewall,selinux,chrony,vector,kafka,postgresql,parser_writer,api,nginx,monitoring,backup}
+    roles/{base,firewall,selinux,chrony,forward,kafka,postgresql,ingest_writer,monitor,api,nginx,backup}
     site.yml                 # full install
     upgrade.yml              # rolling upgrade, one node at a time
     rollback.yml
@@ -107,7 +104,7 @@ Secrets (DB passwords, TLS keys) live in **Ansible Vault** or a secrets manager.
 - [ ] All four vendor parsers pass golden fixtures; quarantine rate understood
 - [ ] Received = parsed + quarantined reconciles end to end
 - [ ] Backups automated, encrypted, off-host; **restore tested**
-- [ ] Monitoring dashboards and alerts live (lag, disk %, stalled writer, parse errors)
+- [ ] Monitoring and alerts live in our own UI and by Email (lag, disk %, stalled writer, parse errors, router silent for 5 min)
 - [ ] Users/roles set up; audit log working; UI reachable only from the management network/VPN
 - [ ] Runbooks written and rehearsed
 - [ ] Rollback plan tested on staging

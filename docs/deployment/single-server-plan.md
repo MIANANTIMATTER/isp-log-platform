@@ -1,11 +1,7 @@
-<!-- Repository copy. Real subscriber names, router/host names, interface names, MAC and IP
-     addresses and the log-server path were replaced on 2026-11-21 using the same deterministic
-     mapping as tests/fixtures. Public IPs -> RFC 5737; subscriber 100.x pools outside 100.64/10
-     -> RFC 2544 198.18.0.0/15. Line endings normalized to LF. -->
-
-# Single-Server Deployment Plan: Rocky Linux 9 (v0.1)
+# Single-Server Deployment Plan: Rocky Linux 9 (v0.2, updated 25 Nov 2026)
 
 > Put this file in the repo at `docs/deployment/single-server-plan.md`.
+> **Updated 25 Nov 2026:** monitoring is built into our own platform and UI (**no Prometheus, Alertmanager, Grafana or exporters**). The collector is our own `isp-forward` (Vector was evaluated and not used). Hardware: about 50 TB NVMe on 4–5 empty disks and 128 GB RAM.
 > **Owner decision:** production runs on **one physical server**. Record this in an ADR ("single-host production, accepted risks"). The multi-server plan (`production-plan.md`) stays as the future scale-out path.
 
 ## 1. What runs on the one server
@@ -14,17 +10,20 @@
 Routers (MikroTik / BNG / Cisco / Huawei) ──syslog──► :514
                                                        │
 ┌──────────────────────── ONE ROCKY LINUX 9 SERVER ────┼──────────────────────────┐
-│  rsyslog (existing, :514)  ──forward copy──►  isp-forward (127.0.0.1:5514)      │
+│  rsyslog (existing, :514) ──► archive <log-archive>/YYYY/MM/DD/HH/MM.log        │
+│        │ forward copy (own bounded disk queue, never blocks the archive)        │
+│        ▼                                                                        │
+│  isp-forward (127.0.0.1:5514, Rust) ──► Kafka (single node, KRaft) raw.syslog    │
 │                                                   │                             │
-│                                       Kafka (single node, KRaft)                │
-│                                                   │                             │
-│            isp-ingest-worker + isp-segment-writer shards (ADR 0021)             │
+│                                  isp-ingest-worker (admission + parser)         │
+│                                     │ normalized.events / quarantine.events     │
+│                                  isp-segment-writer (Parquet + Zstd)            │
 │                                     │                         │                 │
 │                    Parquet files (/data/parquet)    PostgreSQL (catalog)        │
 │                                     │                         │                 │
 │                          Go API + web UI  ◄── nginx (HTTPS, mgmt network only)  │
 │                                                                                 │
-│  Prometheus + Grafana + node_exporter (monitoring)                              │
+│  isp-monitor (metrics, alert rules, Email; shown in our own UI)                 │
 └─────────────────────────────────────────────────────────────────────────────────┘
                                      │
                        Backups ──► OFF this server (NAS / other site)
@@ -36,7 +35,7 @@ All services are separate systemd units. They are still installed with **Ansible
 
 | Risk | Effect | Mitigation |
 |---|---|---|
-| Server down (hardware, power, OS) | No log collection **and** no search until fixed. UDP logs sent during the outage are **lost** | UPS, redundant PSU, spare parts, hardware monitoring (IPMI/iDRAC/iLO) alerts |
+| Server down (hardware, power, OS) | No log collection **and** no search until fixed. logs sent by routers during the outage are **lost** (they are not queued anywhere else) | UPS, redundant PSU, spare parts, hardware monitoring (IPMI/iDRAC/iLO) alerts |
 | Disk failure | Data loss | **RAID** on every volume + hot spare |
 | Kafka has 1 copy only | No broker redundancy | RAID + `fsync`-safe settings; short Kafka retention |
 | Whole server lost (fire, theft, RAID failure) | Everything on it is gone | **Off-server backups** of PostgreSQL, configs and Parquet data. Tested restores |
@@ -52,10 +51,11 @@ Separate volumes, so one filling up doesn't kill the others:
 | Mount | Purpose | Recommended disk | Notes |
 |---|---|---|---|
 | `/` | Rocky OS | 2× SSD RAID1 | ~200 GB |
-| `/var/lib/kafka` | Kafka buffer | NVMe/SSD RAID1 or RAID10 | Holds a few hours to 1–2 days of raw logs (at 2 GB/min ≈ 2.9 TB/day raw) |
+| `/var/lib/kafka` | Kafka buffer | NVMe (RAID level undecided, D-18) | Holds a few hours to 1–2 days of raw logs (at 2 GB/min ≈ 2.9 TB/day raw) |
 | `/var/lib/pgsql` | PostgreSQL catalog | SSD RAID1 | Small (tens of GB) |
-| `/data/parquet` | Compressed searchable data | Large HDD **RAID6** or SSD RAID10 | Size = measured compressed GB/day × retention days × 1.3 headroom |
-| `/data/raw` | Raw evidence archive (if kept) | Large HDD RAID6 | Same policy question as D-08 |
+| `/data/parquet` | Compressed searchable data | Large NVMe set (about 50 TB on 4–5 empty disks, separate from the archive disk; RAID undecided, D-18) | Size = measured compressed GB/day × retention days × 1.3 headroom. 90-day retention is the planning value |
+| `/data/quarantine` | Durable quarantine store (Step 1.10c) | Same set as Parquet | Never auto-deleted |
+| `<log-archive>` | **Existing rsyslog archive** (the evidence store; owned by the current setup) | Existing disk. Platform data must **not** be on the same filesystem | Backup, checksums and retention are open decision **D-08**. Until D-08 is settled the Parquet files also keep `raw_message` (D-20 transition rule) |
 
 All data volumes use **XFS**, encrypted with **LUKS**.
 
@@ -63,20 +63,22 @@ All data volumes use **XFS**, encrypted with **LUKS**.
 
 ## 4. Same server as the current rsyslog log server (CONFIRMED by owner)
 
-If rsyslog already listens on port 514 on this same server, nothing else can listen on 514.
+rsyslog already listens on port 514 on this same server, so our collector cannot also listen on 514.
 
-**Plan:** leave **rsyslog on 514** as the front door. It keeps writing the existing `<log-archive>/...` files and **also forwards a copy** to `isp-forward` on `127.0.0.1:5514` (ADR 0020). Routers don't need any change.
+**Plan:** leave **rsyslog on 514** as the front door. It keeps writing the existing `<log-archive>/...` files and **also forwards a copy** to `isp-forward` on `127.0.0.1:5514`. Routers don't need any change.
 
 **Protect the existing logging. It is the current evidence store:**
 - Back up `/etc/rsyslog.conf` and `/etc/rsyslog.d/` before any change. Validate with `rsyslogd -N1` before restarting.
-- The forward action gets its **own bounded, disk-assisted queue**. If `isp-forward` or Kafka is down or slow, rsyslog must **keep writing the existing files**. The forward must never block or slow the file writing. Queue size and fill level are alerted.
+- The forward action gets its **own bounded, disk-assisted queue**. If `isp-forward` or Kafka is down or slow, rsyslog must **keep writing the existing files**. The forward must never block or slow the file writing. Queue size and fill level are alerted. The forward queue is 50 GB (D-24).
 - New-platform data goes on **different disks** from `<log-archive>`. If that is not possible, use hard disk quotas and alerts so the new platform can never fill the old log disk.
 - Cap the new services' CPU/RAM with systemd, so the existing rsyslog (2 GB/min of writes) is never starved.
 - Rollback = remove the forward snippet and restart rsyslog. The old system is exactly as before.
 
-The forward is in `deploy/rsyslog/90-forward-isp-platform.conf`. **Do not apply it until the Phase 1 pilot passes.** Follow [`docs/runbooks/rsyslog-forward.md`](../runbooks/rsyslog-forward.md).
+**The forward config is final in the repo, not here:** `deploy/rsyslog/90-forward-isp-platform.conf` (Step 1.8). It forwards each line with a unique **ingest id** (rsyslog UUID), through a memory gate and its own bounded disk queue, to `isp-forward`. Delivery is at-least-once; repeated ids are dropped by exact id, never by content. It is **not applied to production** until the pilot passes and the owner approves (`deploy.sh --connect-logs`).
 
-Later, once the new platform is trusted, the old files can be turned off, with rsyslog kept as a forwarder only. Also turn off repeat-message suppression: `$RepeatedMsgReduction off`.
+**Known limit:** an rsyslog restart can lose up to 8,192 in-flight forward lines unless `pre-restart-check.sh` passes. The archive is never affected, and the reconciliation audit detects the gap. Anything that restarts rsyslog (logrotate, updates, config changes) must run the check first (D-36 asks the owner to list what restarts rsyslog).
+
+Later, once the new platform is trusted, the old files can be turned off, with rsyslog kept as a forwarder only. Repeat-message suppression is left as is for now (D-13); the platform records `message repeated N times` as `repeat_count`.
 
 ## 5. Rocky Linux 9 base settings
 
@@ -92,11 +94,11 @@ Later, once the new platform is trusted, the old files can be turned off, with r
 
 | Service | Share of server |
 |---|---|
-| `isp-ingest-worker` + `isp-segment-writer` | Most CPU (parsing, Kafka transactions, Zstd compression) |
+| Rust ingest worker + segment writer | Most CPU (parsing, Kafka transactions, Zstd compression). Scale with threads, shards and Kafka partitions; throughput is measured on the pilot (laptop numbers are not server numbers) |
 | Kafka | Disk I/O heavy; moderate RAM (page cache) |
 | PostgreSQL | Small: 4–8 GB RAM |
 | Go API + DataFusion search | Bursty CPU/RAM during searches. Cap with `MemoryMax` so a big search can't starve ingestion |
-| `isp-forward`, monitoring | Small |
+| `isp-forward`, `isp-monitor` | Small |
 
 **Ingestion has priority over search.** If the server is overloaded, searches slow down. Log collection must never stop.
 
@@ -110,7 +112,9 @@ Later, once the new platform is trusted, the old files can be turned off, with r
 
 ## 8. Information needed from the owner
 
-1. Server CPU, RAM, and **disks** (count, size, SSD/HDD, RAID controller?)
+1. Server CPU, network and RAID level (D-18). Known: about 50 TB NVMe on 4–5 empty disks, 128 GB RAM
 2. ~~Same server as current rsyslog?~~ **Yes, confirmed.**
-3. Where can **off-server backups** go (NAS, another server, external storage)?
-4. Measured real MB/min and EPS (commands given earlier).
+3. Where can **off-server backups** go (NAS, another server, external storage)? (D-23) And how is the archive `<log-archive>` backed up and for how long is it kept? (D-08)
+4. Measured real MB/min and EPS (commands given earlier), then confirmed on the pilot.
+5. Network team answers: sender IPs, real NAT pools, private NAT IP (D-30, D-33, D-34).
+6. SMTP details for alert email (D-26).
