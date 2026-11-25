@@ -95,5 +95,46 @@ the result as JSON. Its own metrics:
 | `isp_monitor_disk_errors_total{mount}` | Paths that could not be read, for example a missing mount |
 | `isp_monitor_polls_total`, `isp_monitor_last_poll_milliseconds`, `isp_monitor_ready` | The monitor's own progress |
 
-`/ready` is 200 once a poll finished within the last three intervals. Alert rules arrive in Step 1.10b2.
+`/ready` is 200 once a poll finished within the last three intervals.
+
+### Alert rules (Step 1.10b2a)
+
+```bash
+isp-monitor run --config /etc/isp-log-platform/platform.yaml \
+  --rules /etc/isp-log-platform/alert-rules.yaml --inventory /etc/isp-log-platform/devices.yaml
+```
+
+- **The rules file** starts as a copy of `configs/alert-rules.example.yaml`. It is checked against
+  `configs/schema/alert-rules.schema.json` at start. An invalid file, or one that names an unknown check, stops
+  the start with a clear error.
+- **Each rule names one of eight built-in checks.** There is no expression language.
+- **Device settings:** the device rules read each device's threshold, severity, groups and mute from the
+  monitor's own copy of the inventory (spec section 2.1).
+
+| Check | Reads | Matches when |
+|---|---|---|
+| `device_silent` | Worker `isp_device_last_seen_timestamp_seconds` | An enabled, unmuted device's newest line is older than its `silence_alert_minutes` |
+| `device_all_quarantined` | Worker `isp_device_lines_total` | A device received lines but parsed none for its whole `silence_alert_minutes` |
+| `service_not_ready` | Each service's `/ready` | A service in `where.service` is not ready, or does not answer |
+| `disk_used_percent` | `statvfs` on `monitor.disk_paths` | A path in `where.mount` is more than `above` percent used |
+| `consumer_lag` | Worker and writer lag gauges and reading counters | Lag, less 1 per partition read, is above `above` records, or above `above_minutes` minutes at the reader's own rate over the window |
+| `quarantine_spike` | Worker `isp_worker_quarantined_total` and `isp_worker_events_total` | More than `above` percent of the window's records were quarantined, once the window holds `min_records` |
+| `nat_pool_mismatch` | Worker `admission_quarantined_total` and `admission_would_quarantine_total` with reason `nat_pool_mismatch` | A device had more than `above` such records in the window, quarantined or flagged in monitor mode |
+| `unknown_sender` | Forward lines from senders with `device_id="unknown"` and untracked senders; worker lines with `device_id="unknown"` | More than `above` lines in the window matched no inventory device |
+
+| Metric | Meaning |
+|---|---|
+| `isp_monitor_rule_matches{rule,alert}` | Subjects (devices, services, paths or senders) that match the rule after the latest poll |
+| `isp_monitor_rule_data_missing{rule}` | 1 if a service the rule reads did not answer, so the rule could not decide |
+
+- **Matches are not alerts yet.** `for_seconds`, resolve, inhibition, grouping, repeat, acknowledge and
+  silence are the alert lifecycle (Step 1.10b2b). Until then the monitor logs each change in a rule's matches.
+- **Counters are read as increases.** A restart gives no increase for that interval, so it is never read as
+  silence or as a flood. A counter series that first appears after a service's first answer counts from 0.
+- **`device_silent` remembers each device's newest last-seen time.** After a restart, the worker reports 0
+  until the next line, and that hides nothing. A device not seen since the monitor started is skipped. That
+  case is `DeviceNeverSeen`, a later check.
+- **A lagging worker makes devices look silent.** The worker's last-seen times trail its reading, so the
+  shipped `worker_lag` rule inhibits the device alerts.
+- **`once` sees one poll**, so the checks that count events over a window find nothing there.
 

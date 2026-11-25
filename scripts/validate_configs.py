@@ -25,7 +25,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PAIRS = [
     ("configs/devices.example.yaml", "configs/schema/devices.schema.json", "devices"),
     ("configs/platform.example.yaml", "configs/schema/platform.schema.json", "platform"),
+    ("configs/alert-rules.example.yaml", "configs/schema/alert-rules.schema.json", "rules"),
 ]
+DEVICE_CHECKS = {"device_silent", "device_all_quarantined"}
 
 
 def load_yaml(path: Path):
@@ -173,7 +175,34 @@ def cross_check_platform(doc: dict) -> list[str]:
     return errors
 
 
-CROSS = {"devices": cross_check_devices, "platform": cross_check_platform}
+def alert_name(rule: dict) -> str:
+    """The alert a rule raises: `alert`, or the id in CamelCase (pipeline_down raises PipelineDown)."""
+    return rule.get("alert") or "".join(part[:1].upper() + part[1:] for part in rule["id"].split("_"))
+
+
+def cross_check_rules(doc: dict) -> list[str]:
+    """The same rules isp-monitor applies at load (crates/monitor/src/rules.rs), in short."""
+    errors, ids = [], set()
+    alerts = {alert_name(r) for r in doc["rules"]}
+    for rule in doc["rules"]:
+        if rule["id"] in ids:
+            errors.append(f"rule id {rule['id']} appears twice")
+        ids.add(rule["id"])
+        for name in rule.get("inhibits", []):
+            if name not in alerts:
+                errors.append(f"rule {rule['id']} inhibits {name}, which no rule raises")
+        if rule["severity"] == "per_device" and rule["check"] not in DEVICE_CHECKS:
+            errors.append(f"rule {rule['id']}: severity per_device is only for device checks")
+    return errors
+
+
+def cross_check_rules_platform(rules: dict, platform: dict) -> list[str]:
+    groups = set(platform["monitoring"]["notify_groups"])
+    return [f"rule {r['id']} notifies {g}, which is not in monitoring.notify_groups"
+            for r in rules["rules"] for g in r["notify"] if g not in groups]
+
+
+CROSS = {"devices": cross_check_devices, "platform": cross_check_platform, "rules": cross_check_rules}
 
 
 def cross_check_both(devices: dict, platform: dict) -> list[str]:
@@ -202,6 +231,7 @@ def self_test() -> int:
     """Each mutation must be rejected. Proves the schema and cross-checks actually bite."""
     devices = load_yaml(ROOT / PAIRS[0][0])
     platform = load_yaml(ROOT / PAIRS[1][0])
+    rules = load_yaml(ROOT / PAIRS[2][0])
 
     def mut(base, fn):
         doc = copy.deepcopy(base)
@@ -286,6 +316,13 @@ def self_test() -> int:
         ("platform", "catalog remote no TLS", mut(platform, lambda d: d["catalog"].update(host="catalog.invalid"))),
         ("platform", "retention mismatch", mut(platform, lambda d: d["retention"].update(kafka_hours=72))),
         ("platform", "unknown deployment", mut(platform, lambda d: d.update(deployment="cluster"))),
+        ("rules", "unknown check", mut(rules, lambda d: d["rules"][0].update(check="free_form_query"))),
+        ("rules", "expression field", mut(rules, lambda d: d["rules"][0].update(expr="rate(x[5m]) > 1"))),
+        ("rules", "duplicate id", mut(rules, lambda d: d["rules"][1].update(id=d["rules"][0]["id"]))),
+        ("rules", "inhibits unknown alert", mut(rules, lambda d: d["rules"][0].update(inhibits=["NoSuchAlert"]))),
+        ("rules", "per_device on a disk", mut(rules, lambda d: d["rules"][-1].update(severity="per_device"))),
+        ("rules", "version 2", mut(rules, lambda d: d.update(version=2))),
+        ("rules", "no notify group", mut(rules, lambda d: d["rules"][0].update(notify=[]))),
     ]
     schemas = {kind: ROOT / schema for _, schema, kind in PAIRS}
     failed = 0
@@ -328,6 +365,9 @@ def self_test() -> int:
         errs = cross_check_both(dev_doc, plat_doc)
         missed += not errs
         print(f"  self-test both     {name:30} -> {'rejected' if errs else 'ACCEPTED (BUG)'}")
+    errs = cross_check_rules_platform(mut(rules, lambda d: d["rules"][0].update(notify=["nobody"])), platform)
+    missed += not errs
+    print(f"  self-test rules    {'unknown notify group':30} -> {'rejected' if errs else 'ACCEPTED (BUG)'}")
     return 1 if failed or wrongly_rejected or missed else 0
 
 
@@ -347,9 +387,10 @@ def main() -> int:
         else:
             print(f"ok   {cfg} (schema {schema} + cross-checks)")
     errs = cross_check_both(load_yaml(ROOT / PAIRS[0][0]), load_yaml(ROOT / PAIRS[1][0]))
+    errs += cross_check_rules_platform(load_yaml(ROOT / PAIRS[2][0]), load_yaml(ROOT / PAIRS[1][0]))
     for e in errs:
         rc = 1
-        print(f"FAIL devices + platform: {e}")
+        print(f"FAIL across files: {e}")
     return rc
 
 

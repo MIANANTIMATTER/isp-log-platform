@@ -1,13 +1,17 @@
 //! `isp-monitor`: the platform's own monitoring (ADR 0022). There is no Prometheus, Alertmanager, Grafana or
 //! exporter.
 //!
-//! Step 1.10b1 is the collector: it polls every service's `/metrics` and `/ready` and reads the host's disk
-//! state itself, with every input bounded. Rules, history and email follow in 1.10b2 to 1.10b4.
+//! - **Collector (1.10b1):** polls every service's `/metrics` and `/ready` and reads the host's disk state
+//!   itself, with every input bounded.
+//! - **Rules and checks (1.10b2a):** the rules file and the eight built-in checks, run after every poll.
+//! - **Later:** the alert lifecycle (1.10b2b), history (1.10b3), and email, CLI and JSON API (1.10b4).
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod checks;
 pub mod collector;
 pub mod parse;
+pub mod rules;
 pub mod scrape;
 pub mod settings;
 pub mod store;

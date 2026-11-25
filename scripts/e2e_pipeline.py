@@ -127,7 +127,9 @@ def write_configs(workspace, changes=()):
     replay = second.replace("group_id: parser-workers", "group_id: parser-workers-replay", 1).replace(
         "instance_id: worker-2", "instance_id: worker-replay", 1).replace(
         "seed_records_per_partition: 200000", "seed_records_per_partition: 0", 1)
-    for name, text in (("pipeline.yaml", base), ("pipeline-2.yaml", second), ("pipeline-replay.yaml", replay)):
+    rules = (e.ROOT / "configs/alert-rules.example.yaml").read_text()
+    for name, text in (("pipeline.yaml", base), ("pipeline-2.yaml", second), ("pipeline-replay.yaml", replay),
+                       ("alert-rules.yaml", rules)):
         path = workspace.cfg / name
         path.write_text(text)
         path.chmod(0o644)
@@ -200,7 +202,8 @@ class Pipeline:
             self.spawn(f"writer{shard}", f"/isp/isp-segment-writer run --config {CONFIG} --shard {shard}")
 
     def start_monitor(self):
-        self.spawn("monitor", f"/isp/isp-monitor run --config {CONFIG}")
+        self.spawn("monitor", f"/isp/isp-monitor run --config {CONFIG} --rules /cfg/alert-rules.yaml "
+                              "--inventory /cfg/devices.yaml")
 
     def start_services(self):
         self.start_worker()
@@ -209,6 +212,18 @@ class Pipeline:
 
     def monitor_value(self, name, target):
         return gauge_sum(self.http(MONITOR_PORT, "/metrics")[1], name, f'target="{target}"')
+
+    def rule_matches(self, rule):
+        """Subjects matching one alert rule after the monitor's latest poll (Step 1.10b2a)."""
+        return gauge_sum(self.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_rule_matches", f'rule="{rule}"')
+
+    def wait_rule(self, rule, test, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if test(self.rule_matches(rule)):
+                return True
+            time.sleep(1)
+        return False
 
     def wait_monitor(self, name, target, want, timeout=30):
         """Waits until the monitor reports `want` for one target, after at least one fresh poll."""
@@ -386,6 +401,15 @@ def check_endpoints(p, report):
                 problems.append(f"monitor {name} {target}={p.monitor_value(name, target)}")
     if "isp_monitor_disk_used_percent{mount=\"/data/parquet\"}" not in p.http(MONITOR_PORT, "/metrics")[1]:
         problems.append("monitor lacks the /data/parquet disk")
+    # Step 1.10b2a: the rules run. The unknown sender's lines match UnknownSenderSeen; every service is ready,
+    # so PipelineDown matches nothing; and no rule lacks its data.
+    if not p.wait_rule("unknown_sender_seen", lambda n: n >= 1, timeout=10):
+        problems.append(f"monitor unknown_sender_seen={p.rule_matches('unknown_sender_seen')}")
+    if p.rule_matches("pipeline_down") != 0:
+        problems.append(f"monitor pipeline_down={p.rule_matches('pipeline_down')}")
+    missing = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_rule_data_missing")
+    if missing:
+        problems.append(f"monitor rules without data={missing}")
     forward = p.http(FORWARD_PORT, "/metrics")[1]
     worker = p.http(WORKER_PORT, "/metrics")[1]
     writers = [p.http(WRITER_PORT + shard, "/metrics")[1] for shard in range(SHARDS)]
@@ -503,6 +527,8 @@ def postgres_down(p):
     not_ready = [p.http(WRITER_PORT + shard, "/ready")[0] for shard in range(SHARDS)]
     monitor_saw = all(p.wait_monitor("isp_monitor_target_ready", f"isp-segment-writer@{shard}", 0, timeout=4)
                       for shard in range(SHARDS))
+    # Step 1.10b2a: the PipelineDown rule matches each writer that is not ready.
+    rule_saw = p.wait_rule("pipeline_down", lambda n: n >= SHARDS, timeout=6)
     time.sleep(4)
     frozen = p.writer_counter("rows_committed") == committed_while_down
     e.start(p.postgres)
@@ -510,15 +536,18 @@ def postgres_down(p):
     back = all(p.wait_status(WRITER_PORT + shard, "/ready", 200) for shard in range(SHARDS))
     monitor_back = all(p.wait_monitor("isp_monitor_target_ready", f"isp-segment-writer@{shard}", 1)
                        for shard in range(SHARDS))
+    rule_back = p.wait_rule("pipeline_down", lambda n: n == 0)
     return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back,
-            "monitor_saw_not_ready": monitor_saw, "monitor_saw_ready_again": monitor_back}
+            "monitor_saw_not_ready": monitor_saw, "monitor_saw_ready_again": monitor_back,
+            "pipeline_down_matched": rule_saw, "pipeline_down_cleared": rule_back}
 
 
 def check_postgres(p, _report, extra):
     failed = p.writer_counter("session_failures")
     superseded = p.writer_counter("superseded_segments")
     ready_flips = all(status == 503 for status in extra["writer_ready_while_down"]) and extra["writer_ready_after"] \
-        and extra["monitor_saw_not_ready"] and extra["monitor_saw_ready_again"]
+        and extra["monitor_saw_not_ready"] and extra["monitor_saw_ready_again"] \
+        and extra["pipeline_down_matched"] and extra["pipeline_down_cleared"]
     return extra["no_commit_while_down"] and failed > 0 and ready_flips, \
         {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
 

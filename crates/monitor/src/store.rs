@@ -2,9 +2,11 @@
 //!
 //! Counters (`_total`) are read as differences between two readings. A drop means the process restarted:
 //! the new reading becomes the baseline, and the interval has no difference rather than a false silence or
-//! a false burst.
+//! a false burst. A counter series that first appears in a later answer of a service started at 0 since
+//! the answer before, so its whole value is its increase. In a service's first answer, values are history
+//! and only become the baseline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::parse::Sample;
 
@@ -59,6 +61,7 @@ pub struct UpdateCounts {
 pub struct Store {
     max_series: usize,
     series: HashMap<SeriesKey, Reading>,
+    answered: HashSet<String>,
 }
 
 fn is_counter(name: &str) -> bool {
@@ -72,12 +75,14 @@ impl Store {
         Self {
             max_series: max_series.max(1),
             series: HashMap::new(),
+            answered: HashSet::new(),
         }
     }
 
     /// Stores one scrape of `target`.
     pub fn update(&mut self, target: &str, samples: Vec<Sample>, at_ms: i64) -> UpdateCounts {
         let mut counts = UpdateCounts::default();
+        let answered_before = self.answered.contains(target);
         for sample in samples {
             let key = SeriesKey {
                 target: target.to_owned(),
@@ -95,11 +100,12 @@ impl Store {
                 };
                 counts.stored += 1;
             } else if self.series.len() < self.max_series {
+                let previous = (answered_before && is_counter(&key.name)).then_some(0.0);
                 self.series.insert(
                     key,
                     Reading {
                         value: sample.value,
-                        previous: None,
+                        previous,
                         at_ms,
                         restarted: false,
                     },
@@ -108,6 +114,9 @@ impl Store {
             } else {
                 counts.refused += 1;
             }
+        }
+        if !answered_before {
+            self.answered.insert(target.to_owned());
         }
         counts
     }
@@ -192,6 +201,30 @@ mod tests {
             store.get(&key("lines_total")).expect("after").increase(),
             Some(3.0)
         );
+    }
+
+    #[test]
+    fn a_counter_that_appears_later_counts_from_zero_but_history_does_not() {
+        let mut store = Store::new(10);
+        store.update("worker", vec![sample("a_total", 900.0)], 1);
+        assert_eq!(
+            store.get(&key("a_total")).expect("history").increase(),
+            None
+        );
+        store.update(
+            "worker",
+            vec![
+                sample("a_total", 900.0),
+                sample("b_total", 5.0),
+                sample("c_gauge", 5.0),
+            ],
+            2,
+        );
+        assert_eq!(
+            store.get(&key("b_total")).expect("new").increase(),
+            Some(5.0)
+        );
+        assert_eq!(store.get(&key("c_gauge")).expect("gauge").increase(), None);
     }
 
     #[test]

@@ -66,7 +66,7 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `crates/replay-tool/` | `isp-replay`: synthetic logs and paced sending for tests |
 | `crates/ingest-worker/` | `isp-ingest-worker`: `raw.syslog` to canonical events or quarantine, one Kafka transaction per batch (ADR 0021) |
 | `crates/segment-service/` | `isp-segment-writer`: catalogued segments, pipeline reconciliation and exact-byte archive checks (ADR 0021) |
-| `crates/monitor/` | `isp-monitor`: the platform's own monitoring; collector first, then rules, history and email (ADR 0022) |
+| `crates/monitor/` | `isp-monitor`: the platform's own monitoring: collector and rule checks, then the alert lifecycle, history and email (ADR 0022) |
 | `crates/parser-core/` | Parser trait, registry and shared syslog record pipeline |
 | `crates/parser-mikrotik/` | Token-based MikroTik NAT parser, golden, property and edge-case tests, benchmark |
 | `fuzz/` | Parser fuzz target (pinned nightly, separate workspace) |

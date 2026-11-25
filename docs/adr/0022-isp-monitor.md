@@ -103,9 +103,28 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 | Part | Scope |
 |---|---|
 | 1.10b1 | This ADR, the spec copy, the collector: config, bounded text parser, polling of every service and disk, counter restarts, series limit, and `isp-monitor`'s own endpoints |
-| 1.10b2 | Rules file and JSON Schema, the eight built-in checks, and the lifecycle (pending, firing, resolved, acknowledge, silence, mute, inhibition, grouping, repeat), unit-tested on fake data |
+| 1.10b2a | Rules file and JSON Schema, and the eight built-in checks, unit-tested on fake data |
+| 1.10b2b | The lifecycle (pending, firing, resolved, acknowledge, silence, mute, inhibition, grouping, repeat), unit-tested on fake data |
 | 1.10b3 | History and `alert_events` in PostgreSQL (migration, downsampling, bounded retention) |
 | 1.10b4 | Email to a local mail catcher in tests, CLI and JSON API, systemd watchdog, `status.sh` check, end-to-end: a silent device gives one email, then a resolved email |
+
+## Notes from Step 1.10b2a
+
+- **The shipped rules file is `configs/alert-rules.example.yaml`.** `configs/*.yaml` is git-ignored, because
+  real configs hold real names and addresses. The server copy is `/etc/isp-log-platform/alert-rules.yaml`.
+- **Alert names:** a rule raises its id in CamelCase (`pipeline_down` raises `PipelineDown`), unless it sets
+  `alert:`. Each `inhibits` entry must name an alert that some rule raises, so a typo cannot silently turn
+  inhibition off.
+- **Device settings:** the monitor loads its own copy of the inventory (`--inventory`), as spec section 2.1
+  says. That copy gives each device's threshold, severity, groups and mute. A device finding goes to the
+  rule's groups and to the device's own groups.
+- **Lag tolerance is automatic.** A reader's lag counts only beyond 1 per partition it reads, from
+  `kafka.partitions` and `segments.writer_shards`. `above_minutes` uses the reader's own rate over the window,
+  so a reader that stops while records wait is above any limit.
+- **Not measured yet:** the age of the oldest unread record, which is what Kafka retention cuts. That is a
+  later check.
+- **Missing data:** a rule whose service did not answer reports its data as missing. It does not report that
+  nothing or everything matches.
 
 ## Rollback
 

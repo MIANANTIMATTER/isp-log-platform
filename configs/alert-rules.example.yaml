@@ -1,0 +1,89 @@
+# isp-monitor alert rules (ADR 0022, docs/spec/MONITORING_ALERTING_SPEC.md section 5.1).
+#
+# Copy to configs/alert-rules.yaml (or /etc/isp-log-platform/alert-rules.yaml) and adjust. The file is checked
+# against configs/schema/alert-rules.schema.json when isp-monitor starts. A file that is invalid or names an
+# unknown check is refused with a clear error. There is no expression language: each rule names one
+# built-in check.
+#
+# The alert name is the id in CamelCase (pipeline_down raises PipelineDown) unless `alert:` sets it.
+# `for_seconds`, `inhibits`, repeat and resolve take effect with the alert lifecycle (Step 1.10b2b).
+# Thresholds are starting points, to be tuned on the pilot (Step 1.12).
+version: 1
+defaults: {repeat_hours: 4, resolve_after_seconds: 60}
+rules:
+  # Per device. Threshold, severity, notify groups and mute come from each device's `monitoring:` block in
+  # devices.yaml, with the default from platform.yaml.
+  - id: device_silent
+    description: An enabled, unmuted device sent nothing for longer than its silence_alert_minutes
+    check: device_silent
+    severity: per_device
+    notify: [noc]
+  - id: device_all_quarantined
+    description: A device sends, but none of its lines parsed for its silence_alert_minutes
+    check: device_all_quarantined
+    severity: critical
+    notify: [noc]
+
+  # The pipeline. While it is down, per-device alerts would only repeat the same cause.
+  - id: pipeline_down
+    description: A pipeline service does not answer /ready with 200
+    check: service_not_ready
+    where: {service: [isp-forward, isp-ingest-worker, isp-segment-writer]}
+    condition: {for_seconds: 60}
+    severity: critical
+    notify: [noc]
+    inhibits: [DeviceSilent, DeviceAllQuarantined, WorkerLag, WriterLag]
+  # The worker's last-seen times trail its reading. While it is behind, devices only look silent.
+  - id: worker_lag
+    description: The ingest worker would need more than 5 minutes to read what is waiting in raw.syslog
+    check: consumer_lag
+    where: {service: isp-ingest-worker}
+    condition: {above_minutes: 5, window_seconds: 300, for_seconds: 300}
+    severity: warning
+    notify: [noc]
+    inhibits: [DeviceSilent, DeviceAllQuarantined]
+  - id: writer_lag
+    description: A segment writer would need more than 10 minutes to read what is waiting
+    check: consumer_lag
+    where: {service: isp-segment-writer}
+    condition: {above_minutes: 10, window_seconds: 300, for_seconds: 300}
+    severity: warning
+    notify: [noc]
+  - id: quarantine_spike
+    description: More than 20% of the records in 5 minutes were quarantined
+    check: quarantine_spike
+    condition: {above: 20, window_seconds: 300, min_records: 1000, for_seconds: 300}
+    severity: warning
+    notify: [noc]
+  - id: nat_pool_mismatch
+    description: A record's NAT IP is outside its device's configured pools
+    check: nat_pool_mismatch
+    condition: {above: 0, window_seconds: 300}
+    severity: warning
+    notify: [noc]
+  - id: unknown_sender_seen
+    description: Lines arrived that match no device in the inventory
+    check: unknown_sender
+    condition: {above: 0, window_seconds: 300}
+    severity: warning
+    notify: [noc]
+
+  # Disks: every path in monitor.disk_paths.
+  - id: disk_warning
+    description: A filesystem is above 70% used
+    check: disk_used_percent
+    condition: {above: 70, for_seconds: 300}
+    severity: warning
+    notify: [noc]
+  - id: disk_high
+    description: A filesystem is above 80% used
+    check: disk_used_percent
+    condition: {above: 80, for_seconds: 300}
+    severity: warning
+    notify: [noc, management]
+  - id: disk_critical
+    description: A filesystem is above 90% used
+    check: disk_used_percent
+    condition: {above: 90, for_seconds: 300}
+    severity: critical
+    notify: [noc, management]

@@ -1,6 +1,7 @@
 //! Monitor settings from `platform.yaml`. The targets come from the services' own `metrics_listen`
 //! settings, so there is one place to change a port.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,6 +19,18 @@ struct Doc {
     writer_service: Option<Listen>,
     segments: Segments,
     monitor: Option<MonitorDoc>,
+    kafka: Option<Kafka>,
+    monitoring: Option<Monitoring>,
+}
+
+#[derive(Deserialize)]
+struct Kafka {
+    partitions: u32,
+}
+
+#[derive(Deserialize)]
+struct Monitoring {
+    notify_groups: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +60,8 @@ pub struct Target {
     pub name: String,
     /// Its loopback metrics address.
     pub address: SocketAddr,
+    /// Kafka partitions it reads: every partition for the worker, its own share for a writer shard.
+    pub partitions: u32,
 }
 
 /// Validated monitor settings.
@@ -64,6 +79,8 @@ pub struct MonitorSettings {
     pub max_series: usize,
     /// Filesystems whose space is read.
     pub disk_paths: Vec<PathBuf>,
+    /// Receiver groups in `monitoring.notify_groups`.
+    pub notify_groups: BTreeSet<String>,
     /// Services to poll.
     pub targets: Vec<Target>,
 }
@@ -106,22 +123,26 @@ impl MonitorSettings {
                 "monitor.max_scrape_bytes and max_series are too small".to_owned(),
             ));
         }
+        let partitions = doc.kafka.map_or(0, |k| k.partitions);
+        let shards = doc.segments.writer_shards;
         let mut targets = Vec::new();
         if let Some(forward) = doc.forward {
             targets.push(Target {
                 name: "isp-forward".to_owned(),
                 address: loopback(&forward.metrics_listen, "forward.metrics_listen")?,
+                partitions: 0,
             });
         }
         if let Some(worker) = doc.worker {
             targets.push(Target {
                 name: "isp-ingest-worker".to_owned(),
                 address: loopback(&worker.metrics_listen, "worker.metrics_listen")?,
+                partitions,
             });
         }
         if let Some(writer) = doc.writer_service {
             let base = loopback(&writer.metrics_listen, "writer_service.metrics_listen")?;
-            for shard in 0..doc.segments.writer_shards {
+            for shard in 0..shards {
                 let port = u16::try_from(u32::from(base.port()) + shard).map_err(|_| {
                     MonitorError::Config("writer metrics port is out of range".to_owned())
                 })?;
@@ -130,6 +151,8 @@ impl MonitorSettings {
                 targets.push(Target {
                     name: format!("isp-segment-writer@{shard}"),
                     address,
+                    // A shard owns the partitions p with p mod writer_shards == shard.
+                    partitions: (0..partitions).filter(|p| p % shards == shard).count() as u32,
                 });
             }
         }
@@ -145,6 +168,10 @@ impl MonitorSettings {
             max_scrape_bytes: m.max_scrape_bytes,
             max_series: m.max_series,
             disk_paths: m.disk_paths,
+            notify_groups: doc
+                .monitoring
+                .map(|m| m.notify_groups.into_keys().collect())
+                .unwrap_or_default(),
             targets,
         })
     }
@@ -179,6 +206,8 @@ forward: {metrics_listen: '127.0.0.1:9598'}
 worker: {metrics_listen: '127.0.0.1:9599'}
 writer_service: {metrics_listen: '127.0.0.1:9610'}
 segments: {writer_shards: 3}
+kafka: {partitions: 8}
+monitoring: {notify_groups: {noc: [noc@isp.example]}}
 ";
 
     fn with_monitor(extra: &str) -> String {
@@ -191,21 +220,22 @@ segments: {writer_shards: 3}
     #[test]
     fn targets_come_from_the_services_own_settings() {
         let settings = MonitorSettings::parse(&with_monitor("")).expect("settings");
-        let names: Vec<(&str, u16)> = settings
+        let names: Vec<(&str, u16, u32)> = settings
             .targets
             .iter()
-            .map(|t| (t.name.as_str(), t.address.port()))
+            .map(|t| (t.name.as_str(), t.address.port(), t.partitions))
             .collect();
         assert_eq!(
             names,
             [
-                ("isp-forward", 9598),
-                ("isp-ingest-worker", 9599),
-                ("isp-segment-writer@0", 9610),
-                ("isp-segment-writer@1", 9611),
-                ("isp-segment-writer@2", 9612)
+                ("isp-forward", 9598, 0),
+                ("isp-ingest-worker", 9599, 8),
+                ("isp-segment-writer@0", 9610, 3),
+                ("isp-segment-writer@1", 9611, 3),
+                ("isp-segment-writer@2", 9612, 2)
             ]
         );
+        assert_eq!(settings.notify_groups, BTreeSet::from(["noc".to_owned()]));
         assert_eq!(settings.poll, Duration::from_secs(15));
     }
 

@@ -1,5 +1,5 @@
 //! One poll: every service's `/metrics` and `/ready`, and the space on every configured filesystem.
-//! The results feed the store and the monitor's own metrics. Rules use them from Step 1.10b2.
+//! The results feed the store, the monitor's own metrics and the rules (`checks`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,10 @@ pub struct TargetState {
     pub malformed: u64,
     /// Series in the last scrape.
     pub series: u64,
+    /// When `/metrics` last answered, in milliseconds since the epoch. 0 means never.
+    pub last_ok_ms: i64,
+    /// Kafka partitions this service reads, from the settings.
+    pub partitions: u32,
 }
 
 /// Space on one filesystem.
@@ -90,7 +94,13 @@ impl Collector {
         let targets = settings
             .targets
             .iter()
-            .map(|t| (t.name.clone(), TargetState::default()))
+            .map(|t| {
+                let state = TargetState {
+                    partitions: t.partitions,
+                    ..TargetState::default()
+                };
+                (t.name.clone(), state)
+            })
             .collect();
         let disks = settings
             .disk_paths
@@ -124,6 +134,7 @@ impl Collector {
                 Ok(response) if response.status == 200 => {
                     let parsed = parse(&response.body, &self.limits);
                     state.up = true;
+                    state.last_ok_ms = now_ms;
                     state.scrapes_ok += 1;
                     state.malformed += parsed.malformed;
                     state.series = parsed.samples.len() as u64;
@@ -167,6 +178,18 @@ impl Collector {
     #[must_use]
     pub fn target(&self, name: &str) -> Option<&TargetState> {
         self.targets.get(name)
+    }
+
+    /// Every service's state.
+    #[must_use]
+    pub fn targets(&self) -> &BTreeMap<String, TargetState> {
+        &self.targets
+    }
+
+    /// Every configured disk path, and its space if it could be read.
+    #[must_use]
+    pub fn disks(&self) -> &BTreeMap<PathBuf, Option<DiskState>> {
+        &self.disks
     }
 
     /// Everything read so far.
@@ -305,6 +328,7 @@ mod tests {
             max_scrape_bytes: 1 << 20,
             max_series: 1000,
             disk_paths: vec![PathBuf::from("/"), PathBuf::from("/no/such/mount")],
+            notify_groups: std::collections::BTreeSet::new(),
             targets,
         }
     }
@@ -317,10 +341,12 @@ mod tests {
             Target {
                 name: "isp-ingest-worker".to_owned(),
                 address: worker,
+                partitions: 0,
             },
             Target {
                 name: "isp-segment-writer@0".to_owned(),
                 address: writer,
+                partitions: 0,
             },
             Target {
                 name: "isp-forward".to_owned(),
@@ -328,11 +354,12 @@ mod tests {
                     .expect("bind")
                     .local_addr()
                     .expect("closed port"),
+                partitions: 0,
             },
         ]));
         collector.poll(1);
         let worker_state = collector.target("isp-ingest-worker").expect("worker");
-        assert!(worker_state.up && worker_state.ready);
+        assert!(worker_state.up && worker_state.ready && worker_state.last_ok_ms == 1);
         assert_eq!((worker_state.series, worker_state.malformed), (1, 1));
         let writer_state = collector.target("isp-segment-writer@0").expect("writer");
         assert!(writer_state.up && !writer_state.ready);

@@ -1,8 +1,8 @@
-# Handoff: end of Phase 1, Step 1.10b1
+# Handoff: end of Phase 1, Step 1.10b2a
 
-**State on 2026-11-25.** Steps 1.9, 1.10a and 1.10b1 are finished. Step 1.10b2 waits for the owner's "go".
-Steps 1.10 to 1.12 are split into parts of about 40 minutes each (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is
-split into 1.10b1 to 1.10b4 (ADR 0022).
+**State on 2026-11-26.** Steps 1.9, 1.10a, 1.10b1 and 1.10b2a are finished. Step 1.10b2b waits for the owner's
+"go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each (`docs/spec/PHASE1_PROMPT.md`). Step
+1.10b is split into 1.10b1, 1.10b2a, 1.10b2b, 1.10b3 and 1.10b4 (ADR 0022).
 
 > **Do not apply anything under `deploy/` to production** without the owner's approval. No production system
 > or live router has been touched.
@@ -15,6 +15,7 @@ split into 1.10b1 to 1.10b4 (ADR 0022).
 | Run, reconcile, verify, recover, roll back | [Ingest pipeline runbook](runbooks/ingest-pipeline.md) |
 | Measurements | [2026-11-25 ingest pipeline](measurements/2026-11-25-ingest-pipeline.md) |
 | Metrics, `/health` and `/ready` of every service | [Metrics reference](runbooks/metrics.md) |
+| `isp-monitor` and its alert rules | [ADR 0022](adr/0022-isp-monitor.md), [metrics reference](runbooks/metrics.md) section 3, `configs/alert-rules.example.yaml` |
 | Forward path (Step 1.8) | [ADR 0020](adr/0020-forward-receiver-and-ingest-id.md), [forward runbook](runbooks/rsyslog-forward.md) |
 | Owner decisions | [Open questions](open-questions.md): D-13, D-18, D-23, D-24, D-26, D-30, D-33 to D-36 open; D-20 and D-37 decided 2026-11-25 |
 | Build and test commands | [Dev setup](dev-setup.md) |
@@ -28,14 +29,18 @@ split into 1.10b1 to 1.10b4 (ADR 0022).
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
-## Next: Step 1.10b2
+## Next: Step 1.10b2b
 
-Alert rules for `isp-monitor` in `configs/alert-rules.yaml`, with its JSON Schema, the eight built-in checks and
-the alert lifecycle, unit-tested on fake data. Then 1.10b3 (history in PostgreSQL) and 1.10b4 (email, CLI and
-JSON API). The collector is in place (ADR 0022, [metrics reference](runbooks/metrics.md)). There is no
-Prometheus, Alertmanager or Grafana (owner decision, 2026-11-25). Then 1.10c
-(quarantine store), 1.10d (throughput) and 1.10e (range reconciliation, full-size suite). The scope is in
-`docs/spec/PHASE1_PROMPT.md`.
+The alert lifecycle on top of the rule checks:
+- `pending` for `for_seconds`, then `firing`, then `resolved` after `resolve_after_seconds`;
+- acknowledge, silence and mute;
+- inhibition, grouping and repeat;
+- an alert's state is kept while its data is missing.
+
+It is unit-tested on fake data. Then 1.10b3 (history in PostgreSQL) and 1.10b4 (email, CLI and JSON API). The
+collector and the eight checks are in place (ADR 0022, [metrics reference](runbooks/metrics.md)). There is no
+Prometheus, Alertmanager or Grafana (owner decision, 2026-11-25). Then 1.10c (quarantine store), 1.10d
+(throughput) and 1.10e (range reconciliation, full-size suite). The scope is in `docs/spec/PHASE1_PROMPT.md`.
 
 ## Working rules
 

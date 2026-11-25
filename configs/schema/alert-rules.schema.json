@@ -1,0 +1,171 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://isp-log-platform.invalid/schema/alert-rules.schema.json",
+  "title": "isp-monitor alert rules",
+  "description": "Validates configs/alert-rules*.yaml (ADR 0022, MONITORING_ALERTING_SPEC.md section 5.1). Only built-in checks are allowed; there is no expression language.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "rules"
+  ],
+  "definitions": {
+    "names": {
+      "description": "One value or a list of values.",
+      "oneOf": [
+        {
+          "$ref": "#/definitions/name"
+        },
+        {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/definitions/name"
+          }
+        }
+      ]
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9*/@._-]{1,255}$"
+    },
+    "alert": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Za-z0-9]{1,63}$"
+    }
+  },
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repeat_hours",
+        "resolve_after_seconds"
+      ],
+      "properties": {
+        "repeat_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168
+        },
+        "resolve_after_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "check",
+          "severity",
+          "notify"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{1,63}$"
+          },
+          "alert": {
+            "$ref": "#/definitions/alert"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "check": {
+            "enum": [
+              "device_silent",
+              "device_all_quarantined",
+              "service_not_ready",
+              "disk_used_percent",
+              "consumer_lag",
+              "quarantine_spike",
+              "nat_pool_mismatch",
+              "unknown_sender"
+            ]
+          },
+          "where": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mount": {
+                "$ref": "#/definitions/names"
+              },
+              "service": {
+                "$ref": "#/definitions/names"
+              },
+              "device": {
+                "$ref": "#/definitions/names"
+              }
+            }
+          },
+          "condition": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "above": {
+                "type": "number",
+                "minimum": 0
+              },
+              "above_minutes": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 10080
+              },
+              "for_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 86400
+              },
+              "window_seconds": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 86400
+              },
+              "min_records": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "severity": {
+            "enum": [
+              "critical",
+              "warning",
+              "per_device"
+            ]
+          },
+          "notify": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{1,62}$"
+            }
+          },
+          "inhibits": {
+            "type": "array",
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/definitions/alert"
+            }
+          }
+        }
+      }
+    }
+  }
+}
