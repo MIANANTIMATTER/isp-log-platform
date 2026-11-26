@@ -224,6 +224,21 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   - Alerts of removed rules are dropped without a message, and the log and the audit row count them.
 - **Migration 7** adds `isp_monitor.rules_reloads`, which is append-only. `monitor_writer` may only insert.
 
+## Notes from Step 1.10b4c
+
+- **systemd watchdog:** `Type=notify` and `WatchdogSec=120`, with our own small notify client (no new
+  dependency). `READY=1` comes after the first poll, `WATCHDOG=1` while the loop runs, and `STOPPING=1` on the
+  way out.
+- **Bounded polls:** email sending got a 15 s budget per poll, so no single step can keep a poll from reaching
+  the next ping.
+- **"isp-monitor started" email** to `monitor.email.start_notify` at every start. It covers decision 12's
+  "monitor restarted" email without having to tell a crash from a planned restart.
+- **The control socket's group** is the unit's primary group, `isp-monitor-ops`. Secrets belong to the
+  `isp-monitor` user with mode 0600, so operators who can use the socket cannot read them.
+- **`deploy/status.sh`** is the independent check of decision 12. It runs locally and read-only, and needs only
+  bash. The remote form is Step 1.12.
+- **Step 1.10b is complete with this part.** The whole-server-down case stays D-38.
+
 ## Rollback
 
 Stop `isp-monitor`. Every other service runs unchanged, because the monitor only reads them. Its schema and

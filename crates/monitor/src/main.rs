@@ -14,7 +14,8 @@ use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
 use monitor::control::{self, Command};
 use monitor::history::{History, MAX_BACKLOG, Reload};
-use monitor::mail::{Mailer, compose};
+use monitor::mail::{Mailer, compose, started};
+use monitor::notify::Notifier;
 use monitor::rules::RulesFile;
 use monitor::settings::MonitorSettings;
 use sha2::Digest as _;
@@ -356,9 +357,53 @@ fn run(
     {
         history.sync(&mut rules.lifecycle, now_ms());
     }
+    // Every start is announced, so a crash or a watchdog restart is noticed (spec section 3.2).
+    if let Some(mailer) = mailer.as_mut() {
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let (restored, history) =
+            rules
+                .as_ref()
+                .and_then(|r| r.history.as_ref())
+                .map_or((0, "not set up"), |h| {
+                    (
+                        h.restored_alerts,
+                        if h.connected() {
+                            "connected"
+                        } else {
+                            "unreachable, retrying"
+                        },
+                    )
+                });
+        let facts = [
+            ("Host", host.trim().to_owned()),
+            ("Version", env!("CARGO_PKG_VERSION").to_owned()),
+            (
+                "Rules",
+                rules.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |r| {
+                        format!(
+                            "{} (sha256 {})",
+                            r.ids.len(),
+                            r.sha256.get(..12).unwrap_or_default()
+                        )
+                    },
+                ),
+            ),
+            ("Open alerts taken back", restored.to_string()),
+            ("History", history.to_owned()),
+        ];
+        let timezone = mailer.timezone().to_owned();
+        let groups = mailer.start_notify().to_vec();
+        mailer.enqueue(started(&groups, &recipients, &facts, now_ms(), &timezone));
+    }
+    let notifier = Notifier::from_env();
+    let mut first = true;
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = now_ms();
+        notifier.send("WATCHDOG=1");
+        let mut pinged = Instant::now();
         collector.poll(now);
         let mut text = collector.render(true);
         if let Some(rules) = rules.as_mut() {
@@ -399,6 +444,11 @@ fn run(
             None => status.set_ready(),
         }
         *rendered.lock().unwrap_or_else(PoisonError::into_inner) = text;
+        if first {
+            // Ready once the first poll has been published.
+            notifier.send("READY=1");
+            first = false;
+        }
         if let Some(rules) = rules.as_ref() {
             *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
                 control::alerts_json(&rules.lifecycle, now);
@@ -418,8 +468,13 @@ fn run(
                 }
             }
             std::thread::sleep(Duration::from_millis(200));
+            if pinged.elapsed() >= Duration::from_secs(5) {
+                notifier.send("WATCHDOG=1");
+                pinged = Instant::now();
+            }
         }
     }
+    notifier.send("STOPPING=1");
     Ok(())
 }
 

@@ -1,7 +1,7 @@
-# Handoff: end of Phase 1, Step 1.10b4b2
+# Handoff: end of Phase 1, Step 1.10b (1.10b4c)
 
-**State on 2026-11-26.** Steps 1.9 to 1.10b4b2 are finished (1.10b is in parts: see ADR 0022). Step 1.10b4c
-waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
+**State on 2026-11-26.** Steps 1.9 to 1.10b are finished. 1.10b was done in parts 1.10b1 to 1.10b4c (ADR 0022).
+Step 1.10c waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
 (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
 1.10b4 (ADR 0022).
 
@@ -30,21 +30,19 @@ waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
-## Next: Step 1.10b4c
+## Next: Step 1.10c
 
-The systemd unit for `isp-monitor` with its watchdog, the "monitor restarted" email and the `deploy/status.sh`
-check. That closes Step 1.10b (ADR 0022). The monitor has:
-- the collector and the eight checks;
-- the alert lifecycle: acknowledge, silence, inhibition and grouping;
+The durable quarantine store and replay of `NO_PARSER` records (`docs/spec/PHASE1_PROMPT.md`). Then 1.10d
+(throughput) and 1.10e (range reconciliation, and the full-size suite once at its end).
+
+`isp-monitor` is complete for Phase 1 (ADR 0022, [metrics reference](runbooks/metrics.md) section 3):
+- the collector, the eight checks and the alert lifecycle;
 - history, samples and summaries in PostgreSQL (migrations 4 to 7);
 - email to a loopback relay. Real SMTP waits for D-26;
-- the CLI, the JSON API and the controlled rules reload.
+- the CLI, the JSON API and the controlled rules reload;
+- the systemd unit with its watchdog, the started email, and `deploy/status.sh`.
 
-See the [metrics reference](runbooks/metrics.md) section 3. There is no Prometheus, Alertmanager or Grafana
-(owner decision, 2026-11-25).
-
-Then 1.10c (quarantine store), 1.10d (throughput) and 1.10e (range reconciliation, full-size suite). The scope
-is in `docs/spec/PHASE1_PROMPT.md`.
+Nothing under `deploy/` is installed anywhere. The pilot (Step 1.12) is the first real run under systemd.
 
 ## Working rules
 

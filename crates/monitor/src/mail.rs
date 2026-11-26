@@ -22,6 +22,8 @@ use crate::settings::EmailSettings;
 /// Emails waiting at most.
 pub const MAX_QUEUE: usize = 1000;
 const SENDS_PER_POLL: usize = 20;
+/// Longest time spent sending in one poll, so a slow relay cannot hold the loop past the systemd watchdog.
+const SEND_BUDGET: Duration = Duration::from_secs(15);
 const RETRY: Duration = Duration::from_secs(30);
 const FAILURES_BEFORE_NOT_READY: u64 = 3;
 const MAX_REPLY_LINE: usize = 1024;
@@ -176,6 +178,46 @@ pub fn compose(
     })
 }
 
+/// The "monitor started" email (spec section 3.2): sent at every start, so a crash or a watchdog restart is
+/// noticed. A rules reload does not send it.
+#[must_use]
+pub fn started(
+    groups: &[String],
+    recipients: &BTreeMap<String, Vec<String>>,
+    facts: &[(&str, String)],
+    at_ms: i64,
+    timezone: &str,
+) -> Option<Mail> {
+    let mut to: Vec<String> = groups
+        .iter()
+        .filter_map(|group| recipients.get(group))
+        .flatten()
+        .cloned()
+        .collect();
+    to.sort();
+    to.dedup();
+    if to.is_empty() {
+        return None;
+    }
+    let mut body = String::new();
+    let _ = writeln!(body, "isp-monitor started at {}.", times(at_ms, timezone));
+    let _ = writeln!(
+        body,
+        "If nobody restarted it, it stopped or hung, and systemd started it again. Check its log:"
+    );
+    let _ = writeln!(body, "  journalctl -u isp-monitor --since -1h");
+    let _ = writeln!(body);
+    for (name, value) in facts {
+        let _ = writeln!(body, "{name}: {}", clean(value, 200));
+    }
+    Some(Mail {
+        to,
+        subject: "[INFO] isp-monitor started".to_owned(),
+        body,
+        at_ms,
+    })
+}
+
 /// The message in SMTP DATA form: headers, a blank line, the body with CRLF line ends and dot-stuffing.
 fn data(mail: &Mail, from: &str) -> String {
     let date = jiff::Timestamp::from_millisecond(mail.at_ms)
@@ -307,6 +349,12 @@ impl Mailer {
         &self.settings.timezone
     }
 
+    /// Receiver groups told at each start.
+    #[must_use]
+    pub fn start_notify(&self) -> &[String] {
+        &self.settings.start_notify
+    }
+
     /// Queues emails. The oldest go first when the queue is full.
     pub fn enqueue(&mut self, mails: impl IntoIterator<Item = Mail>) {
         for mail in mails {
@@ -329,7 +377,11 @@ impl Mailer {
         if self.next_try.is_some_and(|at| Instant::now() < at) {
             return;
         }
+        let started = Instant::now();
         for _ in 0..SENDS_PER_POLL {
+            if started.elapsed() >= SEND_BUDGET {
+                return;
+            }
             let Some(mail) = self.queue.front() else {
                 return;
             };
@@ -448,6 +500,30 @@ mod tests {
     }
 
     #[test]
+    fn the_started_email_goes_to_its_groups_with_the_facts() {
+        let facts = [
+            ("Version", "0.1.0".to_owned()),
+            ("Open alerts taken back", "2".to_owned()),
+        ];
+        let mail = started(
+            &["noc".to_owned()],
+            &recipients(),
+            &facts,
+            START,
+            "Asia/Karachi",
+        )
+        .expect("mail");
+        assert_eq!(mail.subject, "[INFO] isp-monitor started");
+        assert_eq!(mail.to, ["noc@isp.example"]);
+        assert!(
+            mail.body.contains("Open alerts taken back: 2"),
+            "{}",
+            mail.body
+        );
+        assert!(started(&[], &recipients(), &facts, START, "UTC").is_none());
+    }
+
+    #[test]
     fn header_text_cannot_break_out_of_its_line() {
         let evil = message(
             Kind::Fired,
@@ -531,6 +607,7 @@ mod tests {
             from: "isp-monitor@isp.example".to_owned(),
             timeout: Duration::from_secs(2),
             timezone: "UTC".to_owned(),
+            start_notify: Vec::new(),
         }
     }
 

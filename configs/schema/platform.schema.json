@@ -766,6 +766,16 @@
             "timezone": {
               "type": "string",
               "pattern": "^[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}$"
+            },
+            "start_notify": {
+              "description": "Receiver groups told each time isp-monitor starts, so a crash or watchdog restart is noticed.",
+              "type": "array",
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{1,62}$"
+              }
             }
           }
         },

@@ -10,7 +10,7 @@
 //! - **Samples and summaries (1.10b3b).**
 //! - **Email (1.10b4a):** grouped messages over SMTP to a relay on loopback.
 //! - **Operator commands (1.10b4b1):** list, acknowledge and silence over a Unix socket; `/api/alerts`.
-//! - **Later:** the controlled rules reload (1.10b4b2), systemd watchdog (1.10b4c).
+//! - **Rules reload (1.10b4b2)** and **systemd watchdog (1.10b4c).**
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -20,6 +20,7 @@ pub mod collector;
 pub mod control;
 pub mod history;
 pub mod mail;
+pub mod notify;
 pub mod parse;
 pub mod rules;
 pub mod scrape;

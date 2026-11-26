@@ -190,6 +190,7 @@ def write_configs(workspace, changes=()):
         "seed_records_per_partition: 200000", "seed_records_per_partition: 0", 1)
     # Short waits, so that a scenario sees PipelineDown fire and resolve (Step 1.10b2b1).
     (workspace.cfg / "smtp_catcher.py").write_text(SMTP_CATCHER)
+    (workspace.cfg / "status.sh").write_text((e.ROOT / "deploy/status.sh").read_text())
     # The monitor's own copy of the inventory, with a 1-minute silence threshold for the device-silent test.
     inventory = (workspace.cfg / "devices.yaml").read_text()
     (workspace.cfg / "devices-monitor.yaml").write_text(
@@ -660,6 +661,16 @@ def check_monitor_restart(p):
     if not p.wait_history("unknown_sender_seen", lambda rows: rows.get("fired", 0) >= 1, timeout=30):
         return [f"history unknown_sender_seen={p.history('unknown_sender_seen')}"]
     fired = p.history("unknown_sender_seen")["fired"]
+    # Step 1.10b4c: deploy/status.sh sees a healthy platform, and fails when the monitor does not answer.
+    status = ["bash", "/cfg/status.sh", "--no-systemd", "--writer-shards", str(SHARDS), "--poll-seconds", "2"]
+    code, text = e.execute(p.collector, status, check=False)
+    if code != 0 or "status: healthy" not in text:
+        problems.append(f"status.sh on a healthy platform exited {code}: {text[-300:]}")
+    code, text = e.execute(p.collector, status + ["--monitor-port", "9"], check=False)
+    if code != 1 or "isp-monitor alive" not in text:
+        problems.append(f"status.sh did not notice a missing monitor ({code}): {text[-300:]}")
+    started = lambda: len([m for m in p.mails() if m["subject"] == "[INFO] isp-monitor started"])
+    starts_before = started()
     restarts = p.restarts("monitor")
     p.kill9("monitor")
     deadline = time.time() + 30
@@ -670,6 +681,9 @@ def check_monitor_restart(p):
     restored = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_history_restored_alerts")
     if restored < 1:
         problems.append(f"monitor restored {restored} alerts")
+    # The restart is announced (spec section 3.2).
+    if not p.wait_mail(lambda m: started() > starts_before, timeout=30):
+        problems.append(f"no 'isp-monitor started' email after the restart ({starts_before} before)")
     time.sleep(6)
     again = p.history("unknown_sender_seen").get("fired", 0)
     if again != fired:

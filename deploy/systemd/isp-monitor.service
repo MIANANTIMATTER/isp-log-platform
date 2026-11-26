@@ -1,0 +1,66 @@
+# isp-monitor (ADR 0022). NOT installed by anything in this repository.
+# See docs/runbooks/metrics.md section 3.
+#
+# Users and files, made once by the operator:
+#   useradd --system --no-create-home --shell /sbin/nologin isp-monitor
+#   groupadd --system isp-monitor-ops            # NOC operators who may acknowledge and silence;
+#                                                 # the unit's Group= gives the control socket this group
+#   install -m 0600 -o isp-monitor /dev/stdin /etc/isp-log/secrets/monitor-password   # never in git
+[Unit]
+Description=ISP log platform monitor (isp-monitor)
+Documentation=file:/opt/isp-log-platform/docs/runbooks/metrics.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+# The monitor says READY=1 after its first poll and WATCHDOG=1 while its loop runs. A loop that hangs for
+# WatchdogSec is killed and started again, and the new start sends the "isp-monitor started" email.
+# Every slow step in one poll is bounded (scrapes, PostgreSQL, a 15 s email budget), so a healthy poll
+# stays well below 120 s.
+Type=notify
+NotifyAccess=main
+WatchdogSec=120
+User=isp-monitor
+Group=isp-monitor-ops
+ExecStart=/opt/isp-log-platform/bin/isp-monitor run --config /etc/isp-log-platform/platform.yaml --rules /etc/isp-log-platform/alert-rules.yaml --inventory /etc/isp-log-platform/devices.yaml
+# A controlled reload: a bad rules file is refused and the running rules stay (isp-monitor reload does the same).
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=30
+# The control socket lives here, mode 0660, group isp-monitor-ops (monitor.control_socket).
+RuntimeDirectory=isp-monitor
+RuntimeDirectoryMode=0750
+
+# Bounded resources.
+MemoryMax=1G
+TasksMax=64
+LimitNOFILE=1024
+
+# Least privilege. The monitor only reads other services over loopback, the disks with statvfs, and its
+# own config files. It writes only to its socket, the catalog database and the local mail relay.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

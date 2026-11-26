@@ -65,6 +65,7 @@ monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alert
     from: isp-monitor@isp.example
     timeout_ms: 5000               # per SMTP step
     timezone: Asia/Karachi         # message times are in UTC and in this zone
+    start_notify: [noc]            # told at every start, so a crash or watchdog restart is noticed
   history:                         # alert history in the catalog database (migration 4)
     user: isp_log_monitor          # login role, member of monitor_writer
     password_file: /etc/isp-log/secrets/monitor-password   # file contents never in git

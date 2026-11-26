@@ -58,6 +58,8 @@ struct EmailDoc {
     from: String,
     timeout_ms: u64,
     timezone: String,
+    #[serde(default)]
+    start_notify: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +97,8 @@ pub struct EmailSettings {
     pub timeout: Duration,
     /// Local time zone for message times, besides UTC.
     pub timezone: String,
+    /// Receiver groups told each time the monitor starts.
+    pub start_notify: Vec<String>,
 }
 
 /// Where alert history is kept: the catalog database, with the monitor's own login (ADR 0022 decision 6).
@@ -301,11 +305,22 @@ impl MonitorSettings {
                         "monitor.email.timeout_ms must be 1 to 60000".to_owned(),
                     ));
                 }
+                let groups: BTreeSet<&String> = doc
+                    .monitoring
+                    .as_ref()
+                    .map(|m| m.notify_groups.keys().collect())
+                    .unwrap_or_default();
+                if let Some(bad) = e.start_notify.iter().find(|g| !groups.contains(g)) {
+                    return Err(MonitorError::Config(format!(
+                        "monitor.email.start_notify names {bad}, which is not in monitoring.notify_groups"
+                    )));
+                }
                 Some(EmailSettings {
                     smtp: loopback(&e.smtp, "monitor.email.smtp")?,
                     from: e.from,
                     timeout,
                     timezone: e.timezone,
+                    start_notify: e.start_notify,
                 })
             }
         };
@@ -419,6 +434,10 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
             email.replace("monitor@isp.example", "a>b@isp.example"),
             email.replace("Asia/Karachi", "Mars/Olympus"),
             email.replace("5000", "0"),
+            email.replace(
+                "timezone: Asia/Karachi",
+                "timezone: Asia/Karachi, start_notify: [nobody]",
+            ),
         ] {
             assert!(
                 MonitorSettings::parse(&with_monitor(&bad)).is_err(),

@@ -208,6 +208,34 @@ curl -s http://127.0.0.1:9620/api/alerts                         # the same list
 | `isp_monitor_alert_events_total{kind}` | Transitions so far: `fired`, `repeated`, `resolved`, `acknowledged`, `silenced` |
 | `isp_monitor_messages_total` | Grouped messages that were due. Email sends them from Step 1.10b4 |
 
+### Running it under systemd (Step 1.10b4c)
+
+`deploy/systemd/isp-monitor.service` has the users and files to create in its header. It runs as
+`isp-monitor`, with group `isp-monitor-ops`.
+
+- **Watchdog:** `Type=notify` with `WatchdogSec=120`. The monitor says `READY=1` after its first poll and
+  `WATCHDOG=1` while its loop runs. A loop that hangs is killed and started again. Every slow step in a poll is
+  bounded (scrapes, PostgreSQL, and a 15 s email budget), so a healthy poll stays far below 120 s.
+- **"isp-monitor started" email:** every start sends one to `monitor.email.start_notify`, with the host, the
+  version, the rules and the open alerts taken back. A crash or a watchdog restart is therefore noticed. A
+  reload sends nothing.
+- **Reload:** `systemctl reload isp-monitor` sends SIGHUP, which is a controlled reload.
+- **Operators:** add NOC operators to the group `isp-monitor-ops`. The control socket
+  `/run/isp-monitor/control.sock` is mode 0660 with that group. The password file belongs to `isp-monitor`,
+  mode 0600, so operators cannot read it.
+
+`deploy/status.sh` is an independent, read-only health check on the server:
+
+```bash
+deploy/status.sh --writer-shards 4    # exit 0 healthy, 1 not
+```
+
+It checks `systemctl is-active` and `/health` and `/ready` for every service. It also checks that the monitor
+is alive: its `isp_monitor_polls_total` must move within two poll intervals, which a hung loop cannot fake.
+The remote form, `--target production` over SSH, is Step 1.12.
+
+The whole server being down is still D-38: one server cannot report its own outage.
+
 ### Alert email (Step 1.10b4a)
 
 `monitor.email` in `platform.yaml` turns email on. The recipients are `monitoring.notify_groups`.
