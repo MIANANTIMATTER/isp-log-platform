@@ -26,6 +26,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "writer_checkpoints",
         sql: include_str!("../../../migrations/0003_writer_checkpoints.sql"),
     },
+    Migration {
+        version: 4,
+        name: "monitor_history",
+        sql: include_str!("../../../migrations/0004_monitor_history.sql"),
+    },
 ];
 
 const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);

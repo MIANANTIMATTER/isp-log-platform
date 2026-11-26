@@ -11,6 +11,7 @@ use monitor::MonitorError;
 use monitor::alerts::{Event, Lifecycle, Message, group};
 use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
+use monitor::history::{History, MAX_BACKLOG};
 use monitor::rules::RulesFile;
 use monitor::settings::MonitorSettings;
 
@@ -44,6 +45,7 @@ struct Rules {
     lifecycle: Lifecycle,
     ids: Vec<String>,
     devices: Vec<DeviceInfo>,
+    history: Option<History>,
 }
 
 impl Rules {
@@ -83,6 +85,10 @@ impl Rules {
             ids: file.rules.iter().map(|r| r.id.clone()).collect(),
             evaluator: Evaluator::new(file),
             devices,
+            history: settings
+                .history
+                .clone()
+                .map(|h| History::new(h, MAX_BACKLOG)),
         }))
     }
 
@@ -199,6 +205,12 @@ fn run(
         },
     )?;
     let mut collector = Collector::new(settings);
+    // Take back the alerts that were open before a restart, before the first poll can announce them again.
+    if let Some(rules) = rules.as_mut()
+        && let Some(history) = rules.history.as_mut()
+    {
+        history.sync(&mut rules.lifecycle, now_ms());
+    }
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = now_ms();
@@ -211,6 +223,11 @@ fn run(
             log_messages(&group(&events));
             text.push_str(&checks::render(&outcomes));
             text.push_str(&rules.lifecycle.render(&rules.ids, now));
+            if let Some(history) = rules.history.as_mut() {
+                history.record(&events);
+                history.sync(&mut rules.lifecycle, now);
+                text.push_str(&history.render());
+            }
         }
         status.set_ready();
         *rendered.lock().unwrap_or_else(PoisonError::into_inner) = text;

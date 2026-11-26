@@ -59,6 +59,9 @@ monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alert
   max_scrape_bytes: 4194304        # largest answer read from one service
   max_series: 50000                # series held in total; new ones beyond this are refused and counted
   disk_paths: [/, /data/parquet, /data/quarantine, /var/lib/kafka, /var/lib/pgsql]   # add the rsyslog archive mount
+  history:                         # alert history in the catalog database (migration 4)
+    user: isp_log_monitor          # login role, member of monitor_writer
+    password_file: /etc/isp-log/secrets/monitor-password   # file contents never in git
 
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT

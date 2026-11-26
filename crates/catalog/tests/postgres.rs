@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 3));
+    assert_eq!((again.applied, again.version), (0, 4));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,65 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (3, 3));
+    assert_eq!((report.applied, report.version), (4, 4));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn monitor_history_is_append_only_and_its_role_sees_nothing_else() {
+    // Migration 4 (ADR 0022): isp-monitor's alert history.
+    let db = TestDb::new("monitor");
+    db.add_tenant();
+    let mut monitor = db.login("monitor_writer");
+    monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.alert_events (occurred_at, kind, announced, rule_id, alert, subject,
+                 severity, summary)
+             VALUES (now(), 'fired', true, 'pipeline_down', 'PipelineDown', 'isp-forward', 'critical',
+                 'isp-forward is not ready: no answer');
+             INSERT INTO isp_monitor.open_alerts (rule_id, subject, alert, state, severity, notify, summary,
+                 since_at, announced_at)
+             VALUES ('pipeline_down', 'isp-forward', 'PipelineDown', 'firing', 'critical', '{noc}', 'x', now(),
+                 now());
+             UPDATE isp_monitor.open_alerts SET summary = 'y';
+             DELETE FROM isp_monitor.open_alerts;",
+        )
+        .expect("the monitor writes events and its open alerts");
+    for sql in [
+        "UPDATE isp_monitor.alert_events SET summary = 'changed'",
+        "DELETE FROM isp_monitor.alert_events",
+        "TRUNCATE isp_monitor.alert_events",
+        "SELECT * FROM isp_monitor.alert_events",
+        "SELECT * FROM isp_catalog.segments",
+        "SELECT * FROM isp_catalog.tenants",
+        "CREATE TABLE isp_monitor.x (id int)",
+    ] {
+        denied(&mut monitor, sql);
+    }
+    let bad = monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.alert_events (occurred_at, kind, announced, rule_id, alert, subject,
+                 severity, summary) VALUES (now(), 'deleted', true, 'r1', 'Alert', 's', 'critical', '')",
+        )
+        .expect_err("an unknown kind");
+    assert_eq!(bad.code().expect("database error").code(), "23514");
+    // Even the owner cannot rewrite history.
+    let mut admin = db.admin();
+    for sql in [
+        "UPDATE isp_monitor.alert_events SET summary = 'changed'",
+        "DELETE FROM isp_monitor.alert_events",
+    ] {
+        assert!(admin.batch_execute(sql).is_err(), "{sql}");
+    }
+    let mut auditor = db.login("catalog_auditor");
+    let events: i64 = auditor
+        .query_one("SELECT count(*) FROM isp_monitor.alert_events", &[])
+        .expect("auditor reads history")
+        .get(0);
+    assert_eq!(events, 1);
+    denied(&mut auditor, "DELETE FROM isp_monitor.open_alerts");
+    let mut writer = db.login("catalog_writer");
+    denied(&mut writer, "SELECT * FROM isp_monitor.alert_events");
 }
 
 #[test]
@@ -731,7 +789,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=3 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=4 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

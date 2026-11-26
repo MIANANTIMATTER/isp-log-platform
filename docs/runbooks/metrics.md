@@ -165,8 +165,8 @@ Each rule and subject is one alert.
   groups, listing every subject. Ten devices that go silent in the same poll give one message. Devices that go
   silent in different polls give separate messages.
 - **Acknowledge and silence have no operator command yet.** The CLI and JSON API arrive in Step 1.10b4.
-- **Alerts live in memory.** A monitor restart starts every alert again from pending, until history exists
-  (Step 1.10b3).
+- **Alerts survive a restart** once history is set up (below). Without `monitor.history`, a restart starts
+  every alert again from pending.
 - **The rules file is read once, at start.** A change applies at the next restart. A restart with an invalid
   file fails, and the old rules do not stay. SIGHUP ends the process. A controlled reload is planned with the
   CLI (Step 1.10b4).
@@ -177,4 +177,42 @@ Each rule and subject is one alert.
 | `isp_monitor_alerts_held{rule,reason}` | Open alerts that are `acknowledged`, `silenced` or `inhibited` |
 | `isp_monitor_alert_events_total{kind}` | Transitions so far: `fired`, `repeated`, `resolved`, `acknowledged`, `silenced` |
 | `isp_monitor_messages_total` | Grouped messages that were due. Email sends them from Step 1.10b4 |
+
+### Alert history (Step 1.10b3a)
+
+Catalog migration 4 adds the schema `isp_monitor` and the group role `monitor_writer`. `isp-monitor` logs in
+with its own role:
+
+```bash
+# As the migration role, after `isp-catalog migrate` (schema version 4):
+psql -d isp_log_catalog -c "CREATE ROLE isp_log_monitor LOGIN PASSWORD '<from the secret file>';
+                            GRANT monitor_writer TO isp_log_monitor;"
+install -m 0600 -o isp-monitor /dev/stdin /etc/isp-log/secrets/monitor-password   # never in git
+```
+
+Then set `monitor.history` in `platform.yaml`. The host, port and database come from `catalog:`, which must be
+loopback, because TLS is not built yet.
+
+| Table | Holds | Kept |
+|---|---|---|
+| `isp_monitor.alert_events` | Every transition: when, what, rule, alert, subject, severity, summary, whether it was announced, inhibited by what, and who and why for acknowledge and silence | No automatic removal until the owner approves a retention period. Append-only: even the owner cannot update or delete a row |
+| `isp_monitor.open_alerts` | The alerts open now | Replaced after each poll that changed them |
+
+- **`monitor_writer`** may only insert events and manage open alerts. It cannot read the catalog.
+  `catalog_auditor` may read both tables.
+- **While PostgreSQL is down**, events wait in a queue of at most 10,000, and the oldest are dropped and
+  counted. Monitoring goes on, and a connection is retried every 10 seconds. This matters, because
+  `PipelineDown` for the writers fires exactly when the database is down.
+- **At start**, the monitor takes back the open alerts before its first poll. It does not announce them again,
+  and it keeps their acknowledgement and silence.
+- **Counter windows start empty after a restart.** An event alert such as `UnknownSenderSeen` that was taken
+  back as firing therefore resolves `resolve_after_seconds` later, unless new events match.
+
+| Metric | Meaning |
+|---|---|
+| `isp_monitor_history_connected` | 1 while connected |
+| `isp_monitor_history_backlog` | Events waiting to be written |
+| `isp_monitor_history_events_written_total`, `isp_monitor_history_events_dropped_total` | Events written, and dropped because the queue was full |
+| `isp_monitor_history_failures_total` | Failed connections or writes |
+| `isp_monitor_history_restored_alerts` | Open alerts taken back at start |
 

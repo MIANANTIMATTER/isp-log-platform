@@ -468,6 +468,44 @@ impl Lifecycle {
         Ok(event)
     }
 
+    /// Takes back the open alerts stored before a restart, so they are neither forgotten nor announced
+    /// again. Alerts of rules that no longer exist are left out. An alert already open again keeps its new
+    /// summary but takes the stored start, announcement, acknowledgement and silence. Returns how many were
+    /// taken back.
+    pub fn restore(&mut self, stored: Vec<Alert>, now_ms: i64) -> usize {
+        let mut taken = 0;
+        for old in stored {
+            if !self.rules.contains_key(&old.rule) {
+                continue;
+            }
+            taken += 1;
+            let key = (old.rule.clone(), old.subject.clone());
+            match self.alerts.get_mut(&key) {
+                Some(alert) => {
+                    alert.since_ms = alert.since_ms.min(old.since_ms);
+                    alert.announced_ms = old.announced_ms.or(alert.announced_ms);
+                    alert.acknowledged = old.acknowledged;
+                    alert.silenced = old.silenced;
+                    if old.state == State::Firing {
+                        alert.state = State::Firing;
+                    }
+                }
+                None => {
+                    self.alerts.insert(
+                        key,
+                        Alert {
+                            // The resolve timer starts again from the restart.
+                            last_true_ms: now_ms,
+                            inhibited_by: None,
+                            ..old
+                        },
+                    );
+                }
+            }
+        }
+        taken
+    }
+
     /// Open alerts: pending and firing.
     pub fn alerts(&self) -> impl Iterator<Item = &Alert> {
         self.alerts.values()
@@ -902,6 +940,40 @@ mod tests {
         assert_eq!((both.level, both.subjects.len()), (Level::Warning, 1));
         let text = life.render(&["device_silent".to_owned()], START);
         assert!(text.contains("isp_monitor_messages_total 2"), "{text}");
+    }
+
+    #[test]
+    fn restored_alerts_are_not_announced_again_and_keep_acknowledgement() {
+        let mut before = lifecycle(0);
+        before.update(START, &outcome(&["isp-forward"], false));
+        before
+            .acknowledge(
+                "pipeline_down",
+                "isp-forward",
+                "noc-1",
+                "on it",
+                START + SECOND,
+            )
+            .expect("acknowledge");
+        let mut stored: Vec<Alert> = before.alerts().cloned().collect();
+        let mut gone = stored[0].clone();
+        gone.rule = "removed_rule".to_owned();
+        stored.push(gone);
+        // A new process: the alert is taken back as firing, and the next match announces nothing.
+        let mut after = lifecycle(0);
+        assert_eq!(after.restore(stored, START + MINUTE), 1);
+        let events = after.update(START + MINUTE + SECOND, &outcome(&["isp-forward"], false));
+        assert!(events.is_empty(), "{:?}", kinds(&events));
+        let alert = after.alerts().next().expect("restored");
+        assert_eq!(alert.state, State::Firing);
+        assert_eq!(
+            alert.acknowledged.as_ref().map(|a| a.by.as_str()),
+            Some("noc-1")
+        );
+        // It still resolves, and that is announced, because its firing was.
+        after.update(START + 2 * MINUTE, &outcome(&[], false));
+        let resolved = after.update(START + 4 * MINUTE, &outcome(&[], false));
+        assert_eq!(kinds(&resolved), pairs(&[("resolved", "isp-forward")]));
     }
 
     #[test]

@@ -113,6 +113,7 @@ def write_configs(workspace, changes=()):
                      ("writer_shards: 4", f"writer_shards: {SHARDS}"),
                      ("min_free_space_percent: 15", "min_free_space_percent: 3"),
                      ("password_file: /etc/isp-log/secrets/catalog-password", f"password_file: {PASSWORD_FILE}"),
+                     ("password_file: /etc/isp-log/secrets/monitor-password", f"password_file: {PASSWORD_FILE}"),
                      ("archive_timezone: Asia/Karachi", "archive_timezone: UTC"),
                      ("max_buffered_bytes: 1073741824", "max_buffered_bytes: 268435456"),
                      ("poll_seconds: 15", "poll_seconds: 2"),
@@ -166,7 +167,9 @@ class Pipeline:
         e.execute(self.collector, ["/isp/isp-catalog", "migrate", *admin])
         e.execute(self.postgres, ["psql", "-U", ADMIN, "-d", DATABASE, "-v", "ON_ERROR_STOP=1", "-c",
                                   f"CREATE ROLE isp_log_writer LOGIN PASSWORD '{password}'; "
-                                  "GRANT catalog_writer TO isp_log_writer;"])
+                                  "GRANT catalog_writer TO isp_log_writer; "
+                                  f"CREATE ROLE isp_log_monitor LOGIN PASSWORD '{password}'; "
+                                  "GRANT monitor_writer TO isp_log_monitor;"])
         e.execute(self.collector, ["/isp/isp-catalog", "load-inventory", "--inventory", "/cfg/devices.yaml",
                                    "--actor", "e2e", *admin])
 
@@ -240,6 +243,22 @@ class Pipeline:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if test(self.firing(rule)):
+                return True
+            time.sleep(1)
+        return False
+
+    def history(self, rule):
+        """Rows per kind in isp_monitor.alert_events for one rule (Step 1.10b3a)."""
+        code, text = e.execute(self.postgres, ["psql", "-U", ADMIN, "-d", DATABASE, "-At", "-c",
+                                               "SELECT kind, count(*) FROM isp_monitor.alert_events "
+                                               f"WHERE rule_id = '{rule}' GROUP BY kind"], check=False)
+        rows = dict(line.split("|") for line in text.split() if "|" in line) if code == 0 else {}
+        return {kind: int(count) for kind, count in rows.items()}
+
+    def wait_history(self, rule, test, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if test(self.history(rule)):
                 return True
             time.sleep(1)
         return False
@@ -394,6 +413,30 @@ def gauge_sum(text, name, label=None):
             if line[len(name)] in " {":
                 total += float(line.rsplit(" ", 1)[1])
     return total
+
+
+def check_monitor_restart(p):
+    """Step 1.10b3a: a killed monitor takes its firing alerts back from the history, and announces nothing
+    twice."""
+    problems = []
+    if not p.wait_history("unknown_sender_seen", lambda rows: rows.get("fired", 0) >= 1, timeout=30):
+        return [f"history unknown_sender_seen={p.history('unknown_sender_seen')}"]
+    fired = p.history("unknown_sender_seen")["fired"]
+    restarts = p.restarts("monitor")
+    p.kill9("monitor")
+    deadline = time.time() + 30
+    while time.time() < deadline and p.restarts("monitor") == restarts:
+        time.sleep(0.5)
+    if not p.wait_status(MONITOR_PORT, "/ready", 200, timeout=30):
+        problems.append("monitor not ready after a restart")
+    restored = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_history_restored_alerts")
+    if restored < 1:
+        problems.append(f"monitor restored {restored} alerts")
+    time.sleep(6)
+    again = p.history("unknown_sender_seen").get("fired", 0)
+    if again != fired:
+        problems.append(f"monitor announced again after a restart: fired {fired} -> {again}")
+    return problems
 
 
 def check_endpoints(p, report):
@@ -567,11 +610,15 @@ def postgres_down(p):
                        for shard in range(SHARDS))
     rule_back = p.wait_rule("pipeline_down", lambda n: n == 0)
     resolved = p.wait_firing("pipeline_down", lambda n: n == 0, timeout=30)
+    # Step 1.10b3a: what fired while PostgreSQL was down waited in the queue, and is written now.
+    stored = p.wait_history("pipeline_down", lambda rows: rows.get("fired", 0) >= SHARDS
+                            and rows.get("resolved", 0) >= SHARDS, timeout=60)
     return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back,
             "monitor_saw_not_ready": monitor_saw, "monitor_saw_ready_again": monitor_back,
             "pipeline_down_matched": rule_saw, "pipeline_down_cleared": rule_back,
             "pipeline_down_fired": fired, "pipeline_down_resolved": resolved,
-            "pipeline_down_messages_due": messages}
+            "pipeline_down_messages_due": messages, "pipeline_down_history": p.history("pipeline_down"),
+            "history_written_after_outage": stored}
 
 
 def check_postgres(p, _report, extra):
@@ -581,7 +628,7 @@ def check_postgres(p, _report, extra):
         and extra["monitor_saw_not_ready"] and extra["monitor_saw_ready_again"] \
         and extra["pipeline_down_matched"] and extra["pipeline_down_cleared"] \
         and extra["pipeline_down_fired"] and extra["pipeline_down_resolved"] \
-        and 1 <= extra["pipeline_down_messages_due"] <= SHARDS
+        and 1 <= extra["pipeline_down_messages_due"] <= SHARDS and extra["history_written_after_outage"]
     return extra["no_commit_while_down"] and failed > 0 and ready_flips, \
         {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
 
@@ -608,6 +655,7 @@ def scenario_clean(workspace, lines):
     report, verify = p.finish()
     exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
     endpoint_problems, moved = check_endpoints(p, report)
+    endpoint_problems += check_monitor_restart(p)
     # A clean stop: SIGTERM, the last checkpoint commits, and nothing changes afterwards.
     started = time.time()
     for name in ("worker", "writer0", "writer1"):

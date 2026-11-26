@@ -6,13 +6,15 @@
 //! - **Rules and checks (1.10b2a):** the rules file and the eight built-in checks, run after every poll.
 //! - **Alert lifecycle (1.10b2b):** pending, firing, resolved, repeat, acknowledge, silence, inhibition and
 //!   grouping.
-//! - **Later:** history (1.10b3), and email, CLI and JSON API (1.10b4).
+//! - **Alert history (1.10b3a):** every transition and the open alerts in PostgreSQL.
+//! - **Later:** samples and summaries (1.10b3b), and email, CLI and JSON API (1.10b4).
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod alerts;
 pub mod checks;
 pub mod collector;
+pub mod history;
 pub mod parse;
 pub mod rules;
 pub mod scrape;

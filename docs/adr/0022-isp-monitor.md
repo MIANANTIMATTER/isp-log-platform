@@ -106,7 +106,8 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 | 1.10b2a | Rules file and JSON Schema, and the eight built-in checks, unit-tested on fake data |
 | 1.10b2b1 | The lifecycle: pending, firing, resolved and repeat, with missing data keeping state, unit-tested on fake data |
 | 1.10b2b2 | Acknowledge, silence, inhibition and grouping, unit-tested on fake data |
-| 1.10b3 | History and `alert_events` in PostgreSQL (migration, downsampling, bounded retention) |
+| 1.10b3a | Alert history: migration 4, `alert_events`, open alerts restored after a restart, a bounded queue while PostgreSQL is down |
+| 1.10b3b | Samples and one-minute summaries, with bounded retention in batches, measured |
 | 1.10b4 | Email to a local mail catcher in tests, CLI and JSON API, systemd watchdog, `status.sh` check, end-to-end: a silent device gives one email, then a resolved email |
 
 ## Notes from Step 1.10b2a
@@ -146,6 +147,19 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   who, when and why. Operators get the commands in 1.10b4.
 - **Grouping is per poll:** one message per alert name, kind and receiver groups. A wait that would gather
   subjects across polls is not built. Add it only if the pilot shows a need.
+
+## Notes from Step 1.10b3a
+
+- **Migration 4** creates the schema `isp_monitor` and the group role `monitor_writer`, which may only insert
+  events and manage open alerts. `catalog_auditor` reads both tables.
+- **`alert_events` is append-only**, by trigger, even for the owner. It keeps the actor and note of every
+  acknowledge and silence.
+- **`open_alerts`** lets a restarted monitor take its alerts back before its first poll, so nothing is
+  announced twice.
+- **The database is never in the way.** Calls are bounded: 2 s to connect and 5 s per statement. While the
+  database is unreachable, events wait in a queue of at most 10,000. The oldest are dropped and counted, and
+  the connection is retried every 10 s.
+- **Login:** the monitor logs in with its own role, on the loopback catalog connection.
 
 ## Rollback
 

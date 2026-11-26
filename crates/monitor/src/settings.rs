@@ -21,6 +21,21 @@ struct Doc {
     monitor: Option<MonitorDoc>,
     kafka: Option<Kafka>,
     monitoring: Option<Monitoring>,
+    catalog: Option<CatalogDoc>,
+}
+
+#[derive(Deserialize)]
+struct CatalogDoc {
+    host: String,
+    port: u16,
+    database: String,
+    sslmode: String,
+}
+
+#[derive(Deserialize)]
+struct HistoryDoc {
+    user: String,
+    password_file: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +66,22 @@ struct MonitorDoc {
     max_scrape_bytes: usize,
     max_series: usize,
     disk_paths: Vec<PathBuf>,
+    history: Option<HistoryDoc>,
+}
+
+/// Where alert history is kept: the catalog database, with the monitor's own login (ADR 0022 decision 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySettings {
+    /// Database host, loopback only.
+    pub host: String,
+    /// Database port.
+    pub port: u16,
+    /// Database name.
+    pub database: String,
+    /// Login role, a member of `monitor_writer`.
+    pub user: String,
+    /// File holding the password.
+    pub password_file: PathBuf,
 }
 
 /// One service to poll.
@@ -81,6 +112,8 @@ pub struct MonitorSettings {
     pub disk_paths: Vec<PathBuf>,
     /// Receiver groups in `monitoring.notify_groups`.
     pub notify_groups: BTreeSet<String>,
+    /// Alert history, if `monitor.history` is set.
+    pub history: Option<HistorySettings>,
     /// Services to poll.
     pub targets: Vec<Target>,
 }
@@ -161,7 +194,35 @@ impl MonitorSettings {
                 "no service to monitor: configure forward, worker or writer_service".to_owned(),
             ));
         }
+        let history = match (m.history, doc.catalog) {
+            (None, _) => None,
+            (Some(_), None) => {
+                return Err(MonitorError::Config(
+                    "monitor.history needs the catalog section".to_owned(),
+                ));
+            }
+            (Some(h), Some(c)) => {
+                let local = c.host == "localhost"
+                    || c.host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                if !local || c.sslmode != "disable" {
+                    return Err(MonitorError::Config(
+                        "monitor.history needs a loopback catalog with sslmode disable; TLS is not built yet"
+                            .to_owned(),
+                    ));
+                }
+                Some(HistorySettings {
+                    host: c.host,
+                    port: c.port,
+                    database: c.database,
+                    user: h.user,
+                    password_file: h.password_file,
+                })
+            }
+        };
         Ok(Self {
+            history,
             listen: loopback(&m.listen, "monitor.listen")?,
             poll,
             timeout,
@@ -236,6 +297,20 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
             ]
         );
         assert_eq!(settings.notify_groups, BTreeSet::from(["noc".to_owned()]));
+        assert_eq!(settings.history, None);
+        let catalog =
+            "catalog: {host: 127.0.0.1, port: 5432, database: isp_log_catalog, sslmode: disable}\n";
+        let history = ", history: {user: isp_log_monitor, password_file: /run/monitor-password}";
+        let with_history = format!("{}{catalog}", with_monitor(history));
+        let settings = MonitorSettings::parse(&with_history).expect("history");
+        let h = settings.history.expect("history settings");
+        assert_eq!((h.user.as_str(), h.port), ("isp_log_monitor", 5432));
+        // No catalog section, or a remote one without TLS: refused.
+        assert!(MonitorSettings::parse(&with_monitor(history)).is_err());
+        assert!(
+            MonitorSettings::parse(&with_history.replace("127.0.0.1, port", "db.invalid, port"))
+                .is_err()
+        );
         assert_eq!(settings.poll, Duration::from_secs(15));
     }
 

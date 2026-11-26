@@ -329,6 +329,7 @@ mod tests {
             max_series: 1000,
             disk_paths: vec![PathBuf::from("/"), PathBuf::from("/no/such/mount")],
             notify_groups: std::collections::BTreeSet::new(),
+            history: None,
             targets,
         }
     }

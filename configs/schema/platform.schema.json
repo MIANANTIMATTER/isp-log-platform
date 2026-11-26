@@ -733,6 +733,24 @@
             "type": "string",
             "pattern": "^/[A-Za-z0-9._/-]{0,255}$"
           }
+        },
+        "history": {
+          "description": "Alert history in the catalog database, with the monitor's own login (ADR 0022).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "user",
+            "password_file"
+          ],
+          "properties": {
+            "user": {
+              "type": "string",
+              "pattern": "^[a-z_][a-z0-9_]{0,62}$"
+            },
+            "password_file": {
+              "$ref": "#/definitions/abs_path"
+            }
+          }
         }
       }
     },

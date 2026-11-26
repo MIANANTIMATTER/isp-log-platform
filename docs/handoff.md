@@ -1,7 +1,7 @@
-# Handoff: end of Phase 1, Step 1.10b2b2
+# Handoff: end of Phase 1, Step 1.10b3a
 
-**State on 2026-11-26.** Steps 1.9, 1.10a, 1.10b1, 1.10b2a, 1.10b2b1 and 1.10b2b2 are finished. Step 1.10b3
-waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
+**State on 2026-11-26.** Steps 1.9, 1.10a, 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2 and 1.10b3a are finished. Step
+1.10b3b waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
 (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
 1.10b4 (ADR 0022).
 
@@ -30,11 +30,11 @@ waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
-## Next: Step 1.10b3
+## Next: Step 1.10b3b
 
-History in PostgreSQL: samples, one-minute summaries and `alert_events` (every transition, with who and why
-for acknowledge and silence), with bounded retention. The whole alert lifecycle is in place and unit-tested
-(ADR 0022, [metrics reference](runbooks/metrics.md)). Then 1.10b4 (email, CLI and JSON API). There is no
+Samples every 15 s kept 48 hours, and one-minute summaries kept 30 days, in `isp_monitor`, with retention in
+bounded batches and the volume measured. Alert history (migration 4, `alert_events`, open alerts restored
+after a restart) is in place (ADR 0022, [metrics reference](runbooks/metrics.md)). Then 1.10b4 (email, CLI and JSON API). There is no
 Prometheus, Alertmanager or Grafana (owner decision, 2026-11-25). Then 1.10c (quarantine store), 1.10d
 (throughput) and 1.10e (range reconciliation, full-size suite). The scope is in `docs/spec/PHASE1_PROMPT.md`.
 

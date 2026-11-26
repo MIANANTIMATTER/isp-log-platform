@@ -1284,6 +1284,7 @@ dependencies = [
  "inventory",
  "jsonschema",
  "kafka-io",
+ "postgres",
  "rustix",
  "serde",
  "serde_json",
