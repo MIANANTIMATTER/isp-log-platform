@@ -109,7 +109,9 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 | 1.10b3a | Alert history: migration 4, `alert_events`, open alerts restored after a restart, a bounded queue while PostgreSQL is down |
 | 1.10b3b1 | Samples (migration 5), with bounded retention in batches, measured |
 | 1.10b3b2 | One-minute summaries kept 30 days, with bounded retention |
-| 1.10b4 | Email to a local mail catcher in tests, CLI and JSON API, systemd watchdog, `status.sh` check, end-to-end: a silent device gives one email, then a resolved email |
+| 1.10b4a | Email over SMTP to a relay on loopback, retried and reported on `/ready`; end to end with a mail catcher: a silent device gives one email, then a resolved email |
+| 1.10b4b | CLI and loopback JSON API, acknowledge and silence over a Unix socket, the controlled rules reload |
+| 1.10b4c | systemd unit with watchdog, "monitor restarted" email, `status.sh` check |
 
 ## Notes from Step 1.10b2a
 
@@ -182,6 +184,21 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 - **Volume is capped by `max_summary_series`** (2,000 a minute). Closed minutes wait for the database in a
   queue of at most 60. Rows older than `summary_keep_days` (30) are removed in batches of at most 20,000.
 - **Measured:** `docs/measurements/2026-11-26-monitor-samples.md`.
+
+## Notes from Step 1.10b4a
+
+- **Plain SMTP to a relay on loopback only**, as decision 10 allows. The log server's own mail relay sends on
+  to the ISP's mail server. TLS to a remote server needs a TLS library. It waits for the owner's SMTP details
+  (D-26), and the dependency will be shown to the owner before it is added.
+- **No new dependency:** the SMTP client is small and our own. Each step has a timeout.
+- **The tests use a mail catcher of a few lines in the test harness, not a Mailpit image.** No image is
+  pulled.
+- **One email per grouped message**, to every address of its groups, each address once. The subject is
+  `[CRITICAL]`, `[WARNING]` or `[RESOLVED]`, then the alert, then the one subject's summary or the number of
+  subjects. The body lists every subject, with the time in UTC and in `monitor.email.timezone`. Header text
+  cannot hold a line break, and addresses may hold only plain characters.
+- **Bounded:** at most 1,000 emails wait, and the oldest are dropped and counted. At most 20 are sent per poll.
+  A failed send waits 30 s. After 3 failures in a row, `/ready` says email is failing.
 
 ## Rollback
 

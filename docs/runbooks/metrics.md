@@ -178,6 +178,28 @@ Each rule and subject is one alert.
 | `isp_monitor_alert_events_total{kind}` | Transitions so far: `fired`, `repeated`, `resolved`, `acknowledged`, `silenced` |
 | `isp_monitor_messages_total` | Grouped messages that were due. Email sends them from Step 1.10b4 |
 
+### Alert email (Step 1.10b4a)
+
+`monitor.email` in `platform.yaml` turns email on. The recipients are `monitoring.notify_groups`.
+
+- **Relay:** `isp-monitor` sends plain SMTP to a relay on loopback, `monitor.email.smtp`. That is usually the
+  server's own mail relay, which sends on to the ISP's mail server. TLS to a remote server waits for the owner's
+  SMTP details (D-26).
+- **One email per grouped message**, to every address of its groups, for example
+  `[CRITICAL] DeviceSilent — dev-r36: EXAMPLE-SITEC-R36 (192.0.2.36): no logs for 7 min, threshold 5 min`, or
+  `[RESOLVED] DeviceSilent — 10 subjects`.
+- **The body** lists every subject, with the time in UTC and in `monitor.email.timezone`. Messages hold router
+  names, device ids and addresses only.
+- **Limits:** at most 1,000 emails wait, and the oldest are dropped and counted. At most 20 are sent per poll.
+  After a failed send, the next try waits 30 s.
+- **Failure is visible:** after 3 failed sends in a row, `isp-monitor`'s `/ready` answers 503 with the reason.
+
+| Metric | Meaning |
+|---|---|
+| `isp_monitor_email_sent_total`, `isp_monitor_email_failures_total` | Emails sent, and failed attempts |
+| `isp_monitor_email_failures_in_a_row` | Failed attempts since the last success. 3 or more makes `/ready` 503 |
+| `isp_monitor_email_waiting`, `isp_monitor_email_dropped_total` | Emails waiting, and dropped because the queue was full |
+
 ### Alert history (Step 1.10b3a)
 
 Catalog migration 4 adds the schema `isp_monitor` and the group role `monitor_writer`. `isp-monitor` logs in

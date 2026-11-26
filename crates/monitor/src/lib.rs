@@ -7,7 +7,9 @@
 //! - **Alert lifecycle (1.10b2b):** pending, firing, resolved, repeat, acknowledge, silence, inhibition and
 //!   grouping.
 //! - **Alert history (1.10b3a):** every transition and the open alerts in PostgreSQL.
-//! - **Later:** samples and summaries (1.10b3b), and email, CLI and JSON API (1.10b4).
+//! - **Samples and summaries (1.10b3b).**
+//! - **Email (1.10b4a):** grouped messages over SMTP to a relay on loopback.
+//! - **Later:** CLI and JSON API (1.10b4b), systemd watchdog (1.10b4c).
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,6 +17,7 @@ pub mod alerts;
 pub mod checks;
 pub mod collector;
 pub mod history;
+pub mod mail;
 pub mod parse;
 pub mod rules;
 pub mod scrape;

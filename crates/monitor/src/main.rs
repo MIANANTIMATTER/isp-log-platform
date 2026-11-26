@@ -12,6 +12,7 @@ use monitor::alerts::{Event, Lifecycle, Message, group};
 use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
 use monitor::history::{History, MAX_BACKLOG};
+use monitor::mail::{Mailer, compose};
 use monitor::rules::RulesFile;
 use monitor::settings::MonitorSettings;
 
@@ -204,6 +205,8 @@ fn run(
             ready: Box::new(move || ready.readiness(ready_limit)),
         },
     )?;
+    let recipients = settings.recipients.clone();
+    let mut mailer = settings.email.clone().map(Mailer::new);
     let mut collector = Collector::new(settings);
     // Take back the alerts that were open before a restart, before the first poll can announce them again.
     if let Some(rules) = rules.as_mut()
@@ -220,7 +223,16 @@ fn run(
             let outcomes = rules.evaluate(&collector, now);
             let events = rules.lifecycle.update(now, &outcomes);
             log_events(&events);
-            log_messages(&group(&events));
+            let messages = group(&events);
+            log_messages(&messages);
+            if let Some(mailer) = mailer.as_mut() {
+                let timezone = mailer.timezone().to_owned();
+                mailer.enqueue(
+                    messages
+                        .iter()
+                        .filter_map(|m| compose(m, &recipients, now, &timezone)),
+                );
+            }
             text.push_str(&checks::render(&outcomes));
             text.push_str(&rules.lifecycle.render(&rules.ids, now));
             if let Some(history) = rules.history.as_mut() {
@@ -230,7 +242,19 @@ fn run(
                 text.push_str(&history.render());
             }
         }
-        status.set_ready();
+        // Email goes out even without rules: nothing is queued then, and nothing is sent.
+        let not_ready = mailer.as_mut().and_then(|mailer| {
+            mailer.work();
+            text.push_str(&mailer.render());
+            mailer.not_ready()
+        });
+        match not_ready {
+            Some(reason) => {
+                status.beat();
+                status.set_not_ready(&reason);
+            }
+            None => status.set_ready(),
+        }
         *rendered.lock().unwrap_or_else(PoisonError::into_inner) = text;
         while started.elapsed() < poll && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));

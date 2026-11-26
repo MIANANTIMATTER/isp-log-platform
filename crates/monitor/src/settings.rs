@@ -49,7 +49,15 @@ struct Kafka {
 
 #[derive(Deserialize)]
 struct Monitoring {
-    notify_groups: BTreeMap<String, serde_yaml_ng::Value>,
+    notify_groups: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct EmailDoc {
+    smtp: String,
+    from: String,
+    timeout_ms: u64,
+    timezone: String,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +79,21 @@ struct MonitorDoc {
     max_series: usize,
     disk_paths: Vec<PathBuf>,
     history: Option<HistoryDoc>,
+    email: Option<EmailDoc>,
+}
+
+/// Alert email (ADR 0022 decision 10). Plain SMTP to a relay on loopback only, until the owner's SMTP details
+/// (D-26) and TLS arrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailSettings {
+    /// The relay, on loopback.
+    pub smtp: SocketAddr,
+    /// Sender address.
+    pub from: String,
+    /// Longest wait for one SMTP step.
+    pub timeout: Duration,
+    /// Local time zone for message times, besides UTC.
+    pub timezone: String,
 }
 
 /// Where alert history is kept: the catalog database, with the monitor's own login (ADR 0022 decision 6).
@@ -126,8 +149,26 @@ pub struct MonitorSettings {
     pub notify_groups: BTreeSet<String>,
     /// Alert history, if `monitor.history` is set.
     pub history: Option<HistorySettings>,
+    /// Alert email, if `monitor.email` is set.
+    pub email: Option<EmailSettings>,
+    /// Addresses of each receiver group.
+    pub recipients: BTreeMap<String, Vec<String>>,
     /// Services to poll.
     pub targets: Vec<Target>,
+}
+
+/// An address with no characters that could change an SMTP command or a mail header.
+fn address_is_plain(address: &str) -> bool {
+    let mut parts = address.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
+    address.len() <= 254
+        && !local.is_empty()
+        && !domain.is_empty()
+        && local.chars().all(allowed)
+        && domain.chars().all(allowed)
 }
 
 fn loopback(text: &str, what: &str) -> Result<SocketAddr, MonitorError> {
@@ -237,7 +278,47 @@ impl MonitorSettings {
                 })
             }
         };
+        let email = match m.email {
+            None => None,
+            Some(e) => {
+                if !address_is_plain(&e.from) {
+                    return Err(MonitorError::Config(
+                        "monitor.email.from is not a plain address".to_owned(),
+                    ));
+                }
+                if jiff::tz::TimeZone::get(&e.timezone).is_err() {
+                    return Err(MonitorError::Config(format!(
+                        "monitor.email.timezone {} is unknown",
+                        e.timezone
+                    )));
+                }
+                let timeout = Duration::from_millis(e.timeout_ms);
+                if timeout.is_zero() || timeout > Duration::from_secs(60) {
+                    return Err(MonitorError::Config(
+                        "monitor.email.timeout_ms must be 1 to 60000".to_owned(),
+                    ));
+                }
+                Some(EmailSettings {
+                    smtp: loopback(&e.smtp, "monitor.email.smtp")?,
+                    from: e.from,
+                    timeout,
+                    timezone: e.timezone,
+                })
+            }
+        };
+        let recipients: BTreeMap<String, Vec<String>> = doc
+            .monitoring
+            .as_ref()
+            .map(|m| m.notify_groups.clone())
+            .unwrap_or_default();
+        if let Some(bad) = recipients.values().flatten().find(|a| !address_is_plain(a)) {
+            return Err(MonitorError::Config(format!(
+                "monitoring.notify_groups holds an address that is not plain: {bad}"
+            )));
+        }
         Ok(Self {
+            email,
+            recipients,
             history,
             listen: loopback(&m.listen, "monitor.listen")?,
             poll,
@@ -247,7 +328,8 @@ impl MonitorSettings {
             disk_paths: m.disk_paths,
             notify_groups: doc
                 .monitoring
-                .map(|m| m.notify_groups.into_keys().collect())
+                .as_ref()
+                .map(|m| m.notify_groups.keys().cloned().collect())
                 .unwrap_or_default(),
             targets,
         })
@@ -323,6 +405,24 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
         assert_eq!((h.user.as_str(), h.port), ("isp_log_monitor", 5432));
         assert_eq!((h.sample_keep_hours, h.max_sample_series), (48, 5000));
         assert_eq!((h.summary_keep_days, h.max_summary_series), (30, 2000));
+        let email = ", email: {smtp: '127.0.0.1:2525', from: monitor@isp.example, timeout_ms: 5000, \
+                     timezone: Asia/Karachi}";
+        let settings = MonitorSettings::parse(&with_monitor(email)).expect("email");
+        assert_eq!(settings.email.expect("email").smtp.port(), 2525);
+        assert_eq!(settings.recipients["noc"], ["noc@isp.example"]);
+        for bad in [
+            email.replace("127.0.0.1:2525", "192.0.2.1:25"),
+            email.replace("monitor@isp.example", "a>b@isp.example"),
+            email.replace("Asia/Karachi", "Mars/Olympus"),
+            email.replace("5000", "0"),
+        ] {
+            assert!(
+                MonitorSettings::parse(&with_monitor(&bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let injected = with_monitor(email).replace("[noc@isp.example]", "['noc@isp.example>,x@y']");
+        assert!(MonitorSettings::parse(&injected).is_err());
         // No catalog section, or a remote one without TLS: refused.
         assert!(MonitorSettings::parse(&with_monitor(history)).is_err());
         assert!(

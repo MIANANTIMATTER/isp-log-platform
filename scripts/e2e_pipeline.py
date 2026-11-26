@@ -107,6 +107,64 @@ def diagnose():
     return out
 
 
+# A tiny SMTP catcher for the monitor's email (Step 1.10b4a). It keeps each message as a file. No mail leaves
+# the container.
+SMTP_CATCHER = r'''
+import os, socket, sys, threading
+out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", 2525))
+server.listen(16)
+lock, count = threading.Lock(), [0]
+def serve(conn):
+    reader, writer = conn.makefile("rb"), conn.makefile("wb")
+    def say(text):
+        writer.write(text.encode() + b"\r\n")
+        writer.flush()
+    say("220 catcher")
+    data, rcpt = None, []
+    while True:
+        line = reader.readline(65536)
+        if not line:
+            break
+        if data is not None:
+            if line == b".\r\n":
+                with lock:
+                    count[0] += 1
+                    name = os.path.join(out, "%05d.eml" % count[0])
+                with open(name + ".tmp", "wb") as f:
+                    f.write(b"X-Rcpt: " + ",".join(rcpt).encode() + b"\r\n" + b"".join(data))
+                os.rename(name + ".tmp", name)
+                data, rcpt = None, []
+                say("250 queued")
+            else:
+                data.append(line)
+            continue
+        command = line.decode("latin-1").strip()
+        if command.upper().startswith("EHLO"):
+            say("250-catcher")
+            say("250 8BITMIME")
+        elif command.upper().startswith("RCPT TO:"):
+            rcpt.append(command[8:])
+            say("250 ok")
+        elif command.upper() == "DATA":
+            data = []
+            say("354 go on")
+        elif command.upper() == "QUIT":
+            say("221 bye")
+            break
+        else:
+            say("250 ok")
+    conn.close()
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+'''
+MAIL_DIR = f"{LOG_DIR}/mail"
+
+
 def write_configs(workspace, changes=()):
     base = (workspace.cfg / "platform.yaml").read_text()
     for old, new in (("checkpoint_seconds: 60", "checkpoint_seconds: 3"),
@@ -118,6 +176,7 @@ def write_configs(workspace, changes=()):
                      ("max_buffered_bytes: 1073741824", "max_buffered_bytes: 268435456"),
                      ("poll_seconds: 15", "poll_seconds: 2"),
                      ("scrape_timeout_ms: 2000", "scrape_timeout_ms: 1000"),
+                     ("smtp: 127.0.0.1:25 ", "smtp: 127.0.0.1:2525 "),
                      *changes):
         if old not in base:
             raise e.Failure(f"platform example no longer contains {old}")
@@ -129,6 +188,11 @@ def write_configs(workspace, changes=()):
         "instance_id: worker-2", "instance_id: worker-replay", 1).replace(
         "seed_records_per_partition: 200000", "seed_records_per_partition: 0", 1)
     # Short waits, so that a scenario sees PipelineDown fire and resolve (Step 1.10b2b1).
+    (workspace.cfg / "smtp_catcher.py").write_text(SMTP_CATCHER)
+    # The monitor's own copy of the inventory, with a 1-minute silence threshold for the device-silent test.
+    inventory = (workspace.cfg / "devices.yaml").read_text()
+    (workspace.cfg / "devices-monitor.yaml").write_text(
+        inventory.replace("silence_alert_minutes: 5", "silence_alert_minutes: 1"))
     rules = (e.ROOT / "configs/alert-rules.example.yaml").read_text()
     for old, new in (("resolve_after_seconds: 60", "resolve_after_seconds: 6"),
                      ("condition: {for_seconds: 60}", "condition: {for_seconds: 4}")):
@@ -210,9 +274,32 @@ class Pipeline:
         for shard in range(SHARDS):
             self.spawn(f"writer{shard}", f"/isp/isp-segment-writer run --config {CONFIG} --shard {shard}")
 
-    def start_monitor(self):
+    def start_monitor(self, inventory="/cfg/devices.yaml"):
+        self.spawn("smtp", f"python3 -I /cfg/smtp_catcher.py {MAIL_DIR}")
         self.spawn("monitor", f"/isp/isp-monitor run --config {CONFIG} --rules /cfg/alert-rules.yaml "
-                              "--inventory /cfg/devices.yaml")
+                              f"--inventory {inventory}")
+
+    def mails(self):
+        """Every email the catcher received: recipients, decoded subject and body (Step 1.10b4a)."""
+        script = ("import email, email.header, glob, json\n"
+                  "out = []\n"
+                  f"for name in sorted(glob.glob('{MAIL_DIR}/*.eml')):\n"
+                  "    m = email.message_from_bytes(open(name, 'rb').read())\n"
+                  "    subject = str(email.header.make_header(email.header.decode_header(m['Subject'])))\n"
+                  "    body = m.get_payload(decode=True).decode('utf-8', 'replace')\n"
+                  "    out.append({'to': m['X-Rcpt'], 'subject': subject, 'body': body})\n"
+                  "print(json.dumps(out))\n")
+        code, text = e.execute(self.collector, ["python3", "-I", "-c", script], check=False)
+        return json.loads(text) if code == 0 and text.strip() else []
+
+    def wait_mail(self, test, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = [m for m in self.mails() if test(m)]
+            if found:
+                return found
+            time.sleep(2)
+        return []
 
     def start_services(self):
         self.start_worker()
@@ -737,6 +824,40 @@ def scenario_clean(workspace, lines):
                     **p.column_costs(), **summary(report, verify))
 
 
+def scenario_device_silent(workspace, _lines):
+    """Step 1.10b4a: devices that stop sending give one grouped DeviceSilent email, and one resolved email when
+    they send again. The monitor's copy of the inventory sets a 1-minute threshold."""
+    p = Pipeline(workspace)
+    p.start_worker()
+    p.start_writers()
+    p.start_monitor(inventory="/cfg/devices-monitor.yaml")
+    p.stack.synth(2000, repeat_percent=0)
+    p.stack.send()
+    started = time.time()
+    fired = p.wait_mail(lambda m: m["subject"].startswith("[") and "DeviceSilent" in m["subject"]
+                        and "RESOLVED" not in m["subject"], timeout=180)
+    silent_after = round(time.time() - started)
+    devices = [line for line in (fired[0]["body"].splitlines() if fired else []) if line.startswith("- dev-")]
+    p.stack.synth(2000, repeat_percent=0, seed=2)
+    p.stack.send()
+    resolved = p.wait_mail(lambda m: m["subject"].startswith("[RESOLVED] DeviceSilent"), timeout=120)
+    time.sleep(6)
+    mails = p.mails()
+    device_mails = [m for m in mails if "DeviceSilent" in m["subject"]]
+    firing = [m for m in device_mails if "RESOLVED" not in m["subject"]]
+    resolved_devices = sum(len([l for l in m["body"].splitlines() if l.startswith("- dev-")])
+                           for m in device_mails if "RESOLVED" in m["subject"])
+    recipients_ok = all("noc@isp.example" in (m["to"] or "") for m in device_mails)
+    passed = len(firing) == 1 and len(devices) >= 2 and resolved and resolved_devices == len(devices) \
+        and recipients_ok
+    return e.result("device silent: one email, then resolved", passed,
+                    silent_email_after_seconds=silent_after, devices_in_one_email=len(devices),
+                    firing_emails=len(firing), resolved_devices=resolved_devices, recipients_ok=recipients_ok,
+                    subjects=[m["subject"] for m in device_mails][:6],
+                    emails_in_total=len(mails), email_sent=gauge_sum(p.http(MONITOR_PORT, "/metrics")[1],
+                                                                     "isp_monitor_email_sent_total"))
+
+
 def scenario_identical(workspace, lines):
     """The same file twice: identical lines have different ids, so all of them stay."""
     p = Pipeline(workspace)
@@ -969,6 +1090,7 @@ def main():
     lines = args.lines
     runners = {
         "clean": lambda w: scenario_clean(w, lines),
+        "device-silent": lambda w: scenario_device_silent(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),

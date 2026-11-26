@@ -734,6 +734,37 @@
             "pattern": "^/[A-Za-z0-9._/-]{0,255}$"
           }
         },
+        "email": {
+          "description": "Alert email over plain SMTP to a relay on loopback (ADR 0022). TLS to a remote server waits for D-26.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "smtp",
+            "from",
+            "timeout_ms",
+            "timezone"
+          ],
+          "properties": {
+            "smtp": {
+              "type": "string",
+              "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+            },
+            "from": {
+              "type": "string",
+              "maxLength": 254,
+              "pattern": "^[A-Za-z0-9._+-]+@[A-Za-z0-9._+-]+$"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 60000
+            },
+            "timezone": {
+              "type": "string",
+              "pattern": "^[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}$"
+            }
+          }
+        },
         "history": {
           "description": "Alert history in the catalog database, with the monitor's own login (ADR 0022).",
           "type": "object",
