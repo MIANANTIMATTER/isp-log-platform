@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 6));
+    assert_eq!((again.applied, again.version), (0, 7));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (6, 6));
+    assert_eq!((report.applied, report.version), (7, 7));
 }
 
 #[test]
@@ -399,6 +399,40 @@ fn monitor_history_is_append_only_and_its_role_sees_nothing_else() {
         )
         .expect_err("a summary of no samples");
     assert_eq!(bad.code().expect("database error").code(), "23514");
+
+    // Migration 7: the audit of rules reloads, append-only.
+    monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.rules_reloads (occurred_at, actor, result, rules_sha256, rules,
+                 alerts_kept, alerts_dropped)
+             VALUES (now(), 'noc1 (uid 1001)', 'applied', repeat('a', 64), 11, 2, 0);
+             INSERT INTO isp_monitor.rules_reloads (occurred_at, actor, result, error)
+             VALUES (now(), 'SIGHUP', 'refused', 'alert rules: unknown check');",
+        )
+        .expect("the monitor records reloads");
+    let reloads: i64 = auditor
+        .query_one("SELECT count(*) FROM isp_monitor.rules_reloads", &[])
+        .expect("auditor reads reloads")
+        .get(0);
+    assert_eq!(reloads, 2);
+    for sql in [
+        "UPDATE isp_monitor.rules_reloads SET result = 'applied'",
+        "DELETE FROM isp_monitor.rules_reloads",
+        "SELECT * FROM isp_monitor.rules_reloads",
+    ] {
+        denied(&mut monitor, sql);
+    }
+    assert!(
+        admin
+            .batch_execute("DELETE FROM isp_monitor.rules_reloads")
+            .is_err()
+    );
+    let unexplained = monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.rules_reloads (occurred_at, actor, result) VALUES (now(), 'x', 'refused')",
+        )
+        .expect_err("a refusal without its reason");
+    assert_eq!(unexplained.code().expect("database error").code(), "23514");
 }
 
 #[test]
@@ -856,7 +890,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=6 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=7 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

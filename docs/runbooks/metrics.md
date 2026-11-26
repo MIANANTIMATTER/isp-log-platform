@@ -189,9 +189,17 @@ curl -s http://127.0.0.1:9620/api/alerts                         # the same list
 - **Reading is open on loopback:** `GET /api/alerts`, and `isp-monitor alerts`, which goes through the socket.
 - **Alerts survive a restart** once history is set up (below). Without `monitor.history`, a restart starts
   every alert again from pending.
-- **The rules file is read once, at start.** A change applies at the next restart. A restart with an invalid
-  file fails, and the old rules do not stay. SIGHUP ends the process. A controlled reload is planned with the
-  CLI (Step 1.10b4).
+- **Reloading the rules** (Step 1.10b4b2): `isp-monitor reload --config <platform.yaml>`, or SIGHUP, which is
+  systemd's reload. Both read the rules file and the monitor's inventory copy again.
+  - **Checked first:** a bad file is refused and the running rules stay. The command exits 1 with the reason.
+  - **Open alerts carry over** for rules that stay, so nothing is announced twice. Alerts of removed rules are
+    dropped without a message.
+  - **Counting continues:** an unchanged rule keeps its counting windows.
+  - **Device thresholds** from the inventory apply at once, with no restart of ingestion.
+  - **Audited:** every reload, applied or refused, goes to the log and to `isp_monitor.rules_reloads`, with who,
+    the file's SHA-256 and the counts.
+  - **Metrics:** `isp_monitor_rules_reloads_total{result}`, and `isp_monitor_rules_info{sha256}` for the running
+    file.
 
 | Metric | Meaning |
 |---|---|
@@ -243,6 +251,7 @@ loopback, because TLS is not built yet.
 | `isp_monitor.open_alerts` | The alerts open now | Replaced after each poll that changed them |
 | `isp_monitor.series` | One row per series: service, metric name and labels | Kept |
 | `isp_monitor.samples` | Each poll's fresh readings: series, time, value (migration 5) | `sample_keep_hours` (48). Older rows are removed after each poll, at most 20,000 at a time |
+| `isp_monitor.rules_reloads` | Every rules reload: when, who, applied or refused, SHA-256, counts, error (migration 7) | No automatic removal. Append-only |
 | `isp_monitor.minute_summaries` | Minimum, maximum, last value and number of samples per series and minute (migration 6) | `summary_keep_days` (30), removed in the same bounded batches |
 
 - **`monitor_writer`** may only insert events and manage open alerts. It cannot read the catalog.

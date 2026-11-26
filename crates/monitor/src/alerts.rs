@@ -468,6 +468,20 @@ impl Lifecycle {
         Ok(event)
     }
 
+    /// Switches to a new rules file. Open alerts of rules that still exist carry over, as after a restart, so
+    /// nothing is announced twice. Alerts of removed rules are dropped without a message. Returns how many
+    /// alerts were kept and dropped.
+    pub fn replace(&mut self, file: &RulesFile, now_ms: i64) -> (usize, usize) {
+        let open: Vec<Alert> = std::mem::take(&mut self.alerts).into_values().collect();
+        let total = open.len();
+        let fresh = Self::new(file);
+        self.rules = fresh.rules;
+        self.resolve_after_ms = fresh.resolve_after_ms;
+        self.repeat_ms = fresh.repeat_ms;
+        let kept = self.restore(open, now_ms);
+        (kept, total - kept)
+    }
+
     /// Takes back the open alerts stored before a restart, so they are neither forgotten nor announced
     /// again. Alerts of rules that no longer exist are left out. An alert already open again keeps its new
     /// summary but takes the stored start, announcement, acknowledgement and silence. Returns how many were
@@ -974,6 +988,39 @@ mod tests {
         after.update(START + 2 * MINUTE, &outcome(&[], false));
         let resolved = after.update(START + 4 * MINUTE, &outcome(&[], false));
         assert_eq!(kinds(&resolved), pairs(&[("resolved", "isp-forward")]));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_alerts_of_rules_that_stay_and_drops_the_rest() {
+        let mut life = lifecycle(0);
+        life.update(
+            START,
+            &[
+                pipeline(&["isp-forward"], false),
+                devices(vec![finding("dev-1", Level::Warning, &["noc"])]),
+            ],
+        );
+        let only_pipeline = RulesFile::parse(
+            "version: 1\ndefaults: {repeat_hours: 4, resolve_after_seconds: 60}\nrules:\n  - {id: pipeline_down, \
+             check: service_not_ready, where: {service: [isp-forward]}, severity: critical, notify: [noc]}\n",
+            &["noc".to_owned()].into(),
+        )
+        .expect("rules");
+        assert_eq!(life.replace(&only_pipeline, START + MINUTE), (1, 1));
+        // The kept alert is not announced again.
+        assert!(
+            life.update(
+                START + MINUTE + SECOND,
+                &[pipeline(&["isp-forward"], false)]
+            )
+            .is_empty()
+        );
+        assert_eq!(life.alerts().count(), 1);
+        // The counters survive the switch.
+        assert!(
+            life.render(&["pipeline_down".to_owned()], START)
+                .contains("kind=\"fired\"} 2")
+        );
     }
 
     #[test]

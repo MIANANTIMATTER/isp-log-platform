@@ -708,6 +708,29 @@ impl Evaluator {
         }
     }
 
+    /// Switches to a new rules file. A rule that is exactly as before keeps its windows and memory, so a
+    /// reload neither forgets nor restarts its counting. Returns how many rules kept their state.
+    pub fn replace(&mut self, file: RulesFile) -> usize {
+        let mut old: Vec<(Rule, RuleState)> = std::mem::take(&mut self.rules)
+            .into_iter()
+            .zip(std::mem::take(&mut self.states))
+            .collect();
+        let mut kept = 0;
+        self.states = file
+            .rules
+            .iter()
+            .map(|rule| match old.iter().position(|(r, _)| r == rule) {
+                Some(index) => {
+                    kept += 1;
+                    old.swap_remove(index).1
+                }
+                None => RuleState::default(),
+            })
+            .collect();
+        self.rules = file.rules;
+        kept
+    }
+
     /// The rules, in file order.
     #[must_use]
     pub fn rules(&self) -> &[Rule] {
@@ -1302,6 +1325,43 @@ mod tests {
         );
         fake.answer(WORKER, START + 8 * MINUTE, unknown(20.0));
         assert!(fake.subjects(START + 8 * MINUTE).is_empty());
+    }
+
+    #[test]
+    fn a_reload_keeps_the_windows_of_unchanged_rules_only() {
+        let rule = "  - {id: unknown_sender_seen, check: unknown_sender, condition: {above: 0, window_seconds: 300}, severity: warning, notify: [noc]}\n";
+        let mut fake = Fake::new(rule);
+        let untracked = |v| sample("isp_forward_untracked_source_lines_total", &[], v);
+        fake.answer(FORWARD, START, vec![untracked(0.0)]);
+        fake.evaluate(START);
+        fake.answer(FORWARD, START + MINUTE, vec![untracked(7.0)]);
+        assert_eq!(
+            fake.subjects(START + MINUTE),
+            ["senders beyond the tracking limit"]
+        );
+        let groups: BTreeSet<String> = ["noc".to_owned()].into();
+        let same = RulesFile::parse(&format!("version: 1\nrules:\n{rule}"), &groups).expect("same");
+        assert_eq!(fake.evaluator.replace(same), 1);
+        // The window still holds the 7 lines seen before the reload.
+        fake.answer(FORWARD, START + 2 * MINUTE, vec![untracked(7.0)]);
+        assert_eq!(
+            fake.subjects(START + 2 * MINUTE),
+            ["senders beyond the tracking limit"]
+        );
+        let changed = RulesFile::parse(
+            &format!(
+                "version: 1\nrules:\n{}",
+                rule.replace("above: 0", "above: 3")
+            ),
+            &groups,
+        )
+        .expect("changed");
+        assert_eq!(fake.evaluator.replace(changed), 0);
+        fake.answer(FORWARD, START + 3 * MINUTE, vec![untracked(7.0)]);
+        assert!(
+            fake.subjects(START + 3 * MINUTE).is_empty(),
+            "a changed rule counts afresh"
+        );
     }
 
     #[test]

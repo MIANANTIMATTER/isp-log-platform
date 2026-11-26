@@ -1,5 +1,6 @@
 //! `isp-monitor`: the platform's own monitoring (ADR 0022).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,11 @@ use monitor::alerts::{Event, Lifecycle, Message, group};
 use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
 use monitor::control::{self, Command};
-use monitor::history::{History, MAX_BACKLOG};
+use monitor::history::{History, MAX_BACKLOG, Reload};
 use monitor::mail::{Mailer, compose};
 use monitor::rules::RulesFile;
 use monitor::settings::MonitorSettings;
+use sha2::Digest as _;
 
 const USAGE: &str = "isp-monitor: the platform's own monitoring (ADR 0022)
 
@@ -23,6 +25,7 @@ USAGE:
   isp-monitor run  --config platform.yaml [RULES]   poll every service and the disks, until SIGTERM
   isp-monitor once --config platform.yaml [RULES]   poll once and print the result as JSON
   isp-monitor alerts --config platform.yaml         list the open alerts of the running monitor
+  isp-monitor reload --config platform.yaml         check and apply the rules file and inventory again
   isp-monitor acknowledge --config platform.yaml --rule ID --subject S [--comment TEXT]
   isp-monitor silence --config platform.yaml --rule ID --subject S --hours N [--comment TEXT]
 
@@ -37,6 +40,10 @@ its own copy of the rules and the inventory. Its own /metrics, /health and /read
 The operator commands use monitor.control_socket. Its file mode is 0660, so its group decides who may use
 them. The monitor records the caller's user id, as the kernel reports it, with every acknowledgement and
 silence. The open alerts are also at GET /api/alerts on monitor.listen.
+
+A reload (the reload command, or SIGHUP) checks the rules file and the inventory completely first. A bad
+file is refused and the running rules stay. Open alerts of rules that stay carry over. Every reload is
+logged and, with monitor.history, recorded in isp_monitor.rules_reloads.
 
 EXIT CODES:
   0 ok   1 I/O error or a refused command   2 usage or config error
@@ -55,25 +62,38 @@ struct Rules {
     ids: Vec<String>,
     devices: Vec<DeviceInfo>,
     history: Option<History>,
+    source: Source,
+    sha256: String,
+    reloads: [u64; 2],
 }
 
-impl Rules {
-    fn load(
-        config: &Path,
-        rules: Option<&Path>,
-        inventory: Option<&Path>,
-        settings: &MonitorSettings,
-    ) -> Result<Option<Self>, MonitorError> {
-        let Some(rules) = rules else {
-            return match inventory {
-                Some(_) => Err(MonitorError::Config("--inventory needs --rules".to_owned())),
-                None => Ok(None),
-            };
-        };
-        let file = RulesFile::load(rules, &settings.notify_groups)?;
-        let devices = match inventory {
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+/// Where the rules and the devices come from, for a reload.
+struct Source {
+    config: PathBuf,
+    rules: PathBuf,
+    inventory: Option<PathBuf>,
+    groups: std::collections::BTreeSet<String>,
+}
+
+impl Source {
+    /// Reads and fully checks the rules file and the inventory. Nothing changes if either is bad.
+    fn read(&self) -> Result<(RulesFile, Vec<DeviceInfo>, String), MonitorError> {
+        let text = std::fs::read(&self.rules).map_err(|e| {
+            MonitorError::Config(format!("cannot read {}: {e}", self.rules.display()))
+        })?;
+        let file = RulesFile::load(&self.rules, &self.groups)?;
+        let devices = match &self.inventory {
             Some(path) => {
-                let platform = inventory::PlatformSettings::load(config)
+                let platform = inventory::PlatformSettings::load(&self.config)
                     .map_err(|e| MonitorError::Config(e.to_string()))?;
                 inventory::load_inventory(path, &platform)
                     .map_err(|e| MonitorError::Config(e.to_string()))?
@@ -89,7 +109,34 @@ impl Rules {
             }
             None => Vec::new(),
         };
+        Ok((file, devices, sha256_hex(&text)))
+    }
+}
+
+impl Rules {
+    fn load(
+        config: &Path,
+        rules: Option<&Path>,
+        inventory: Option<&Path>,
+        settings: &MonitorSettings,
+    ) -> Result<Option<Self>, MonitorError> {
+        let Some(rules) = rules else {
+            return match inventory {
+                Some(_) => Err(MonitorError::Config("--inventory needs --rules".to_owned())),
+                None => Ok(None),
+            };
+        };
+        let source = Source {
+            config: config.to_owned(),
+            rules: rules.to_owned(),
+            inventory: inventory.map(Path::to_owned),
+            groups: settings.notify_groups.clone(),
+        };
+        let (file, devices, sha256) = source.read()?;
         Ok(Some(Self {
+            source,
+            sha256,
+            reloads: [0, 0],
             lifecycle: Lifecycle::new(&file),
             ids: file.rules.iter().map(|r| r.id.clone()).collect(),
             evaluator: Evaluator::new(file),
@@ -99,6 +146,71 @@ impl Rules {
                 .clone()
                 .map(|h| History::new(h, MAX_BACKLOG)),
         }))
+    }
+
+    /// The controlled reload (ADR 0022 decision 7): check the new files completely, then switch. A bad file
+    /// is refused and the running rules stay. Either way it is logged and audited. Returns the answer.
+    fn reload(&mut self, actor: &str, now_ms: i64) -> String {
+        let (answer, reload) = match self.source.read() {
+            Ok((file, devices, sha256)) => {
+                let rules = file.rules.len();
+                let (kept, dropped) = self.lifecycle.replace(&file, now_ms);
+                self.ids = file.rules.iter().map(|r| r.id.clone()).collect();
+                let unchanged = self.evaluator.replace(file);
+                self.devices = devices;
+                self.reloads[0] += 1;
+                eprintln!(
+                    "isp-monitor: rules reloaded by {actor}: {rules} rules ({unchanged} unchanged), {} devices, \
+                     {kept} open alerts kept, {dropped} dropped",
+                    self.devices.len()
+                );
+                self.sha256.clone_from(&sha256);
+                let answer = serde_json::json!({"ok": true, "rules": rules, "unchanged_rules": unchanged,
+                    "devices": self.devices.len(), "alerts_kept": kept, "alerts_dropped": dropped,
+                    "sha256": sha256});
+                let reload = Reload {
+                    at_ms: now_ms,
+                    actor: actor.to_owned(),
+                    sha256: Some(sha256),
+                    applied: Some((rules, kept, dropped)),
+                    error: None,
+                };
+                (answer, reload)
+            }
+            Err(error) => {
+                self.reloads[1] += 1;
+                eprintln!(
+                    "isp-monitor: rules reload by {actor} refused, the running rules stay: {error}"
+                );
+                let reload = Reload {
+                    at_ms: now_ms,
+                    actor: actor.to_owned(),
+                    sha256: std::fs::read(&self.source.rules)
+                        .ok()
+                        .map(|text| sha256_hex(&text)),
+                    applied: None,
+                    error: Some(error.to_string()),
+                };
+                (
+                    serde_json::json!({"ok": false, "error": error.to_string()}),
+                    reload,
+                )
+            }
+        };
+        if let Some(history) = self.history.as_mut() {
+            history.record_reload(reload);
+            history.sync(&mut self.lifecycle, now_ms);
+        }
+        answer.to_string()
+    }
+
+    fn render_reloads(&self) -> String {
+        format!(
+            "isp_monitor_rules_reloads_total{{result=\"applied\"}} {}\n\
+             isp_monitor_rules_reloads_total{{result=\"refused\"}} {}\n\
+             isp_monitor_rules_info{{sha256=\"{}\"}} 1\n",
+            self.reloads[0], self.reloads[1], self.sha256
+        )
     }
 
     fn evaluate(&mut self, collector: &Collector, now_ms: i64) -> Vec<Outcome> {
@@ -198,6 +310,7 @@ fn run(
     settings: MonitorSettings,
     mut rules: Option<Rules>,
     stop: &AtomicBool,
+    reload: &AtomicBool,
 ) -> Result<(), MonitorError> {
     let poll = settings.poll;
     let status = Arc::new(Status::default());
@@ -264,6 +377,7 @@ fn run(
             }
             text.push_str(&checks::render(&outcomes));
             text.push_str(&rules.lifecycle.render(&rules.ids, now));
+            text.push_str(&rules.render_reloads());
             if let Some(history) = rules.history.as_mut() {
                 history.record(&events);
                 history.sync(&mut rules.lifecycle, now);
@@ -290,9 +404,17 @@ fn run(
                 control::alerts_json(&rules.lifecycle, now);
         }
         while started.elapsed() < poll && !stop.load(Ordering::Relaxed) {
-            if let (Some(commands), Some(rules)) = (commands.as_ref(), rules.as_mut()) {
-                while let Ok(command) = commands.try_recv() {
-                    handle(command, rules, &snapshot);
+            if let Some(rules) = rules.as_mut() {
+                if reload.swap(false, Ordering::Relaxed) {
+                    let now = now_ms();
+                    rules.reload("SIGHUP", now);
+                    *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
+                        control::alerts_json(&rules.lifecycle, now);
+                }
+                if let Some(commands) = commands.as_ref() {
+                    while let Ok(command) = commands.try_recv() {
+                        handle(command, rules, &snapshot);
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -304,6 +426,13 @@ fn run(
 /// One operator change, applied between polls. The event goes to the log and the history at once.
 fn handle(command: Command, rules: &mut Rules, snapshot: &Mutex<String>) {
     let now = now_ms();
+    if command.request == (control::Request::Reload {}) {
+        let answer = rules.reload(&command.actor, now);
+        *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
+            control::alerts_json(&rules.lifecycle, now);
+        let _ = command.reply.send(answer);
+        return;
+    }
     let (answer, event) =
         control::apply(&mut rules.lifecycle, command.request, &command.actor, now);
     if let Some(event) = event {
@@ -373,7 +502,9 @@ fn execute() -> Result<(), MonitorError> {
                         .map_err(|_| MonitorError::Config("--hours needs a number".to_owned()))?,
                 );
             }
-            "run" | "once" | "alerts" | "acknowledge" | "silence" if command.is_none() => {
+            "run" | "once" | "alerts" | "acknowledge" | "silence" | "reload"
+                if command.is_none() =>
+            {
                 command = Some(arg);
             }
             other => return Err(MonitorError::Config(format!("unknown option {other}"))),
@@ -389,6 +520,7 @@ fn execute() -> Result<(), MonitorError> {
     };
     match command.as_deref() {
         Some("alerts") => return operate(&settings, &serde_json::json!({"op": "list"})),
+        Some("reload") => return operate(&settings, &serde_json::json!({"op": "reload"})),
         Some("acknowledge") => {
             let (rule, subject) = target(rule, subject)?;
             return operate(
@@ -416,11 +548,15 @@ fn execute() -> Result<(), MonitorError> {
                 signal_hook::flag::register(signal, stop.clone())
                     .map_err(|e| MonitorError::Io(format!("cannot handle signals: {e}")))?;
             }
-            run(settings, rules, &stop)
+            // SIGHUP reloads the rules (systemd's ExecReload). It no longer ends the process.
+            let reload = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal_hook::consts::SIGHUP, reload.clone())
+                .map_err(|e| MonitorError::Io(format!("cannot handle signals: {e}")))?;
+            run(settings, rules, &stop, &reload)
         }
         Some("once") => once(settings, rules),
         _ => Err(MonitorError::Config(
-            "expected run, once, alerts, acknowledge or silence".to_owned(),
+            "expected run, once, alerts, acknowledge, silence or reload".to_owned(),
         )),
     }
 }

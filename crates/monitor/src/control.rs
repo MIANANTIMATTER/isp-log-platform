@@ -46,6 +46,8 @@ pub enum Request {
         #[serde(default)]
         comment: String,
     },
+    /// Read the rules file and the inventory again. A bad file is refused and the running rules stay.
+    Reload {},
     /// Nothing about an open alert is announced for a while.
     Silence {
         /// Rule id.
@@ -117,6 +119,7 @@ pub fn apply(
 ) -> (String, Option<Event>) {
     let result = match request {
         Request::List {} => return (alerts_json(lifecycle, now_ms), None),
+        Request::Reload {} => Err("a reload is applied by the main loop, not here".to_owned()),
         Request::Acknowledge {
             rule,
             subject,

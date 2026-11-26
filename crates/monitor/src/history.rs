@@ -195,7 +195,26 @@ pub struct History {
     pub summaries_deleted: u64,
     /// Closed minutes dropped because the queue was full.
     pub summary_minutes_dropped: u64,
+    reloads: VecDeque<Reload>,
 }
+
+/// One reload of the rules, applied or refused, for the audit table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reload {
+    /// When.
+    pub at_ms: i64,
+    /// Who: `SIGHUP`, or the control socket's caller.
+    pub actor: String,
+    /// SHA-256 of the rules file, if it could be read.
+    pub sha256: Option<String>,
+    /// For an applied reload: rules, alerts kept and alerts dropped.
+    pub applied: Option<(usize, usize, usize)>,
+    /// For a refused reload: why.
+    pub error: Option<String>,
+}
+
+/// Reloads held while the database is unreachable.
+const MAX_RELOADS: usize = 100;
 
 /// Labels as one text, in the same form as the metrics: `name="value",...`, sorted by name.
 fn labels_text(key: &SeriesKey) -> String {
@@ -274,7 +293,16 @@ impl History {
             summaries_written: 0,
             summaries_deleted: 0,
             summary_minutes_dropped: 0,
+            reloads: VecDeque::new(),
         }
+    }
+
+    /// Queues one reload for the audit table. The oldest go first when the queue is full.
+    pub fn record_reload(&mut self, reload: Reload) {
+        if self.reloads.len() >= MAX_RELOADS {
+            self.reloads.pop_front();
+        }
+        self.reloads.push_back(reload);
     }
 
     /// Queues one poll's events. The oldest go first when the queue is full.
@@ -362,7 +390,7 @@ impl History {
         let open: Vec<&Alert> = lifecycle.alerts().collect();
         let signature = signature(&open);
         let open_changed = self.written_signature.as_ref() != Some(&signature);
-        if self.backlog.is_empty() && !open_changed {
+        if self.backlog.is_empty() && self.reloads.is_empty() && !open_changed {
             return;
         }
         let rows: Vec<Alert> = open.into_iter().cloned().collect();
@@ -521,7 +549,38 @@ impl History {
                 .map_err(|e| format!("cannot write an open alert: {e}"))?;
             }
         }
+        for reload in &self.reloads {
+            let count = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+            let (rules, kept, dropped) = match reload.applied {
+                Some((rules, kept, dropped)) => {
+                    (Some(count(rules)), Some(count(kept)), Some(count(dropped)))
+                }
+                None => (None, None, None),
+            };
+            let result = if reload.applied.is_some() {
+                "applied"
+            } else {
+                "refused"
+            };
+            tx.execute(
+                "INSERT INTO isp_monitor.rules_reloads (occurred_at, actor, result, rules_sha256, rules,
+                     alerts_kept, alerts_dropped, error)
+                 VALUES (to_timestamp($1::float8 / 1000), $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &(reload.at_ms as f64),
+                    &clip(&reload.actor, 128),
+                    &result,
+                    &reload.sha256,
+                    &rules,
+                    &kept,
+                    &dropped,
+                    &reload.error.as_deref().map(|e| clip(e, 2000)),
+                ],
+            )
+            .map_err(|e| format!("cannot record a reload: {e}"))?;
+        }
         tx.commit().map_err(|e| format!("cannot commit: {e}"))?;
+        self.reloads.clear();
         Ok(count)
     }
 

@@ -1,6 +1,6 @@
-# Handoff: end of Phase 1, Step 1.10b4b1
+# Handoff: end of Phase 1, Step 1.10b4b2
 
-**State on 2026-11-26.** Steps 1.9 to 1.10b4b1 are finished (1.10b is in parts: see ADR 0022). Step 1.10b4b2
+**State on 2026-11-26.** Steps 1.9 to 1.10b4b2 are finished (1.10b is in parts: see ADR 0022). Step 1.10b4c
 waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
 (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
 1.10b4 (ADR 0022).
@@ -30,19 +30,21 @@ waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
-## Next: Step 1.10b4b2
+## Next: Step 1.10b4c
 
-The controlled rules reload: a new rules file is checked first, a bad one is refused and the running rules
-stay, and each reload is logged. The CLI, the JSON API, and acknowledge and silence over the control socket
-are in place. Then 1.10b4c: the systemd watchdog, the "monitor restarted" email and
-the `status.sh` check. Email to a loopback relay is in place (no real SMTP yet, D-26).
-Alert history (migration 4), samples kept 48 hours (migration 5) and one-minute summaries kept 30 days
-(migration 6) are in place (ADR 0022, [metrics reference](runbooks/metrics.md)). Then 1.10b4 (email, CLI and JSON API). There is no
-Prometheus, Alertmanager or Grafana (owner decision, 2026-11-25). Then 1.10c (quarantine store), 1.10d
-(throughput) and 1.10e (range reconciliation, full-size suite). The scope is in `docs/spec/PHASE1_PROMPT.md`.
+The systemd unit for `isp-monitor` with its watchdog, the "monitor restarted" email and the `deploy/status.sh`
+check. That closes Step 1.10b (ADR 0022). The monitor has:
+- the collector and the eight checks;
+- the alert lifecycle: acknowledge, silence, inhibition and grouping;
+- history, samples and summaries in PostgreSQL (migrations 4 to 7);
+- email to a loopback relay. Real SMTP waits for D-26;
+- the CLI, the JSON API and the controlled rules reload.
 
-`isp-monitor` reads its rules file once, at start. The controlled reload of ADR 0022 decision 7 is planned with
-the CLI in 1.10b4.
+See the [metrics reference](runbooks/metrics.md) section 3. There is no Prometheus, Alertmanager or Grafana
+(owner decision, 2026-11-25).
+
+Then 1.10c (quarantine store), 1.10d (throughput) and 1.10e (range reconciliation, full-size suite). The scope
+is in `docs/spec/PHASE1_PROMPT.md`.
 
 ## Working rules
 

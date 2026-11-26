@@ -210,6 +210,7 @@ def write_configs(workspace, changes=()):
 class Pipeline:
     def __init__(self, workspace, data_size="1200m", pg_persistent=False, config_changes=(), **stack_options):
         write_configs(workspace, config_changes)
+        self.cfg = workspace.cfg
         LAST["pipeline"] = None
         self.stack = e.Stack(workspace, extra_tmpfs={"/data": f"size={data_size}"}, **stack_options)
         LAST["pipeline"] = self
@@ -602,6 +603,56 @@ def check_operator_commands(p):
     return problems
 
 
+def check_reload(p):
+    """Step 1.10b4b2: a bad rules file is refused and the running rules stay; a good one is applied; SIGHUP
+    reloads without a restart; every reload is in the audit table."""
+    problems = []
+    rules_file = p.cfg / "alert-rules.yaml"
+    original = rules_file.read_text()
+    reload = ["/isp/isp-monitor", "reload", "--config", CONFIG]
+    reloads = lambda result: gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_rules_reloads_total",
+                                       f'result="{result}"')
+    restarts = p.restarts("monitor")
+    try:
+        rules_file.write_text(original.replace("check: disk_used_percent", "check: free_form_query", 1))
+        code, text = e.execute(p.collector, reload, check=False)
+        if code != 1 or "unknown check" not in text:
+            problems.append(f"a bad rules file was not refused ({code}): {text[:200]}")
+        if 'rule="pipeline_down"' not in p.http(MONITOR_PORT, "/metrics")[1]:
+            problems.append("the running rules did not stay after a refused reload")
+        rules_file.write_text(original + "  - {id: disk_e2e, check: disk_used_percent, condition: {above: 0}, "
+                                         "severity: warning, notify: [noc]}\n")
+        code, text = e.execute(p.collector, reload, check=False)
+        if code != 0 or '"ok": true' not in text:
+            problems.append(f"a good rules file was not applied ({code}): {text[:200]}")
+        deadline = time.time() + 10
+        while time.time() < deadline and 'rule="disk_e2e"' not in p.http(MONITOR_PORT, "/metrics")[1]:
+            time.sleep(1)
+        if 'rule="disk_e2e"' not in p.http(MONITOR_PORT, "/metrics")[1]:
+            problems.append("the new rule is not evaluated after the reload")
+        rules_file.write_text(original)
+        p.signal("monitor", 1)
+        deadline = time.time() + 10
+        while time.time() < deadline and reloads("applied") < 2:
+            time.sleep(1)
+        if reloads("applied") < 2 or reloads("refused") < 1:
+            problems.append(f"reloads applied={reloads('applied')} refused={reloads('refused')}")
+        if p.restarts("monitor") != restarts:
+            problems.append("SIGHUP restarted the monitor instead of reloading it")
+    finally:
+        rules_file.write_text(original)
+    deadline = time.time() + 30
+    rows = ""
+    while time.time() < deadline:
+        rows = p.sql("SELECT string_agg(result || ' ' || actor, '; ' ORDER BY reload_id) FROM isp_monitor.rules_reloads")
+        if rows.count("applied") >= 2 and "refused" in rows:
+            break
+        time.sleep(1)
+    if not ("refused root (uid 0)" in rows and "applied root (uid 0)" in rows and "applied SIGHUP" in rows):
+        problems.append(f"the reload audit holds {rows!r}")
+    return problems
+
+
 def check_monitor_restart(p):
     """Step 1.10b3a: a killed monitor takes its firing alerts back from the history, and announces nothing
     twice."""
@@ -843,6 +894,7 @@ def scenario_clean(workspace, lines):
     exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
     endpoint_problems, moved = check_endpoints(p, report)
     endpoint_problems += check_operator_commands(p)
+    endpoint_problems += check_reload(p)
     endpoint_problems += check_monitor_restart(p)
     sample_problems, samples = check_samples(p)
     endpoint_problems += sample_problems

@@ -211,6 +211,19 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   10 s, so no lock is held across a poll.
 - **A stale socket is replaced at start.** Any other file at the path is refused and left alone.
 
+## Notes from Step 1.10b4b2
+
+- **The controlled reload of decision 7** is `isp-monitor reload` over the control socket, which records the
+  caller's user id, and SIGHUP, which systemd's reload sends. SIGHUP no longer ends the process.
+- **Checked completely before anything changes:** the rules file and the monitor's inventory copy. A refused
+  reload keeps the running rules.
+- **State carries over:**
+  - Open alerts of remaining rules carry over, as after a restart.
+  - An unchanged rule keeps its counting windows.
+  - A changed rule counts afresh.
+  - Alerts of removed rules are dropped without a message, and the log and the audit row count them.
+- **Migration 7** adds `isp_monitor.rules_reloads`, which is append-only. `monitor_writer` may only insert.
+
 ## Rollback
 
 Stop `isp-monitor`. Every other service runs unchanged, because the monitor only reads them. Its schema and
