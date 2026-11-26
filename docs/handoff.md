@@ -1,7 +1,7 @@
-# Handoff: end of Phase 1, Step 1.10b3b1
+# Handoff: end of Phase 1, Step 1.10b3b2
 
-**State on 2026-11-26.** Steps 1.9, 1.10a, 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3a and 1.10b3b1 are
-finished. Step 1.10b3b2 waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
+**State on 2026-11-26.** Steps 1.9, 1.10a, 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3a, 1.10b3b1 and 1.10b3b2
+are finished. Step 1.10b4 waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
 (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
 1.10b4 (ADR 0022).
 
@@ -30,10 +30,12 @@ finished. Step 1.10b3b2 waits for the owner's "go". Steps 1.10 to 1.12 are split
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
-## Next: Step 1.10b3b2
+## Next: Step 1.10b4
 
-One-minute summaries (minimum, maximum, last and count per series) kept 30 days, with retention in bounded
-batches. Alert history (migration 4) and samples kept 48 hours (migration 5) are in place (ADR 0022, [metrics reference](runbooks/metrics.md)). Then 1.10b4 (email, CLI and JSON API). There is no
+Email to a local mail catcher in tests (no real SMTP yet, D-26), the CLI and loopback JSON API to list,
+acknowledge and silence alerts, the controlled rules reload, the systemd watchdog and the `status.sh` check.
+Alert history (migration 4), samples kept 48 hours (migration 5) and one-minute summaries kept 30 days
+(migration 6) are in place (ADR 0022, [metrics reference](runbooks/metrics.md)). Then 1.10b4 (email, CLI and JSON API). There is no
 Prometheus, Alertmanager or Grafana (owner decision, 2026-11-25). Then 1.10c (quarantine store), 1.10d
 (throughput) and 1.10e (range reconciliation, full-size suite). The scope is in `docs/spec/PHASE1_PROMPT.md`.
 

@@ -761,6 +761,18 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 100000
+            },
+            "summary_keep_days": {
+              "description": "One-minute summaries older than this are removed in bounded batches (default 30).",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 400
+            },
+            "max_summary_series": {
+              "description": "Most series summarized per minute; 0 stores no summaries (default 2000).",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
             }
           }
         }

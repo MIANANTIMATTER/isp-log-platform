@@ -1,4 +1,4 @@
-# Measurement: `isp-monitor` sample volume (Step 1.10b3b1)
+# Measurement: `isp-monitor` samples and summaries (Steps 1.10b3b1 and 1.10b3b2)
 
 **Laptop numbers, not server numbers.** WSL2 on a laptop, PostgreSQL in a throwaway container, fictional data.
 They size the table. They do not predict server throughput.
@@ -44,6 +44,30 @@ At the production poll of 15 s, 48 hours is 11,520 polls.
   there, with `isp_monitor_history_series_known` and the table size.
 - **If the size is too large** for the catalog disk, lower `max_sample_series`. Alternatively, sample less
   often than every poll. That option is not built yet, and it is a tuning decision for the owner.
-- **One-minute summaries** (Step 1.10b3b2) hold one row per series per minute: a quarter of the sample rows
-  per day at a 15 s poll, but kept 30 days instead of 2. That is about 3.75 times the sample rows, with
-  wider rows. They are measured in that step, and may need a smaller series selection than samples.
+
+## One-minute summaries (Step 1.10b3b2)
+
+Measured in the same clean run: one closed minute.
+
+| Value | Measured |
+|---|---|
+| Summary rows | 133: one minute of 133 series |
+| Most samples in one minute | 6 (2 s test poll) |
+| `isp_monitor.minute_summaries` with its two indexes | 73,728 bytes |
+| Expired summaries removed (one row backdated 31 days) | 1 |
+
+**The measured 554 bytes per row means nothing yet.** One minute of rows fills only a few pages. A row holds
+about 68 bytes in the table: a 24-byte header, a 4-byte series id, an 8-byte minute, three 8-byte values, a
+4-byte count, plus a 4-byte item pointer. The primary key and the minute index add about 50 bytes. A large
+table therefore needs about 110 to 130 bytes per row.
+
+30 days is 43,200 minutes:
+
+| Series per minute | Rows in 30 days | At 110 to 130 bytes per row |
+|---|---|---|
+| 133 (this test) | 5.7 million | 0.6 to 0.75 GB |
+| 2,000 (the default `max_summary_series` cap) | 86 million | 9.5 to 11 GB |
+
+**At the default caps, summaries need more space than samples:** about 10 GB against 5 to 7.5 GB. If the
+catalog disk is small, the owner can lower `max_summary_series`, or keep summaries for fewer days. Both are
+settings. Measure the real series count on the pilot first (Step 1.12).

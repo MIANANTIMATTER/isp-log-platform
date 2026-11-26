@@ -451,6 +451,32 @@ def check_samples(p):
                 "deleted": gauge_sum(metrics, "isp_monitor_history_samples_deleted_total")}
     if measured["deleted"] < 1:
         problems.append("monitor deleted no expired sample")
+    # Step 1.10b3b2: a minute closes, its summary is written, and a summary older than 30 days is removed.
+    deadline = time.time() + 75
+    while time.time() < deadline and not int(p.sql("SELECT count(*) FROM isp_monitor.minute_summaries") or 0):
+        time.sleep(2)
+    p.sql("INSERT INTO isp_monitor.minute_summaries (series_id, minute, min_value, max_value, last_value, samples) "
+          "SELECT min(series_id), date_trunc('minute', now()) - interval '31 days', 0, 0, 0, 1 FROM isp_monitor.series")
+    deadline = time.time() + 20
+    old = "1"
+    while time.time() < deadline and old != "0":
+        time.sleep(1)
+        old = p.sql("SELECT count(*) FROM isp_monitor.minute_summaries WHERE minute < now() - interval '30 days'")
+    if old != "0":
+        problems.append(f"monitor kept {old} expired summaries")
+    row = p.sql("SELECT count(*), count(DISTINCT series_id), count(DISTINCT minute), "
+                "pg_total_relation_size('isp_monitor.minute_summaries'), coalesce(max(samples), 0) "
+                "FROM isp_monitor.minute_summaries").split("|")
+    rows, series, minutes, table_bytes, most = (int(x) for x in row) if len(row) == 5 else (0,) * 5
+    if rows == 0:
+        problems.append("monitor wrote no summaries")
+    metrics = p.http(MONITOR_PORT, "/metrics")[1]
+    measured["summaries"] = {"rows": rows, "series": series, "minutes": minutes, "table_bytes": table_bytes,
+                             "most_samples_in_a_minute": most,
+                             "bytes_per_row": round(table_bytes / rows, 1) if rows else None,
+                             "deleted": gauge_sum(metrics, "isp_monitor_history_summaries_deleted_total")}
+    if measured["summaries"]["deleted"] < 1:
+        problems.append("monitor deleted no expired summary")
     return problems, measured
 
 

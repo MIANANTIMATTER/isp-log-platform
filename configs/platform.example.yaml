@@ -64,6 +64,8 @@ monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alert
     password_file: /etc/isp-log/secrets/monitor-password   # file contents never in git
     sample_keep_hours: 48          # raw samples, removed in bounded batches after each poll
     max_sample_series: 5000        # series sampled per poll; the rest are counted as skipped
+    summary_keep_days: 30          # one-minute summaries (min, max, last, count)
+    max_summary_series: 2000       # series summarized per minute
 
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT

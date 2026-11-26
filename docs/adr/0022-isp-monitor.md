@@ -173,6 +173,16 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   `docs/measurements/2026-11-26-monitor-samples.md`.
 - **Samples are not queued** while the database is down, unlike alert events. They are skipped and counted.
 
+## Notes from Step 1.10b3b2
+
+- **Migration 6** adds `isp_monitor.minute_summaries`: minimum, maximum, last value and number of samples per
+  series and minute.
+- **Grant:** `monitor_writer` may also update this table, so that a monitor restarting within a minute can
+  merge with the row already written. Summaries are not audit records. `alert_events` stays append-only.
+- **Volume is capped by `max_summary_series`** (2,000 a minute). Closed minutes wait for the database in a
+  queue of at most 60. Rows older than `summary_keep_days` (30) are removed in batches of at most 20,000.
+- **Measured:** `docs/measurements/2026-11-26-monitor-samples.md`.
+
 ## Rollback
 
 Stop `isp-monitor`. Every other service runs unchanged, because the monitor only reads them. Its schema and

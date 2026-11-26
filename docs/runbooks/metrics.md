@@ -199,6 +199,7 @@ loopback, because TLS is not built yet.
 | `isp_monitor.open_alerts` | The alerts open now | Replaced after each poll that changed them |
 | `isp_monitor.series` | One row per series: service, metric name and labels | Kept |
 | `isp_monitor.samples` | Each poll's fresh readings: series, time, value (migration 5) | `sample_keep_hours` (48). Older rows are removed after each poll, at most 20,000 at a time |
+| `isp_monitor.minute_summaries` | Minimum, maximum, last value and number of samples per series and minute (migration 6) | `summary_keep_days` (30), removed in the same bounded batches |
 
 - **`monitor_writer`** may only insert events and manage open alerts. It cannot read the catalog.
   `catalog_auditor` may read both tables.
@@ -211,6 +212,10 @@ loopback, because TLS is not built yet.
   series in a stable order. The rest, values that are not finite numbers, and everything while the database
   is unreachable are skipped and counted. They are not queued. A sample holds a number and labels only, never
   a log line.
+- **Summaries:** the monitor sums each minute in memory, for at most `max_summary_series` (2,000) series,
+  and writes the minute when it closes. While the database is unreachable, closed minutes wait in a queue of
+  at most 60, and the oldest are dropped and counted. A monitor that restarts within a minute merges its part
+  with the row already written.
 - **Counter windows start empty after a restart.** An event alert such as `UnknownSenderSeen` that was taken
   back as firing therefore resolves `resolve_after_seconds` later, unless new events match.
 
@@ -223,4 +228,6 @@ loopback, because TLS is not built yet.
 | `isp_monitor_history_restored_alerts` | Open alerts taken back at start |
 | `isp_monitor_history_samples_written_total`, `isp_monitor_history_samples_skipped_total`, `isp_monitor_history_samples_deleted_total` | Samples written, skipped, and removed after `sample_keep_hours` |
 | `isp_monitor_history_series_known` | Series with an id in `isp_monitor.series` |
+| `isp_monitor_history_summaries_written_total`, `isp_monitor_history_summaries_deleted_total` | Summary rows written, and removed after `summary_keep_days` |
+| `isp_monitor_history_summary_minutes_waiting`, `isp_monitor_history_summary_minutes_dropped_total` | Closed minutes waiting for the database, and dropped because the queue was full |
 

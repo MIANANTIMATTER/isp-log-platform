@@ -11,6 +11,9 @@
 //!   older than `sample_keep_hours` are removed in batches of at most `DELETE_BATCH` after each poll, more
 //!   than one poll adds, so the table cannot grow without bound. Samples taken while the database is
 //!   unreachable are skipped and counted, not queued.
+//! - One-minute summaries (minimum, maximum, last value and count) of at most `max_summary_series` series go
+//!   to `isp_monitor.minute_summaries` when their minute closes. Closed minutes wait for the database in a
+//!   queue of at most `MAX_CLOSED_MINUTES`. Rows older than `summary_keep_days` are removed in batches.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -34,6 +37,77 @@ const MAX_PASSWORD_BYTES: u64 = 1024;
 /// Most expired samples removed after one poll.
 pub const DELETE_BATCH: i64 = 20_000;
 const MAX_LABELS_TEXT: usize = 4000;
+/// Closed minutes held while the database is unreachable.
+pub const MAX_CLOSED_MINUTES: usize = 60;
+
+/// Minimum, maximum, last value and count of one series in one minute.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Summary {
+    min: f64,
+    max: f64,
+    last: f64,
+    count: u32,
+}
+
+impl Summary {
+    fn add(&mut self, value: f64) {
+        self.min = self.min.min(value);
+        self.max = self.max.max(value);
+        self.last = value;
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+/// One minute of summaries.
+#[derive(Debug)]
+struct Minute {
+    start_ms: i64,
+    values: HashMap<SeriesKey, Summary>,
+}
+
+/// Gives every key a series id, adding the series that are new. Ids are cached.
+fn ensure_series(
+    tx: &mut postgres::Transaction<'_>,
+    ids: &mut HashMap<SeriesKey, i32>,
+    keys: &[&SeriesKey],
+) -> Result<(), String> {
+    let missing: Vec<&SeriesKey> = keys
+        .iter()
+        .copied()
+        .filter(|k| !ids.contains_key(*k))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<&str> = missing.iter().map(|k| k.target.as_str()).collect();
+    let names: Vec<&str> = missing.iter().map(|k| k.name.as_str()).collect();
+    let labels: Vec<String> = missing.iter().map(|k| labels_text(k)).collect();
+    tx.execute(
+        "INSERT INTO isp_monitor.series (target, name, labels)
+         SELECT * FROM unnest($1::text[], $2::text[], $3::text[]) ON CONFLICT DO NOTHING",
+        &[&targets, &names, &labels],
+    )
+    .map_err(|e| format!("cannot add series: {e}"))?;
+    let rows = tx
+        .query(
+            "SELECT s.series_id, s.target, s.name, s.labels FROM isp_monitor.series AS s
+             JOIN unnest($1::text[], $2::text[], $3::text[]) AS n (target, name, labels)
+               USING (target, name, labels)",
+            &[&targets, &names, &labels],
+        )
+        .map_err(|e| format!("cannot read series ids: {e}"))?;
+    let by_text: HashMap<(String, String, String), i32> = rows
+        .iter()
+        .map(|r| ((r.get(1), r.get(2), r.get(3)), r.get(0)))
+        .collect();
+    for key in missing {
+        let text = (key.target.clone(), key.name.clone(), labels_text(key));
+        if let Some(id) = by_text.get(&text) {
+            ids.insert(key.clone(), *id);
+        }
+    }
+    Ok(())
+}
 /// Events held while the database is unreachable.
 pub const MAX_BACKLOG: usize = 10_000;
 
@@ -113,6 +187,14 @@ pub struct History {
     pub samples_skipped: u64,
     /// Expired samples removed.
     pub samples_deleted: u64,
+    minute: Option<Minute>,
+    closed_minutes: VecDeque<Minute>,
+    /// Summary rows written.
+    pub summaries_written: u64,
+    /// Expired summary rows removed.
+    pub summaries_deleted: u64,
+    /// Closed minutes dropped because the queue was full.
+    pub summary_minutes_dropped: u64,
 }
 
 /// Labels as one text, in the same form as the metrics: `name="value",...`, sorted by name.
@@ -187,6 +269,11 @@ impl History {
             samples_written: 0,
             samples_skipped: 0,
             samples_deleted: 0,
+            minute: None,
+            closed_minutes: VecDeque::new(),
+            summaries_written: 0,
+            summaries_deleted: 0,
+            summary_minutes_dropped: 0,
         }
     }
 
@@ -438,16 +525,18 @@ impl History {
         Ok(count)
     }
 
-    /// Writes one poll's fresh readings and removes one batch of expired samples. Never fails: a problem is
-    /// counted, and the connection is retried at the next poll.
+    /// Writes one poll's fresh readings and removes one batch of expired samples. Adds the readings to the
+    /// current minute's summary, and writes each closed minute. Never fails: a problem is counted, and the
+    /// connection is retried at the next poll.
     pub fn write_samples(
         &mut self,
         store: &Store,
         targets: &BTreeMap<String, TargetState>,
         now_ms: i64,
     ) {
-        let max = self.settings.max_sample_series;
-        let (picked, skipped) = pick(store, targets, max);
+        let (summarized, _) = pick(store, targets, self.settings.max_summary_series);
+        self.summarize(&summarized, now_ms);
+        let (picked, skipped) = pick(store, targets, self.settings.max_sample_series);
         self.samples_skipped += skipped;
         if !self.connected() {
             self.samples_skipped += picked.len() as u64;
@@ -461,8 +550,47 @@ impl History {
             }
             Err(error) => {
                 self.samples_skipped += picked.len() as u64;
-                self.fail(error);
+                return self.fail(error);
             }
+        }
+        let keep_ms = i64::from(self.settings.summary_keep_days) * 86_400_000;
+        match self.store_summaries(now_ms - keep_ms) {
+            Ok((written, deleted)) => {
+                self.summaries_written += written;
+                self.summaries_deleted += deleted;
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Adds one poll's readings to the current minute. A new minute closes the old one, which waits for the
+    /// database in a queue of at most `MAX_CLOSED_MINUTES`.
+    fn summarize(&mut self, picked: &[(&SeriesKey, f64)], now_ms: i64) {
+        let start_ms = now_ms - now_ms.rem_euclid(60_000);
+        if self.minute.as_ref().is_some_and(|m| m.start_ms != start_ms)
+            && let Some(closed) = self.minute.take()
+        {
+            if self.closed_minutes.len() >= MAX_CLOSED_MINUTES {
+                self.closed_minutes.pop_front();
+                self.summary_minutes_dropped += 1;
+            }
+            self.closed_minutes.push_back(closed);
+        }
+        let minute = self.minute.get_or_insert_with(|| Minute {
+            start_ms,
+            values: HashMap::new(),
+        });
+        for (key, value) in picked {
+            minute
+                .values
+                .entry((*key).clone())
+                .and_modify(|s| s.add(*value))
+                .or_insert(Summary {
+                    min: *value,
+                    max: *value,
+                    last: *value,
+                    count: 1,
+                });
         }
     }
 
@@ -472,44 +600,12 @@ impl History {
         now_ms: i64,
         cutoff_ms: i64,
     ) -> Result<(u64, u64), String> {
-        let missing: Vec<&SeriesKey> = picked
-            .iter()
-            .map(|(key, _)| *key)
-            .filter(|key| !self.series_ids.contains_key(*key))
-            .collect();
         let client = self.client.as_mut().ok_or("not connected")?;
         let mut tx = client
             .transaction()
             .map_err(|e| format!("cannot begin: {e}"))?;
-        if !missing.is_empty() {
-            let targets: Vec<&str> = missing.iter().map(|k| k.target.as_str()).collect();
-            let names: Vec<&str> = missing.iter().map(|k| k.name.as_str()).collect();
-            let labels: Vec<String> = missing.iter().map(|k| labels_text(k)).collect();
-            tx.execute(
-                "INSERT INTO isp_monitor.series (target, name, labels)
-                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[]) ON CONFLICT DO NOTHING",
-                &[&targets, &names, &labels],
-            )
-            .map_err(|e| format!("cannot add series: {e}"))?;
-            let rows = tx
-                .query(
-                    "SELECT s.series_id, s.target, s.name, s.labels FROM isp_monitor.series AS s
-                     JOIN unnest($1::text[], $2::text[], $3::text[]) AS n (target, name, labels)
-                       USING (target, name, labels)",
-                    &[&targets, &names, &labels],
-                )
-                .map_err(|e| format!("cannot read series ids: {e}"))?;
-            let by_text: HashMap<(String, String, String), i32> = rows
-                .iter()
-                .map(|r| ((r.get(1), r.get(2), r.get(3)), r.get(0)))
-                .collect();
-            for key in missing {
-                let text = (key.target.clone(), key.name.clone(), labels_text(key));
-                if let Some(id) = by_text.get(&text) {
-                    self.series_ids.insert(key.clone(), *id);
-                }
-            }
-        }
+        let keys: Vec<&SeriesKey> = picked.iter().map(|(key, _)| *key).collect();
+        ensure_series(&mut tx, &mut self.series_ids, &keys)?;
         let at = jiff::Timestamp::from_millisecond(now_ms)
             .map_err(|e| format!("invalid time: {e}"))?
             .to_string();
@@ -543,6 +639,64 @@ impl History {
         Ok((written, deleted))
     }
 
+    /// Writes every closed minute, merging with a row a previous process wrote for the same minute, and
+    /// removes one batch of expired summaries.
+    fn store_summaries(&mut self, cutoff_ms: i64) -> Result<(u64, u64), String> {
+        let client = self.client.as_mut().ok_or("not connected")?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| format!("cannot begin: {e}"))?;
+        let mut written = 0u64;
+        for minute in &self.closed_minutes {
+            let keys: Vec<&SeriesKey> = minute.values.keys().collect();
+            ensure_series(&mut tx, &mut self.series_ids, &keys)?;
+            let (mut ids, mut counts) = (Vec::new(), Vec::new());
+            let (mut lows, mut highs, mut lasts) = (Vec::new(), Vec::new(), Vec::new());
+            for (key, summary) in &minute.values {
+                if let Some(id) = self.series_ids.get(key) {
+                    ids.push(*id);
+                    lows.push(summary.min);
+                    highs.push(summary.max);
+                    lasts.push(summary.last);
+                    counts.push(i32::try_from(summary.count).unwrap_or(i32::MAX));
+                }
+            }
+            written += tx
+                .execute(
+                    "INSERT INTO isp_monitor.minute_summaries AS m
+                         (series_id, minute, min_value, max_value, last_value, samples)
+                     SELECT id, to_timestamp($6::float8 / 1000), lo, hi, la, n
+                     FROM unnest($1::int[], $2::float8[], $3::float8[], $4::float8[], $5::int[])
+                         AS u (id, lo, hi, la, n)
+                     ON CONFLICT (series_id, minute) DO UPDATE SET
+                         min_value = least(m.min_value, EXCLUDED.min_value),
+                         max_value = greatest(m.max_value, EXCLUDED.max_value),
+                         last_value = EXCLUDED.last_value,
+                         samples = m.samples + EXCLUDED.samples",
+                    &[
+                        &ids,
+                        &lows,
+                        &highs,
+                        &lasts,
+                        &counts,
+                        &(minute.start_ms as f64),
+                    ],
+                )
+                .map_err(|e| format!("cannot write summaries: {e}"))?;
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM isp_monitor.minute_summaries WHERE ctid IN (
+                     SELECT ctid FROM isp_monitor.minute_summaries
+                     WHERE minute < to_timestamp($1::float8 / 1000) LIMIT $2)",
+                &[&(cutoff_ms as f64), &DELETE_BATCH],
+            )
+            .map_err(|e| format!("cannot remove expired summaries: {e}"))?;
+        tx.commit().map_err(|e| format!("cannot commit: {e}"))?;
+        self.closed_minutes.clear();
+        Ok((written, deleted))
+    }
+
     /// The writer's state as monitor metrics.
     #[must_use]
     pub fn render(&self) -> String {
@@ -551,7 +705,9 @@ impl History {
              isp_monitor_history_events_written_total {}\nisp_monitor_history_events_dropped_total {}\n\
              isp_monitor_history_failures_total {}\nisp_monitor_history_restored_alerts {}\n\
              isp_monitor_history_samples_written_total {}\nisp_monitor_history_samples_skipped_total {}\n\
-             isp_monitor_history_samples_deleted_total {}\nisp_monitor_history_series_known {}\n",
+             isp_monitor_history_samples_deleted_total {}\nisp_monitor_history_series_known {}\n\
+             isp_monitor_history_summaries_written_total {}\nisp_monitor_history_summaries_deleted_total {}\n\
+             isp_monitor_history_summary_minutes_waiting {}\nisp_monitor_history_summary_minutes_dropped_total {}\n",
             u8::from(self.connected()),
             self.backlog.len(),
             self.written,
@@ -561,7 +717,11 @@ impl History {
             self.samples_written,
             self.samples_skipped,
             self.samples_deleted,
-            self.series_ids.len()
+            self.series_ids.len(),
+            self.summaries_written,
+            self.summaries_deleted,
+            self.closed_minutes.len(),
+            self.summary_minutes_dropped
         )
     }
 }
@@ -582,6 +742,8 @@ mod tests {
             password_file: password_file.to_owned(),
             sample_keep_hours: 48,
             max_sample_series: 5000,
+            summary_keep_days: 30,
+            max_summary_series: 2000,
         }
     }
 
@@ -698,6 +860,44 @@ mod tests {
         assert_eq!((picked.len(), skipped), (1, 2));
         assert_eq!(labels_text(picked[0].0), "device_id=\"d2\"");
         assert_eq!(copy_field("a\tb\\c"), "a\\tb\\\\c");
+    }
+
+    #[test]
+    fn readings_are_summarized_per_minute_and_closed_minutes_wait_in_a_bounded_queue() {
+        let mut history = History::new(settings(Path::new("/nonexistent")), 10);
+        let key = SeriesKey {
+            target: "isp-ingest-worker".to_owned(),
+            name: "isp_worker_consumer_lag_records".to_owned(),
+            labels: Vec::new(),
+        };
+        // A whole minute, in milliseconds since the epoch.
+        let minute: i64 = 1_800_000_000_000;
+        for (offset, value) in [(0, 5.0), (15_000, 2.0), (30_000, 9.0), (45_000, 4.0)] {
+            history.summarize(&[(&key, value)], minute + offset);
+        }
+        assert!(
+            history.closed_minutes.is_empty(),
+            "the minute is still open"
+        );
+        history.summarize(&[(&key, 1.0)], minute + 60_000);
+        let closed = history.closed_minutes.front().expect("closed");
+        assert_eq!(closed.start_ms, minute);
+        let summary = closed.values.get(&key).expect("summary");
+        assert_eq!(
+            *summary,
+            Summary {
+                min: 2.0,
+                max: 9.0,
+                last: 4.0,
+                count: 4
+            }
+        );
+        // An unreachable database: only the newest MAX_CLOSED_MINUTES wait.
+        for n in 2..=(MAX_CLOSED_MINUTES as i64 + 4) {
+            history.summarize(&[(&key, 1.0)], minute + n * 60_000);
+        }
+        assert_eq!(history.closed_minutes.len(), MAX_CLOSED_MINUTES);
+        assert_eq!(history.summary_minutes_dropped, 4);
     }
 
     #[test]

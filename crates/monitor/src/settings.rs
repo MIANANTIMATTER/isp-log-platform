@@ -38,6 +38,8 @@ struct HistoryDoc {
     password_file: PathBuf,
     sample_keep_hours: Option<u32>,
     max_sample_series: Option<usize>,
+    summary_keep_days: Option<u32>,
+    max_summary_series: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +90,10 @@ pub struct HistorySettings {
     pub sample_keep_hours: u32,
     /// Most series sampled per poll. 0 stores no samples.
     pub max_sample_series: usize,
+    /// One-minute summaries older than this are removed.
+    pub summary_keep_days: u32,
+    /// Most series summarized per minute. 0 stores no summaries.
+    pub max_summary_series: usize,
 }
 
 /// One service to poll.
@@ -226,6 +232,8 @@ impl MonitorSettings {
                     password_file: h.password_file,
                     sample_keep_hours: h.sample_keep_hours.unwrap_or(48),
                     max_sample_series: h.max_sample_series.unwrap_or(5000),
+                    summary_keep_days: h.summary_keep_days.unwrap_or(30),
+                    max_summary_series: h.max_summary_series.unwrap_or(2000),
                 })
             }
         };
@@ -314,6 +322,7 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
         let h = settings.history.expect("history settings");
         assert_eq!((h.user.as_str(), h.port), ("isp_log_monitor", 5432));
         assert_eq!((h.sample_keep_hours, h.max_sample_series), (48, 5000));
+        assert_eq!((h.summary_keep_days, h.max_summary_series), (30, 2000));
         // No catalog section, or a remote one without TLS: refused.
         assert!(MonitorSettings::parse(&with_monitor(history)).is_err());
         assert!(

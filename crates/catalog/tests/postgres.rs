@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 5));
+    assert_eq!((again.applied, again.version), (0, 6));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (5, 5));
+    assert_eq!((report.applied, report.version), (6, 6));
 }
 
 #[test]
@@ -359,6 +359,46 @@ fn monitor_history_is_append_only_and_its_role_sees_nothing_else() {
         denied(&mut monitor, sql);
     }
     denied(&mut writer, "SELECT * FROM isp_monitor.samples");
+
+    // Migration 6: one-minute summaries, which the monitor merges after a restart and removes in batches.
+    monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.minute_summaries AS m
+                 (series_id, minute, min_value, max_value, last_value, samples)
+                 SELECT series_id, date_trunc('minute', now()), 1, 5, 3, 2 FROM isp_monitor.series
+             ON CONFLICT (series_id, minute) DO UPDATE SET samples = m.samples + EXCLUDED.samples;
+             INSERT INTO isp_monitor.minute_summaries AS m
+                 (series_id, minute, min_value, max_value, last_value, samples)
+                 SELECT series_id, date_trunc('minute', now()), 0, 9, 4, 2 FROM isp_monitor.series
+             ON CONFLICT (series_id, minute) DO UPDATE SET
+                 min_value = least(m.min_value, EXCLUDED.min_value),
+                 max_value = greatest(m.max_value, EXCLUDED.max_value),
+                 last_value = EXCLUDED.last_value, samples = m.samples + EXCLUDED.samples;
+             INSERT INTO isp_monitor.minute_summaries (series_id, minute, min_value, max_value, last_value, samples)
+                 SELECT series_id, date_trunc('minute', now()) - interval '31 days', 1, 1, 1, 1
+                 FROM isp_monitor.series;
+             DELETE FROM isp_monitor.minute_summaries WHERE ctid IN (
+                 SELECT ctid FROM isp_monitor.minute_summaries
+                 WHERE minute < now() - interval '30 days' LIMIT 20000);",
+        )
+        .expect("the monitor merges summaries and removes expired ones");
+    let merged = auditor
+        .query_one(
+            "SELECT count(*), min(min_value), max(max_value), max(samples) FROM isp_monitor.minute_summaries",
+            &[],
+        )
+        .expect("auditor reads summaries");
+    let (rows, low, high, samples): (i64, f64, f64, i32) =
+        (merged.get(0), merged.get(1), merged.get(2), merged.get(3));
+    assert_eq!((rows, low, high, samples), (1, 0.0, 9.0, 4));
+    denied(&mut writer, "SELECT * FROM isp_monitor.minute_summaries");
+    let bad = monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.minute_summaries (series_id, minute, min_value, max_value, last_value, samples)
+             SELECT series_id, now() + interval '1 minute', 1, 1, 1, 0 FROM isp_monitor.series",
+        )
+        .expect_err("a summary of no samples");
+    assert_eq!(bad.code().expect("database error").code(), "23514");
 }
 
 #[test]
@@ -816,7 +856,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=5 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=6 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);
