@@ -62,7 +62,7 @@ jsonschema = { version = "=0.62.0", default-features = false }
 serde_yaml_ng = "=0.10.0"
 # Service runtime (Step 1.9): signal handling, free-space checks, and the allocator under test (D-29).
 signal-hook = "=0.4.6"
-rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "net", "std"] }
 mimalloc = { version = "=0.1.52", default-features = false }
 # Test and benchmark tooling only.
 criterion = "=0.8.2"

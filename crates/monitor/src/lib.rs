@@ -9,13 +9,15 @@
 //! - **Alert history (1.10b3a):** every transition and the open alerts in PostgreSQL.
 //! - **Samples and summaries (1.10b3b).**
 //! - **Email (1.10b4a):** grouped messages over SMTP to a relay on loopback.
-//! - **Later:** CLI and JSON API (1.10b4b), systemd watchdog (1.10b4c).
+//! - **Operator commands (1.10b4b1):** list, acknowledge and silence over a Unix socket; `/api/alerts`.
+//! - **Later:** the controlled rules reload (1.10b4b2), systemd watchdog (1.10b4c).
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod alerts;
 pub mod checks;
 pub mod collector;
+pub mod control;
 pub mod history;
 pub mod mail;
 pub mod parse;

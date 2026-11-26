@@ -521,6 +521,7 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
             }),
             health: Box::new(move || health.health(HEALTH_LIMIT)),
             ready: Box::new(move || ready.readiness(READY_LIMIT)),
+            json: Vec::new(),
         },
     )?;
 

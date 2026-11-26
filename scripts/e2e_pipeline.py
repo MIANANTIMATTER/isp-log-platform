@@ -177,6 +177,7 @@ def write_configs(workspace, changes=()):
                      ("poll_seconds: 15", "poll_seconds: 2"),
                      ("scrape_timeout_ms: 2000", "scrape_timeout_ms: 1000"),
                      ("smtp: 127.0.0.1:25 ", "smtp: 127.0.0.1:2525 "),
+                     ("control_socket: /run/isp-monitor/control.sock", "control_socket: /run/isp-monitor.sock"),
                      *changes):
         if old not in base:
             raise e.Failure(f"platform example no longer contains {old}")
@@ -567,6 +568,40 @@ def check_samples(p):
     return problems, measured
 
 
+def check_operator_commands(p):
+    """Step 1.10b4b1: an operator acknowledges an alert through the CLI. The history records who, from the
+    kernel's view of the caller, and the JSON API shows it."""
+    problems = []
+    if not p.wait_firing("unknown_sender_seen", lambda n: n >= 1, timeout=10):
+        return ["no UnknownSenderSeen alert to acknowledge"]
+    code, text = e.execute(p.collector, ["/isp/isp-monitor", "alerts", "--config", CONFIG], check=False)
+    listed = json.loads(text) if code == 0 else {}
+    firing = [a for a in listed.get("alerts", []) if a["rule"] == "unknown_sender_seen" and a["state"] == "firing"]
+    if not firing:
+        return [f"isp-monitor alerts listed no firing UnknownSenderSeen: {text[:200]}"]
+    subject = firing[0]["subject"]
+    code, text = e.execute(p.collector, ["/isp/isp-monitor", "acknowledge", "--config", CONFIG, "--rule",
+                                         "unknown_sender_seen", "--subject", subject, "--comment", "e2e check"],
+                           check=False)
+    if code != 0 or '"ok": true' not in text:
+        problems.append(f"acknowledge failed ({code}): {text[:200]}")
+    refused = e.execute(p.collector, ["/isp/isp-monitor", "silence", "--config", CONFIG, "--rule",
+                                      "unknown_sender_seen", "--subject", "no such subject", "--hours", "1"],
+                        check=False)[0]
+    if refused != 1:
+        problems.append(f"silencing an unknown alert exited {refused}, not 1")
+    api = json.loads(p.http(MONITOR_PORT, "/api/alerts")[1].split("\r\n\r\n", 1)[-1] or "{}")
+    shown = [a for a in api.get("alerts", []) if a["subject"] == subject and a.get("acknowledged")]
+    if not shown or "uid 0" not in shown[0]["acknowledged"]["by"]:
+        problems.append(f"/api/alerts does not show the acknowledgement: {shown}")
+    if not p.wait_history("unknown_sender_seen", lambda rows: rows.get("acknowledged", 0) >= 1, timeout=20):
+        problems.append("the acknowledgement is not in the history")
+    actor = p.sql("SELECT actor FROM isp_monitor.alert_events WHERE kind = 'acknowledged' LIMIT 1")
+    if "uid 0" not in actor:
+        problems.append(f"the history records {actor!r} as the actor")
+    return problems
+
+
 def check_monitor_restart(p):
     """Step 1.10b3a: a killed monitor takes its firing alerts back from the history, and announces nothing
     twice."""
@@ -807,6 +842,7 @@ def scenario_clean(workspace, lines):
     report, verify = p.finish()
     exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
     endpoint_problems, moved = check_endpoints(p, report)
+    endpoint_problems += check_operator_commands(p)
     endpoint_problems += check_monitor_restart(p)
     sample_problems, samples = check_samples(p)
     endpoint_problems += sample_problems

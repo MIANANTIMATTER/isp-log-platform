@@ -59,6 +59,7 @@ monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alert
   max_scrape_bytes: 4194304        # largest answer read from one service
   max_series: 50000                # series held in total; new ones beyond this are refused and counted
   disk_paths: [/, /data/parquet, /data/quarantine, /var/lib/kafka, /var/lib/pgsql]   # add the rsyslog archive mount
+  control_socket: /run/isp-monitor/control.sock   # operator commands; mode 0660, the group decides who
   email:                           # alert email; plain SMTP to a relay on loopback only, until D-26
     smtp: 127.0.0.1:25             # the server's own mail relay, which sends on to the ISP mail server
     from: isp-monitor@isp.example

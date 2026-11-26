@@ -20,6 +20,9 @@ const MAX_HEAD_BYTES: usize = 8192;
 
 type Check = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// A read-only document served at one path.
+pub type Document = Box<dyn Fn() -> String + Send + Sync>;
+
 /// What the endpoint serves.
 pub struct Endpoints {
     /// The plain text for `/metrics`.
@@ -28,6 +31,8 @@ pub struct Endpoints {
     pub health: Check,
     /// Readiness for `/ready`.
     pub ready: Check,
+    /// Further read-only JSON documents, by path, for example `isp-monitor`'s `/api/alerts`.
+    pub json: Vec<(&'static str, Document)>,
 }
 
 /// A service's own view of its state, shared with the endpoint.
@@ -122,7 +127,12 @@ pub struct Reply {
     pub status: u16,
     /// Body.
     pub body: String,
+    /// Media type of the body.
+    pub content_type: &'static str,
 }
+
+const TEXT: &str = "text/plain; charset=utf-8";
+const JSON: &str = "application/json";
 
 /// Answers one request head. Pure, so it is tested without sockets.
 #[must_use]
@@ -139,6 +149,7 @@ pub fn answer(head: &[u8], endpoints: &Endpoints) -> Reply {
         return Reply {
             status: 405,
             body: "only GET is supported\n".to_owned(),
+            content_type: TEXT,
         };
     }
     let path = target.split('?').next().unwrap_or("");
@@ -146,22 +157,33 @@ pub fn answer(head: &[u8], endpoints: &Endpoints) -> Reply {
         Ok(()) => Reply {
             status: 200,
             body: format!("{good}\n"),
+            content_type: TEXT,
         },
         Err(reason) => Reply {
             status: 503,
             body: format!("{reason}\n"),
+            content_type: TEXT,
         },
     };
     match path {
         "/metrics" => Reply {
             status: 200,
             body: (endpoints.metrics)(),
+            content_type: TEXT,
         },
         "/health" => check((endpoints.health)(), "ok"),
         "/ready" => check((endpoints.ready)(), "ready"),
-        _ => Reply {
-            status: 404,
-            body: "not found: use /metrics, /health or /ready\n".to_owned(),
+        _ => match endpoints.json.iter().find(|(route, _)| *route == path) {
+            Some((_, document)) => Reply {
+                status: 200,
+                body: document(),
+                content_type: JSON,
+            },
+            None => Reply {
+                status: 404,
+                body: "not found: use /metrics, /health or /ready\n".to_owned(),
+                content_type: TEXT,
+            },
         },
     }
 }
@@ -196,9 +218,10 @@ pub fn serve_listener(listener: &TcpListener, endpoints: &Endpoints) {
         let head = read_head(&mut stream);
         let reply = answer(&head, endpoints);
         let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             reply.status,
             reason_phrase(reply.status),
+            reply.content_type,
             reply.body.len(),
             if head.starts_with(b"HEAD ") {
                 ""
@@ -246,6 +269,7 @@ mod tests {
             metrics: Box::new(|| "isp_test_total 1\n".to_owned()),
             health: Box::new(move || health.health(Duration::from_secs(60))),
             ready: Box::new(move || ready.readiness(Duration::from_secs(60))),
+            json: Vec::new(),
         }
     }
 
@@ -274,6 +298,24 @@ mod tests {
         assert_eq!(answer(b"GET / HTTP/1.0\r\n\r\n", &e).status, 404);
         assert_eq!(answer(b"POST /ready HTTP/1.0\r\n\r\n", &e).status, 405);
         assert_eq!(answer(b"", &e).status, 405);
+    }
+
+    #[test]
+    fn a_json_route_answers_as_json_and_others_stay_404() {
+        let status = Arc::new(Status::default());
+        let mut e = endpoints(&status);
+        e.json
+            .push(("/api/alerts", Box::new(|| "{\"alerts\":[]}".to_owned())));
+        let reply = answer(b"GET /api/alerts HTTP/1.1\r\n\r\n", &e);
+        assert_eq!(
+            (reply.status, reply.body.as_str(), reply.content_type),
+            (200, "{\"alerts\":[]}", "application/json")
+        );
+        assert_eq!(answer(b"GET /api/other HTTP/1.1\r\n\r\n", &e).status, 404);
+        assert_eq!(
+            answer(b"GET /metrics HTTP/1.1\r\n\r\n", &e).content_type,
+            TEXT
+        );
     }
 
     #[test]

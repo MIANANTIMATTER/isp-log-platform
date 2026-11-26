@@ -734,6 +734,10 @@
             "pattern": "^/[A-Za-z0-9._/-]{0,255}$"
           }
         },
+        "control_socket": {
+          "description": "Unix socket for operator commands (acknowledge, silence). Mode 0660; its group decides who may use it.",
+          "$ref": "#/definitions/abs_path"
+        },
         "email": {
           "description": "Alert email over plain SMTP to a relay on loopback (ADR 0022). TLS to a remote server waits for D-26.",
           "type": "object",

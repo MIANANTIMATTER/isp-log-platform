@@ -164,7 +164,29 @@ Each rule and subject is one alert.
 - **Grouping:** the announced transitions of one poll become one message per alert name, kind and receiver
   groups, listing every subject. Ten devices that go silent in the same poll give one message. Devices that go
   silent in different polls give separate messages.
-- **Acknowledge and silence have no operator command yet.** The CLI and JSON API arrive in Step 1.10b4.
+- **Acknowledge and silence** are operator commands. See below.
+
+### Operator commands (Step 1.10b4b1)
+
+```bash
+C=/etc/isp-log-platform/platform.yaml
+isp-monitor alerts --config $C                                   # the open alerts, as JSON
+isp-monitor acknowledge --config $C --rule device_silent --subject dev-r36 --comment "site visit at 10:00"
+isp-monitor silence --config $C --rule disk_warning --subject /data/parquet --hours 4 --comment "migration"
+curl -s http://127.0.0.1:9620/api/alerts                         # the same list, read-only
+```
+
+- **Changes go only through `monitor.control_socket`.** The socket's file mode is 0660, so its owner and group
+  decide who may acknowledge and silence. Give the NOC operators that group.
+- **Who did it comes from the kernel.** The monitor reads the caller's user id from the socket, not from the
+  request, and records it with the comment in `isp_monitor.alert_events`, for example
+  `noc1 (uid 1001)`.
+- **Limits:**
+  - Only a firing alert can be acknowledged. An acknowledged alert stops repeating, and its resolution is still
+    sent.
+  - Any open alert can be silenced, for more than 0 and at most 168 hours.
+  - A refused command exits 1 with the reason.
+- **Reading is open on loopback:** `GET /api/alerts`, and `isp-monitor alerts`, which goes through the socket.
 - **Alerts survive a restart** once history is set up (below). Without `monitor.history`, a restart starts
   every alert again from pending.
 - **The rules file is read once, at start.** A change applies at the next restart. A restart with an invalid

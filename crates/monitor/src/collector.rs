@@ -331,6 +331,7 @@ mod tests {
             notify_groups: std::collections::BTreeSet::new(),
             email: None,
             recipients: BTreeMap::new(),
+            control_socket: None,
             history: None,
             targets,
         }

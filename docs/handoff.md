@@ -1,6 +1,6 @@
-# Handoff: end of Phase 1, Step 1.10b4a
+# Handoff: end of Phase 1, Step 1.10b4b1
 
-**State on 2026-11-26.** Steps 1.9 to 1.10b4a are finished (1.10b is in parts: see ADR 0022). Step 1.10b4b
+**State on 2026-11-26.** Steps 1.9 to 1.10b4b1 are finished (1.10b is in parts: see ADR 0022). Step 1.10b4b2
 waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 minutes each
 (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
 1.10b4 (ADR 0022).
@@ -30,10 +30,11 @@ waits for the owner's "go". Steps 1.10 to 1.12 are split into parts of about 40 
 3. **Quarantine records live only in Kafka** for 168 hours. A durable store and `NO_PARSER` replay are
    Step 1.10.
 
-## Next: Step 1.10b4b
+## Next: Step 1.10b4b2
 
-The CLI and loopback JSON API to list alerts, acknowledge and silence over a Unix socket that records the
-caller, and the controlled rules reload. Then 1.10b4c: the systemd watchdog, the "monitor restarted" email and
+The controlled rules reload: a new rules file is checked first, a bad one is refused and the running rules
+stay, and each reload is logged. The CLI, the JSON API, and acknowledge and silence over the control socket
+are in place. Then 1.10b4c: the systemd watchdog, the "monitor restarted" email and
 the `status.sh` check. Email to a loopback relay is in place (no real SMTP yet, D-26).
 Alert history (migration 4), samples kept 48 hours (migration 5) and one-minute summaries kept 30 days
 (migration 6) are in place (ADR 0022, [metrics reference](runbooks/metrics.md)). Then 1.10b4 (email, CLI and JSON API). There is no

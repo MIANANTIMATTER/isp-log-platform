@@ -167,6 +167,7 @@ pub fn run(config: &Path, inventory_path: &Path) -> Result<(), ForwardError> {
         metrics: Box::new(move || shared.metrics.render(&shared.producer.counters)),
         health: Box::new(|| Ok(())),
         ready: Box::new(move || probe.producer.kafka_reachable(&topic, READY_TIMEOUT)),
+        json: Vec::new(),
     };
     std::thread::spawn(move || metrics_http::serve_listener(&metrics_listener, &endpoints));
     let shared = context.clone();

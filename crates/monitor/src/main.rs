@@ -11,6 +11,7 @@ use monitor::MonitorError;
 use monitor::alerts::{Event, Lifecycle, Message, group};
 use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
+use monitor::control::{self, Command};
 use monitor::history::{History, MAX_BACKLOG};
 use monitor::mail::{Mailer, compose};
 use monitor::rules::RulesFile;
@@ -21,6 +22,9 @@ const USAGE: &str = "isp-monitor: the platform's own monitoring (ADR 0022)
 USAGE:
   isp-monitor run  --config platform.yaml [RULES]   poll every service and the disks, until SIGTERM
   isp-monitor once --config platform.yaml [RULES]   poll once and print the result as JSON
+  isp-monitor alerts --config platform.yaml         list the open alerts of the running monitor
+  isp-monitor acknowledge --config platform.yaml --rule ID --subject S [--comment TEXT]
+  isp-monitor silence --config platform.yaml --rule ID --subject S --hours N [--comment TEXT]
 
 RULES:
   --rules alert-rules.yaml   check these rules after every poll (configs/alert-rules.example.yaml)
@@ -30,8 +34,12 @@ It only reads: every other service's /metrics and /ready, the space on the confi
 its own copy of the rules and the inventory. Its own /metrics, /health and /ready are on monitor.listen.
 `once` sees a single poll, so the checks that count events over a window find nothing there.
 
+The operator commands use monitor.control_socket. Its file mode is 0660, so its group decides who may use
+them. The monitor records the caller's user id, as the kernel reports it, with every acknowledgement and
+silence. The open alerts are also at GET /api/alerts on monitor.listen.
+
 EXIT CODES:
-  0 ok   1 I/O error   2 usage or config error
+  0 ok   1 I/O error or a refused command   2 usage or config error
 ";
 
 fn now_ms() -> i64 {
@@ -194,6 +202,8 @@ fn run(
     let poll = settings.poll;
     let status = Arc::new(Status::default());
     let rendered = Arc::new(Mutex::new(String::new()));
+    let snapshot = Arc::new(Mutex::new("{\"alerts\":[]}".to_owned()));
+    let alerts = snapshot.clone();
     let (text, health, ready) = (rendered.clone(), status.clone(), status.clone());
     // Liveness allows a few slow polls. Readiness needs a poll within the last three intervals.
     let (health_limit, ready_limit) = (poll * 4 + Duration::from_secs(60), poll * 3);
@@ -203,8 +213,27 @@ fn run(
             metrics: Box::new(move || text.lock().unwrap_or_else(PoisonError::into_inner).clone()),
             health: Box::new(move || health.health(health_limit)),
             ready: Box::new(move || ready.readiness(ready_limit)),
+            json: vec![(
+                "/api/alerts",
+                Box::new(move || {
+                    alerts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                }),
+            )],
         },
     )?;
+    let commands = match (&settings.control_socket, rules.is_some()) {
+        (Some(path), true) => Some(control::serve(path, snapshot.clone())?),
+        (Some(_), false) => {
+            eprintln!(
+                "isp-monitor: no rules, so no alerts to act on: the control socket is not opened"
+            );
+            None
+        }
+        (None, _) => None,
+    };
     let recipients = settings.recipients.clone();
     let mut mailer = settings.email.clone().map(Mailer::new);
     let mut collector = Collector::new(settings);
@@ -256,9 +285,52 @@ fn run(
             None => status.set_ready(),
         }
         *rendered.lock().unwrap_or_else(PoisonError::into_inner) = text;
+        if let Some(rules) = rules.as_ref() {
+            *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
+                control::alerts_json(&rules.lifecycle, now);
+        }
         while started.elapsed() < poll && !stop.load(Ordering::Relaxed) {
+            if let (Some(commands), Some(rules)) = (commands.as_ref(), rules.as_mut()) {
+                while let Ok(command) = commands.try_recv() {
+                    handle(command, rules, &snapshot);
+                }
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+    Ok(())
+}
+
+/// One operator change, applied between polls. The event goes to the log and the history at once.
+fn handle(command: Command, rules: &mut Rules, snapshot: &Mutex<String>) {
+    let now = now_ms();
+    let (answer, event) =
+        control::apply(&mut rules.lifecycle, command.request, &command.actor, now);
+    if let Some(event) = event {
+        log_events(std::slice::from_ref(&event));
+        if let Some(history) = rules.history.as_mut() {
+            history.record(std::slice::from_ref(&event));
+            history.sync(&mut rules.lifecycle, now);
+        }
+        *snapshot.lock().unwrap_or_else(PoisonError::into_inner) =
+            control::alerts_json(&rules.lifecycle, now);
+    }
+    let _ = command.reply.send(answer);
+}
+
+/// Runs one operator command against the running monitor and prints its answer.
+fn operate(settings: &MonitorSettings, request: &serde_json::Value) -> Result<(), MonitorError> {
+    let path = settings.control_socket.as_ref().ok_or_else(|| {
+        MonitorError::Config("monitor.control_socket is not set in the platform config".to_owned())
+    })?;
+    let answer = control::call(path, request)?;
+    let value: serde_json::Value = serde_json::from_str(&answer)
+        .map_err(|e| MonitorError::Io(format!("unreadable answer: {e}")))?;
+    println!("{}", serde_json::to_string_pretty(&value).unwrap_or(answer));
+    if value.get("ok") == Some(&serde_json::Value::Bool(false)) {
+        return Err(MonitorError::Io(
+            "the monitor refused the command".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -267,6 +339,12 @@ fn execute() -> Result<(), MonitorError> {
     let mut args = std::env::args().skip(1);
     let (mut command, mut config) = (None::<String>, None::<PathBuf>);
     let (mut rules, mut inventory) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut rule, mut subject, mut comment, mut hours) =
+        (None::<String>, None::<String>, String::new(), None::<f64>);
+    let text = |args: &mut std::iter::Skip<std::env::Args>, flag: &str| {
+        args.next()
+            .ok_or_else(|| MonitorError::Config(format!("{flag} needs a value")))
+    };
     let value = |args: &mut std::iter::Skip<std::env::Args>, flag: &str| {
         args.next()
             .map(PathBuf::from)
@@ -285,12 +363,51 @@ fn execute() -> Result<(), MonitorError> {
             "--config" => config = Some(value(&mut args, "--config")?),
             "--rules" => rules = Some(value(&mut args, "--rules")?),
             "--inventory" => inventory = Some(value(&mut args, "--inventory")?),
-            "run" | "once" if command.is_none() => command = Some(arg),
+            "--rule" => rule = Some(text(&mut args, "--rule")?),
+            "--subject" => subject = Some(text(&mut args, "--subject")?),
+            "--comment" => comment = text(&mut args, "--comment")?,
+            "--hours" => {
+                hours = Some(
+                    text(&mut args, "--hours")?
+                        .parse()
+                        .map_err(|_| MonitorError::Config("--hours needs a number".to_owned()))?,
+                );
+            }
+            "run" | "once" | "alerts" | "acknowledge" | "silence" if command.is_none() => {
+                command = Some(arg);
+            }
             other => return Err(MonitorError::Config(format!("unknown option {other}"))),
         }
     }
     let config = config.ok_or_else(|| MonitorError::Config("--config is required".to_owned()))?;
     let settings = MonitorSettings::load(&config)?;
+    let target = |rule: Option<String>, subject: Option<String>| match (rule, subject) {
+        (Some(rule), Some(subject)) => Ok((rule, subject)),
+        _ => Err(MonitorError::Config(
+            "--rule and --subject are required".to_owned(),
+        )),
+    };
+    match command.as_deref() {
+        Some("alerts") => return operate(&settings, &serde_json::json!({"op": "list"})),
+        Some("acknowledge") => {
+            let (rule, subject) = target(rule, subject)?;
+            return operate(
+                &settings,
+                &serde_json::json!({"op": "acknowledge", "rule": rule, "subject": subject, "comment": comment}),
+            );
+        }
+        Some("silence") => {
+            let (rule, subject) = target(rule, subject)?;
+            let hours =
+                hours.ok_or_else(|| MonitorError::Config("--hours is required".to_owned()))?;
+            return operate(
+                &settings,
+                &serde_json::json!({"op": "silence", "rule": rule, "subject": subject,
+                                    "hours": hours, "comment": comment}),
+            );
+        }
+        _ => {}
+    }
     let rules = Rules::load(&config, rules.as_deref(), inventory.as_deref(), &settings)?;
     match command.as_deref() {
         Some("run") => {
@@ -302,7 +419,9 @@ fn execute() -> Result<(), MonitorError> {
             run(settings, rules, &stop)
         }
         Some("once") => once(settings, rules),
-        _ => Err(MonitorError::Config("expected run or once".to_owned())),
+        _ => Err(MonitorError::Config(
+            "expected run, once, alerts, acknowledge or silence".to_owned(),
+        )),
     }
 }
 

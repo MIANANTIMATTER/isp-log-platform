@@ -80,6 +80,7 @@ struct MonitorDoc {
     disk_paths: Vec<PathBuf>,
     history: Option<HistoryDoc>,
     email: Option<EmailDoc>,
+    control_socket: Option<PathBuf>,
 }
 
 /// Alert email (ADR 0022 decision 10). Plain SMTP to a relay on loopback only, until the owner's SMTP details
@@ -153,6 +154,8 @@ pub struct MonitorSettings {
     pub email: Option<EmailSettings>,
     /// Addresses of each receiver group.
     pub recipients: BTreeMap<String, Vec<String>>,
+    /// The Unix socket for operator commands, if set.
+    pub control_socket: Option<PathBuf>,
     /// Services to poll.
     pub targets: Vec<Target>,
 }
@@ -317,6 +320,7 @@ impl MonitorSettings {
             )));
         }
         Ok(Self {
+            control_socket: m.control_socket,
             email,
             recipients,
             history,

@@ -110,7 +110,8 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 | 1.10b3b1 | Samples (migration 5), with bounded retention in batches, measured |
 | 1.10b3b2 | One-minute summaries kept 30 days, with bounded retention |
 | 1.10b4a | Email over SMTP to a relay on loopback, retried and reported on `/ready`; end to end with a mail catcher: a silent device gives one email, then a resolved email |
-| 1.10b4b | CLI and loopback JSON API, acknowledge and silence over a Unix socket, the controlled rules reload |
+| 1.10b4b1 | CLI and loopback JSON API, acknowledge and silence over a Unix socket that records the caller |
+| 1.10b4b2 | The controlled rules reload |
 | 1.10b4c | systemd unit with watchdog, "monitor restarted" email, `status.sh` check |
 
 ## Notes from Step 1.10b2a
@@ -199,6 +200,16 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   cannot hold a line break, and addresses may hold only plain characters.
 - **Bounded:** at most 1,000 emails wait, and the oldest are dropped and counted. At most 20 are sent per poll.
   A failed send waits 30 s. After 3 failures in a row, `/ready` says email is failing.
+
+## Notes from Step 1.10b4b1
+
+- **Reading:** `GET /api/alerts` on `monitor.listen`. The shared HTTP code in `kafka-io` gained optional
+  read-only JSON routes. The other services serve none.
+- **Changes** go only through the Unix socket `monitor.control_socket`, mode 0660. The caller is the user id
+  from `SO_PEERCRED`, with its name from `/etc/passwd`. A caller cannot claim another name.
+- **The main loop owns the alerts.** The socket thread hands each change over a channel and waits at most
+  10 s, so no lock is held across a poll.
+- **A stale socket is replaced at start.** Any other file at the path is refused and left alone.
 
 ## Rollback
 
