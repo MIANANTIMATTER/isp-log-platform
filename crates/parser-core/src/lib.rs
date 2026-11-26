@@ -304,6 +304,8 @@ fn quarantine_with_length(
             stream: ingest.stream.to_owned(),
             position: ingest.position,
         }),
+        // Set by the ingest worker from the envelope (ADR 0023).
+        ingest_id: String::new(),
     }))
 }
 

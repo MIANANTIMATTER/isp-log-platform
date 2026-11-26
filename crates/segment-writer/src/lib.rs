@@ -8,6 +8,7 @@
 
 pub mod cli;
 pub mod manifest;
+pub mod quarantine;
 pub mod schema;
 pub mod writer;
 

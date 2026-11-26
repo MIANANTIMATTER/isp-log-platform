@@ -1,0 +1,97 @@
+# ADR 0023: Durable quarantine store and replay
+
+- **Status:** Proposed (Phase 1 Step 1.10c; not applied to production)
+- **Date:** 2026-11-26
+- **Decided by:** the owner's requirements for Step 1.10c, 2026-11-26
+- **Changes:** `QuarantineRecord` (new field), catalog migration 8, a new file kind under `storage.quarantine_root`
+
+## Context
+
+The ingest worker writes every record it cannot accept to `quarantine.events`, with the original bytes and
+the reason (ADR 0021). Kafka keeps that topic for 168 hours (`kafka.quarantine_retention_hours`). After that
+the records are gone. A record quarantined as `NO_PARSER` can then never be searched, even after its parser
+exists. Reconciliation also reads the whole topic, so its quarantine count shrinks once retention expires.
+
+The owner's requirements, 2026-11-26:
+- keep quarantined records beyond Kafka retention, under `/data/quarantine` with catalog rows, and never
+  delete them automatically;
+- replay the replayable reasons through the worker's normal path, exactly once, bounded, resumable and
+  counted;
+- give admins a listing and a sample export, and never show quarantine to normal users;
+- let reconciliation count the store;
+- test retention expiry, exactly-once replay, a crash mid-replay, and disk-full.
+
+The catalog holds metadata only (ADR 0006), and a test enforces it.
+
+## Decision
+
+1. **Files hold the records, and the catalog holds their metadata.**
+   - Quarantine files are Parquet under `storage.quarantine_root`. They hold every field of the record, the
+     original bytes included.
+   - The catalog gets one row per file, `isp_catalog.quarantine_files`, and one row per record,
+     `isp_catalog.quarantined_records`. A record row holds the quarantine id, ingest id, reason, tenant,
+     device, receive time, archive reference, length, truncation flag, and file and row number.
+   - No payload and no `reason_detail` go in the catalog, because the detail can quote field values. The
+     metadata-only test stays as it is.
+2. **A record is stored once.** `quarantine_id` (`<stream>@<position>`) is unique in the catalog. A copy read
+   again after a crash is detected, counted and not stored twice.
+3. **The ingest id is added to `QuarantineRecord`** as field 55, `ingest_id`, set by the worker from the
+   envelope. Adding a field breaks no reader. It joins a quarantined line to its forward receipt (ADR 0020).
+4. **File format.**
+   - **Columns:** one per record field, plus the Kafka topic, partition and offset.
+   - **Sorting:** rows are in arrival order.
+   - **Footer:** the format version, `QUARANTINE_FORMAT_VERSION = 1`, and the row count.
+   - **Writing:** each file is written to `.inprogress/`, synced, renamed into
+     `<root>/YYYY/MM/DD/`, and the directory is synced.
+   - **Checksum:** the catalog keeps the file's SHA-256 and size.
+   - **Permissions:** files are mode 0600 and directories 0700, for the writer's user.
+5. **Never deleted automatically.**
+   - No code removes a quarantine file or row.
+   - No role is granted `DELETE` on the quarantine tables.
+   - Removal needs an owner decision and the database owner.
+6. **Access.**
+   - `catalog_writer` may insert, and read what it needs to check a registration.
+   - `catalog_admin` and `catalog_auditor` may read.
+   - `catalog_reader`, which normal users' search uses, gets nothing. That is the Phase 2 rule.
+7. **Replayable reasons** (Step 1.10c4) are the ones a configuration or parser change can fix: `NO_PARSER`,
+   `UNKNOWN_DEVICE`, `DEVICE_DISABLED`, `DEVICE_IDENTITY_MISMATCH`, `UNSUPPORTED_FORMAT`,
+   `AMBIGUOUS_TIMESTAMP`, `NAT_POOL_MISMATCH` and `CLOCK_SKEW`. Damaged input would only be quarantined
+   again, so it is not replayable: empty, too large, invalid UTF-8, missing header, truncated, malformed,
+   invalid IP, port or timestamp, missing NAT translation, field too long, invalid envelope, invalid field.
+8. **Replay needs a marker** (Step 1.10c4, recorded here so the store is built for it). The worker remembers
+   every committed ingest id, so a line sent again with the same id would be dropped as a repeat. A replayed
+   line therefore carries a replay generation in its envelope. The worker then treats
+   `(ingest id, generation)` as the identity. The design is completed in an addendum before 1.10c4 is built.
+
+## Plan
+
+| Part | Scope |
+|---|---|
+| 1.10c1 | This ADR, `QuarantineRecord.ingest_id`, migration 8, the file format, registration in the catalog. Unit and integration tests |
+| 1.10c2 | The store service: `quarantine.events` into files, catalog rows and offsets in one PostgreSQL transaction; crash and disk-full; end to end with a Kafka retention expiry |
+| 1.10c3 | Admin listing by reason and device, sample export, reconciliation counting the store |
+| 1.10c4 | Replay: the envelope marker, exactly once, bounded, resumable, counted; end to end with a crash mid-replay |
+
+## Options considered
+
+| Option | Result |
+|---|---|
+| Keep quarantine only in Kafka, with longer retention | Rejected: still expires, costs broker disk, and gives no listing |
+| Original bytes in catalog rows | Rejected: the catalog is metadata only (ADR 0006) |
+| One catalog row per file only, records only in files | Rejected: exactly-once replay and the admin listing need per-record state |
+| **Parquet files plus per-record metadata rows** | **Chosen** |
+
+## Consequences
+
+- One catalog row per quarantined record, about 150 bytes with indexes. A device with no parser sends all its
+  lines to quarantine, so volume is measured in 1.10c2 and watched with a disk alert (ADR 0022).
+- Quarantine files hold real log lines, so they get the same care as the archive: no copies in the repository
+  or in reports.
+- **Truncated records.** A record longer than `quarantine_payload_limit_bytes` keeps only its first bytes. Its
+  `raw_archive_ref` points to its Kafka position, which also expires. Replaying it needs the full line from
+  the archive, which is settled with D-08 before 1.10c4 replays such records.
+
+## Rollback
+
+Stop the store service. Kafka keeps `quarantine.events` for 168 hours as before. Migration 8 only adds tables
+and a proto field. Stored files and rows stay.

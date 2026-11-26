@@ -205,6 +205,9 @@ message QuarantineRecord {
   uint64 raw_length = 52;
   string raw_archive_ref = 53;
   IngestRef ingest_ref = 54;
+  // The forward's receipt id of the line (IngestEnvelope.ingest_id, ADR 0020), so that a quarantined line
+  // can be joined to its receipt and replayed exactly once (ADR 0023). Empty when the envelope was unusable.
+  string ingest_id = 55;
 }
 
 // One received log line, as stored in the raw.syslog topic (ADR 0019).

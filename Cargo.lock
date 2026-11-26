@@ -307,6 +307,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "inventory",
+ "pbjson-types",
  "postgres",
  "segment-writer",
  "serde",

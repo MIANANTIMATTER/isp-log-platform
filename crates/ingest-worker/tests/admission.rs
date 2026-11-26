@@ -174,6 +174,10 @@ fn every_reason_is_produced_through_the_worker_with_the_original_bytes() {
                     {
                         failures.push(format!("{}: evidence was not kept", case.id));
                     }
+                    // ADR 0023: the forward's receipt id travels with the record.
+                    if record.ingest_id != format!("{:032x}", 1) {
+                        failures.push(format!("{}: ingest id {:?}", case.id, record.ingest_id));
+                    }
                     seen.insert(want.to_owned());
                 }
                 (Output::Event(bytes), None) => {

@@ -76,7 +76,7 @@ fn broker_time(ms: Option<i64>) -> Timestamp {
     }
 }
 
-fn encode(outcome: ParseOutcome, reference: Option<String>) -> Output {
+fn encode(outcome: ParseOutcome, reference: Option<String>, ingest_id: &str) -> Output {
     match outcome {
         ParseOutcome::Event(mut event) => {
             if let Some(reference) = reference {
@@ -90,6 +90,7 @@ fn encode(outcome: ParseOutcome, reference: Option<String>) -> Output {
             {
                 record.raw_archive_ref = reference;
             }
+            ingest_id.clone_into(&mut record.ingest_id);
             let reason = record.reason;
             Output::Quarantine(record.encode_to_vec(), reason)
         }
@@ -142,7 +143,11 @@ fn invalid_envelope(
         partition: record.partition,
         offset: record.offset,
         ingest_id,
-        output: encode(outcome, None),
+        output: encode(
+            outcome,
+            None,
+            inner.as_ref().map_or("", |e| e.ingest_id.as_str()),
+        ),
         observation,
     }
 }
@@ -191,7 +196,7 @@ pub fn process(engine: &Engine<'_>, stream: &str, record: &RawRecord) -> Process
         partition: record.partition,
         offset: record.offset,
         ingest_id: parse_ingest_id(&envelope.ingest_id),
-        output: encode(outcome, reference),
+        output: encode(outcome, reference, &envelope.ingest_id),
         observation,
     }
 }

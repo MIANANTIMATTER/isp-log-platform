@@ -11,6 +11,7 @@ pub mod cli;
 pub mod config;
 pub mod inventory_sync;
 pub mod migrate;
+pub mod quarantine;
 pub mod reconcile;
 pub mod register;
 

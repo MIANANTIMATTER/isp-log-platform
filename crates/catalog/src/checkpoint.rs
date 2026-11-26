@@ -96,7 +96,7 @@ pub fn load_progress(
 }
 
 /// Compares the stored offsets with the expected ones. `None` means this update already applied.
-fn check_offsets(
+pub(crate) fn check_offsets(
     tx: &mut Transaction<'_>,
     group: &str,
     topic: &str,

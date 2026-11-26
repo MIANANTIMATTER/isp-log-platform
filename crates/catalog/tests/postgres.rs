@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 7));
+    assert_eq!((again.applied, again.version), (0, 8));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (7, 7));
+    assert_eq!((report.applied, report.version), (8, 8));
 }
 
 #[test]
@@ -433,6 +433,136 @@ fn monitor_history_is_append_only_and_its_role_sees_nothing_else() {
         )
         .expect_err("a refusal without its reason");
     assert_eq!(unexplained.code().expect("database error").code(), "23514");
+}
+
+fn quarantined(
+    n: u64,
+    reason: common::canonical::v1::QuarantineReason,
+) -> segment_writer::quarantine::StoredRecord {
+    use common::canonical::v1::{IngestRef, QuarantineRecord};
+    segment_writer::quarantine::StoredRecord {
+        record: QuarantineRecord {
+            quarantine_id: format!("kafka:raw.syslog:topic-id/0@{n}"),
+            tenant_id: TENANT.to_owned(),
+            schema_version: 1,
+            receive_time_utc: Some(pbjson_types::Timestamp {
+                seconds: 1_800_000_000 + i64::try_from(n).expect("small"),
+                nanos: 0,
+            }),
+            device_id: "dev-e2e-r1".to_owned(),
+            source_address: "192.0.2.10".to_owned(),
+            reason: reason as i32,
+            raw_payload: b"<134>fictional line".to_vec(),
+            raw_length: 19,
+            raw_archive_ref: format!("archive-ref-{n}"),
+            ingest_ref: Some(IngestRef {
+                stream: "kafka:raw.syslog:topic-id/0".to_owned(),
+                position: n,
+            }),
+            ingest_id: format!("{n:032x}"),
+            ..QuarantineRecord::default()
+        },
+        topic: "quarantine.events".to_owned(),
+        partition: 0,
+        offset: i64::try_from(n).expect("small"),
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn quarantine_files_register_once_and_only_admins_read_them() {
+    use common::canonical::v1::QuarantineReason;
+    use segment_writer::quarantine::write_file;
+    let db = TestDb::new("quarantine");
+    let root = db.dir.join("quarantine");
+    let first: Vec<_> = (0..3)
+        .map(|n| {
+            quarantined(
+                n,
+                if n == 2 {
+                    QuarantineReason::UnknownDevice
+                } else {
+                    QuarantineReason::NoParser
+                },
+            )
+        })
+        .collect();
+    let file = write_file(&root, "2027/01/15", "qs0-0-0", "qs0", &first).expect("write");
+    let mut writer = db.login("catalog_writer");
+    let mut tx = writer.transaction().expect("begin");
+    catalog::quarantine::register(&mut tx, &file, "qs0").expect("register");
+    tx.commit().expect("commit");
+    let ids: Vec<String> = first
+        .iter()
+        .map(|r| r.record.quarantine_id.clone())
+        .collect();
+    assert_eq!(
+        catalog::quarantine::known_ids(&mut writer, &ids)
+            .expect("known")
+            .len(),
+        3
+    );
+
+    // A file that repeats one stored record is refused, and nothing of it stays.
+    let second: Vec<_> = (2..5)
+        .map(|n| quarantined(n, QuarantineReason::NoParser))
+        .collect();
+    let again = write_file(&root, "2027/01/15", "qs0-0-2", "qs0", &second).expect("write");
+    let mut tx = writer.transaction().expect("begin");
+    assert!(catalog::quarantine::register(&mut tx, &again, "qs0").is_err());
+    drop(tx);
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.quarantine_files"),
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.quarantined_records"),
+        3
+    );
+    let mut empty = again.clone();
+    empty.records.clear();
+    assert!(matches!(
+        catalog::quarantine::register(&mut writer, &empty, "qs0"),
+        Err(CatalogError::Invalid(_))
+    ));
+
+    // Admins and auditors read counts by reason; normal users see nothing; nobody deletes.
+    let mut admin = db.login("catalog_admin");
+    let rows = admin
+        .query(
+            "SELECT reason, count(*) FROM isp_catalog.quarantined_records GROUP BY reason ORDER BY reason",
+            &[],
+        )
+        .expect("admin reads");
+    let counts: Vec<(String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    assert_eq!(
+        counts,
+        [
+            ("NO_PARSER".to_owned(), 2),
+            ("UNKNOWN_DEVICE".to_owned(), 1)
+        ]
+    );
+    let mut reader = db.login("catalog_reader");
+    for sql in [
+        "SELECT * FROM isp_catalog.quarantined_records",
+        "SELECT * FROM isp_catalog.quarantine_files",
+    ] {
+        denied(&mut reader, sql);
+    }
+    for sql in [
+        "DELETE FROM isp_catalog.quarantined_records",
+        "UPDATE isp_catalog.quarantined_records SET reason = 'NO_PARSER'",
+        "DELETE FROM isp_catalog.quarantine_files",
+    ] {
+        denied(&mut writer, sql);
+    }
+    denied(&mut admin, "DELETE FROM isp_catalog.quarantined_records");
+    let mut auditor = db.login("catalog_auditor");
+    let stored: i64 = auditor
+        .query_one("SELECT count(*) FROM isp_catalog.quarantined_records", &[])
+        .expect("auditor reads")
+        .get(0);
+    assert_eq!(stored, 3);
 }
 
 #[test]
@@ -890,7 +1020,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=7 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=8 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);
