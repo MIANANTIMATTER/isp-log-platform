@@ -4,7 +4,7 @@
 //! passes. Each logical record (one ingest id, or one raw record without an id) must have exactly
 //! one output, and each parsed record must be in exactly one searchable segment.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +47,12 @@ pub struct PipelineReport {
     pub quarantine_by_reason: BTreeMap<String, u64>,
     /// Records the segment writer refused and quarantined.
     pub writer_quarantined: u64,
+    /// Quarantined records of these topics in the durable store (ADR 0023).
+    pub quarantine_stored: u64,
+    /// Stored records whose Kafka copy has expired. They count as quarantined.
+    pub quarantine_only_in_store: u64,
+    /// Records in `quarantine.events` the store has not written yet. 0 once it has caught up.
+    pub quarantine_not_stored: u64,
     /// Logical records with no output yet.
     pub without_output: u64,
     /// Logical records with more than one output.
@@ -180,8 +186,9 @@ fn read_outputs(
     prefix: &str,
     ledger: &mut Ledger,
     report: &mut PipelineReport,
-) -> Result<(), ServiceError> {
+) -> Result<HashSet<String>, ServiceError> {
     let (mut parsed, mut unknown) = (0u64, 0u64);
+    let mut ledger_topic_ids: HashSet<String> = HashSet::new();
     read_topic(settings, &settings.normalized_topic, |_, _, payload| {
         parsed += 1;
         let found = CanonicalEvent::decode(payload).ok().and_then(|e| {
@@ -203,11 +210,13 @@ fn read_outputs(
     })?;
     let (mut quarantined, mut from_writer) = (0u64, 0u64);
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
+    let in_topic = &mut ledger_topic_ids;
     read_topic(settings, &settings.quarantine_topic, |_, _, payload| {
         let Ok(record) = QuarantineRecord::decode(payload) else {
             unknown += 1;
             return Ok(());
         };
+        in_topic.insert(record.quarantine_id.clone());
         let reference = record.ingest_ref.as_ref();
         if reference.is_some_and(|r| r.stream.contains(settings.normalized_topic.as_str())) {
             from_writer += 1;
@@ -241,6 +250,67 @@ fn read_outputs(
     report.writer_quarantined = from_writer;
     report.quarantine_by_reason = reasons;
     report.unknown_outputs = unknown;
+    Ok(ledger_topic_ids)
+}
+
+/// Adds the durable quarantine store (ADR 0023): a stored record whose Kafka copy has expired is still a
+/// quarantined record, so `archive lines = parsed + quarantined + discards + queued` keeps holding.
+fn read_store(
+    catalog: &CatalogConfig,
+    settings: &KafkaSettings,
+    prefix: &str,
+    in_topic: &HashSet<String>,
+    ledger: &mut Ledger,
+    report: &mut PipelineReport,
+) -> Result<(), ServiceError> {
+    let mut client = catalog.connect()?;
+    let writer_prefix = format!("kafka:{}:", settings.normalized_topic);
+    let limit = i64::try_from(MAX_RECORDS).unwrap_or(i64::MAX);
+    let rows = client
+        .query(
+            "SELECT quarantine_id, reason FROM isp_catalog.quarantined_records
+             WHERE left(quarantine_id, length($1)) = $1 OR left(quarantine_id, length($2)) = $2
+             LIMIT $3::bigint + 1",
+            &[&prefix, &writer_prefix, &limit],
+        )
+        .map_err(|e| ServiceError::Io(format!("catalog: {e}")))?;
+    if rows.len() as u64 > MAX_RECORDS {
+        return Err(ServiceError::Io(format!(
+            "more than {MAX_RECORDS} stored quarantine records; continuous reconciliation is Step 1.10e"
+        )));
+    }
+    let mut stored_ids = HashSet::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.get(0);
+        report.quarantine_stored += 1;
+        stored_ids.insert(id.clone());
+        if in_topic.contains(&id) {
+            continue;
+        }
+        report.quarantine_only_in_store += 1;
+        if id.starts_with(&writer_prefix) {
+            report.writer_quarantined += 1;
+            continue;
+        }
+        report.quarantined += 1;
+        *report.quarantine_by_reason.entry(row.get(1)).or_default() += 1;
+        // `<stream>@<position>`: the raw record, if Kafka still has it, now has its output.
+        let found = id.rsplit_once('@').and_then(|(stream, position)| {
+            ledger.find(raw_partition(stream, prefix)?, position.parse().ok()?)
+        });
+        if let Some(index) = found {
+            if let Some(count) = ledger.outputs.get_mut(index) {
+                *count = count.saturating_add(1);
+            }
+            if let Some(kind) = ledger.kinds.get_mut(index) {
+                *kind = OUTPUT_QUARANTINE;
+            }
+        }
+    }
+    report.quarantine_not_stored = in_topic
+        .iter()
+        .filter(|id| !stored_ids.contains(*id))
+        .count() as u64;
     Ok(())
 }
 
@@ -351,7 +421,15 @@ pub fn reconcile(
 
     let mut report = PipelineReport::default();
     let mut ledger = read_raw(&settings, &mut report)?;
-    read_outputs(&settings, &prefix, &mut ledger, &mut report)?;
+    let in_topic = read_outputs(&settings, &prefix, &mut ledger, &mut report)?;
+    read_store(
+        &catalog,
+        &settings,
+        &prefix,
+        &in_topic,
+        &mut ledger,
+        &mut report,
+    )?;
     read_segments(&catalog, &prefix, &mut ledger, &mut report)?;
     settle(&ledger, &mut report);
 

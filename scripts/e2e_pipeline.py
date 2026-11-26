@@ -163,6 +163,7 @@ while True:
     threading.Thread(target=serve, args=(conn,), daemon=True).start()
 '''
 MAIL_DIR = f"{LOG_DIR}/mail"
+STORE_PORT = 9630
 
 
 def write_configs(workspace, changes=()):
@@ -176,6 +177,7 @@ def write_configs(workspace, changes=()):
                      ("max_buffered_bytes: 1073741824", "max_buffered_bytes: 268435456"),
                      ("poll_seconds: 15", "poll_seconds: 2"),
                      ("scrape_timeout_ms: 2000", "scrape_timeout_ms: 1000"),
+                     ("checkpoint_seconds: 30 ", "checkpoint_seconds: 3 "),
                      ("smtp: 127.0.0.1:25 ", "smtp: 127.0.0.1:2525 "),
                      ("control_socket: /run/isp-monitor/control.sock", "control_socket: /run/isp-monitor.sock"),
                      *changes):
@@ -304,9 +306,27 @@ class Pipeline:
             time.sleep(2)
         return []
 
+    def start_store(self):
+        """The durable quarantine store (Step 1.10c2, ADR 0023)."""
+        self.spawn("qstore", f"/isp/isp-segment-writer quarantine-store --config {CONFIG}")
+
+    def stored(self):
+        """Quarantined records in the durable store's catalog."""
+        return int(self.sql("SELECT count(*) FROM isp_catalog.quarantined_records") or 0)
+
+    def wait_stored(self, want, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline and self.stored() != want:
+            time.sleep(1)
+        return self.stored() == want
+
+    def store_counter(self, name):
+        return gauge_sum(self.http(STORE_PORT, "/metrics")[1], f"isp_quarantine_store_{name}_total")
+
     def start_services(self):
         self.start_worker()
         self.start_writers()
+        self.start_store()
         self.start_monitor()
 
     def monitor_value(self, name, target):
@@ -932,6 +952,7 @@ def scenario_device_silent(workspace, _lines):
     p = Pipeline(workspace)
     p.start_worker()
     p.start_writers()
+    p.start_store()
     p.start_monitor(inventory="/cfg/devices-monitor.yaml")
     p.stack.synth(2000, repeat_percent=0)
     p.stack.send()
@@ -958,6 +979,88 @@ def scenario_device_silent(workspace, _lines):
                     subjects=[m["subject"] for m in device_mails][:6],
                     emails_in_total=len(mails), email_sent=gauge_sum(p.http(MONITOR_PORT, "/metrics")[1],
                                                                      "isp_monitor_email_sent_total"))
+
+
+def scenario_quarantine_store(workspace, lines):
+    """Step 1.10c2 (ADR 0023): every quarantined record reaches the durable store exactly once, even when
+    the store is killed mid-write, and it stays there after Kafka has dropped the topic's records."""
+    p = Pipeline(workspace)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0, unknown_lines=500)
+    thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
+    time.sleep(4)
+    progress("quarantine store: killed mid-write")
+    p.kill9("qstore")
+    thread.join()
+    if "report" not in holder:
+        raise e.Failure("sender failed")
+    report, verify = p.finish()
+    expected = report["quarantined"] + report["writer_quarantined"]
+    stored_once = p.wait_stored(expected)
+    stored_before = p.stored()
+    reasons = p.sql("SELECT string_agg(reason || '=' || n, ',' ORDER BY reason) FROM "
+                    "(SELECT reason, count(*) n FROM isp_catalog.quarantined_records GROUP BY reason) r")
+    # Kafka retention expiry, simulated: every record of quarantine.events is deleted.
+    progress("quarantine store: deleting the topic's records")
+    offsets = {"version": 1, "partitions": [{"topic": "quarantine.events", "partition": n, "offset": -1}
+                                            for n in range(PARTITIONS)]}
+    e.put_text(p.stack.kafka, "/tmp/delete-records.json", json.dumps(offsets))
+    code, text = e.execute(p.stack.kafka, ["/opt/kafka/bin/kafka-delete-records.sh", "--bootstrap-server",
+                                           e.KAFKA_LOCAL, "--offset-json-file", "/tmp/delete-records.json"],
+                           check=False)
+    # Step 1.10c3: reconciliation counts the store, so the archive still adds up without the topic.
+    after = p.reconcile(archive=True)
+    left_in_kafka = after["quarantined"] - after["quarantine_only_in_store"]
+    archive_still_adds_up = after.get("archive_unexplained") == 0 and \
+        after["quarantine_only_in_store"] == report["quarantined"] + report["writer_quarantined"]
+    # The admin listing and a sample export, with an admin login. Counts only reach the report.
+    admin = ["--config", CONFIG, "--user", ADMIN, "--password-file", PASSWORD_FILE]
+    code_list, listing = e.execute(p.collector, ["/isp/isp-catalog", "quarantine-list", *admin], check=False)
+    listed = re.search(r"^quarantine records=(\d+)", listing, re.M)
+    listing_ok = code_list == 0 and listed is not None and int(listed.group(1)) == expected
+    code_export, exported = e.execute(p.collector, ["/isp/isp-catalog", "quarantine-export", *admin, "--reason",
+                                                    "UNKNOWN_DEVICE", "--limit", "25", "--out", "/run/sample.jsonl"],
+                                      check=False)
+    sample = e.shell(p.collector, "wc -l < /run/sample.jsonl; stat -c %a /run/sample.jsonl", check=False)[1].split()
+    export_ok = code_export == 0 and sample[:2] == ["25", "600"]
+    # D-40: a caught-up writer must also survive its topic's retention expiry. Its committed offset is past the
+    # last commit marker, so a restart finds it valid and does not stop.
+    offsets["partitions"] = [{"topic": "normalized.events", "partition": n, "offset": -1} for n in range(PARTITIONS)]
+    time.sleep(8)  # at least two writer checkpoints, so the offsets past the markers are committed
+    e.put_text(p.stack.kafka, "/tmp/delete-normalized.json", json.dumps(offsets))
+    e.execute(p.stack.kafka, ["/opt/kafka/bin/kafka-delete-records.sh", "--bootstrap-server", e.KAFKA_LOCAL,
+                              "--offset-json-file", "/tmp/delete-normalized.json"], check=False)
+    p.kill9("writer0")
+    writer_back = p.wait_status(WRITER_PORT, "/ready", 200, timeout=60)
+    time.sleep(10)
+    # A new process: any failed session since its start would show here.
+    writer_survives_expiry = writer_back and \
+        e.counter(p.scrape(WRITER_PORT), "isp_writer_session_failures_total") == 0
+    # The store restarts after the expiry, resumes at its committed offsets and still holds every record.
+    p.kill9("qstore")
+    restarted = p.wait_status(STORE_PORT, "/ready", 200, timeout=60)
+    time.sleep(5)
+    stored_after = p.stored()
+    files = p.sql("SELECT string_agg(relative_path || ' ' || sha256, ';') FROM isp_catalog.quarantine_files")
+    checks = [f"sha256sum /data/quarantine/{path} | grep -q '^{digest} '" for path, digest in
+              (item.split(" ") for item in files.split(";") if " " in item)]
+    files_intact = bool(checks) and e.shell(p.collector, " && ".join(checks), check=False)[0] == 0
+    good = clean(report, verify) and stored_once and code == 0 and left_in_kafka == 0 and restarted \
+        and stored_after == stored_before == expected and files_intact and expected > 0 \
+        and archive_still_adds_up and listing_ok and export_ok and writer_survives_expiry \
+        and p.store_counter("session_failures") == 0
+    return e.result("quarantine store", good, quarantine_records=expected, stored=stored_before, by_reason=reasons,
+                    deleted_from_kafka=code == 0, left_in_kafka=left_in_kafka, stored_after_expiry=stored_after,
+                    files=len(checks), files_intact=files_intact, repeats=p.store_counter("repeats"),
+                    archive_unexplained_after_expiry=after.get("archive_unexplained"),
+                    writer_survives_expiry=writer_survives_expiry,
+                    counted_from_store=after["quarantine_only_in_store"], admin_listing_ok=listing_ok,
+                    sample_export_ok=export_ok,
+                    superseded_files=p.store_counter("superseded_files"),
+                    store_session_failures=p.store_counter("session_failures"),
+                    store_failure_reasons=e.shell(p.collector, f"grep -o 'after: .*' {LOG_DIR}/qstore.log | "
+                                                  "cut -c1-120 | sort | uniq -c | head -5", check=False)[1].strip(),
+                    **summary(report, verify))
 
 
 def scenario_identical(workspace, lines):
@@ -1036,9 +1139,12 @@ def scenario_disk_full(workspace, lines):
     progress("disk full: freeing the space")
     e.shell(p.collector, "rm -f /data/ballast")
     report, verify = p.finish()
-    good = clean(report, verify) and frozen and (paused > 0 or failures > 0)
+    # Step 1.10c2: the quarantine store, on the same filesystem, waited and then stored every record.
+    store_caught_up = p.wait_stored(report["quarantined"] + report["writer_quarantined"])
+    good = clean(report, verify) and frozen and (paused > 0 or failures > 0) and store_caught_up
     return e.result("disk full", good, sent=holder["report"]["lines"], paused_seconds=paused,
-                    write_failures=failures, no_commit_while_full=frozen, **summary(report, verify))
+                    write_failures=failures, no_commit_while_full=frozen, store_caught_up=store_caught_up,
+                    store_disk_pause_seconds=p.store_counter("disk_pause_seconds"), **summary(report, verify))
 
 
 def scenario_write_failure(workspace, lines):
@@ -1066,7 +1172,8 @@ def scenario_write_failure(workspace, lines):
     progress("write failure: freeing the space")
     e.shell(p.collector, "rm -f /data/ballast")
     report, verify = p.finish()
-    good = clean(report, verify) and failures > 0
+    store_caught_up = p.wait_stored(report["quarantined"] + report["writer_quarantined"])
+    good = clean(report, verify) and failures > 0 and store_caught_up
     return e.result("disk full during a write", good, sent=holder["report"]["lines"], write_failures=failures,
                     rows_committed_while_full=committed_while_full, **summary(report, verify))
 
@@ -1193,6 +1300,7 @@ def main():
     runners = {
         "clean": lambda w: scenario_clean(w, lines),
         "device-silent": lambda w: scenario_device_silent(w, lines),
+        "quarantine-store": lambda w: scenario_quarantine_store(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),

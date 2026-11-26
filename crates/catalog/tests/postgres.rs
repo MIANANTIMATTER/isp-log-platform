@@ -563,6 +563,43 @@ fn quarantine_files_register_once_and_only_admins_read_them() {
         .expect("auditor reads")
         .get(0);
     assert_eq!(stored, 3);
+
+    // Step 1.10c3: the admin listing and the sample export; normal users get neither.
+    let listing = catalog::quarantine::list(&mut admin).expect("listing");
+    assert_eq!((listing.records, listing.files), (3, 1));
+    assert_eq!(
+        listing.by_reason,
+        [
+            ("NO_PARSER".to_owned(), 2),
+            ("UNKNOWN_DEVICE".to_owned(), 1)
+        ]
+    );
+    assert_eq!(listing.by_device, [("dev-e2e-r1".to_owned(), 3)]);
+    assert!(listing.text().contains("reason=NO_PARSER records=2"));
+    assert!(catalog::quarantine::list(&mut reader).is_err());
+    let out = db.dir.join("sample.jsonl");
+    let written = catalog::quarantine::export(&mut admin, &root, "NO_PARSER", None, 10, &out)
+        .expect("export");
+    assert_eq!(written, 2);
+    let text = fs::read_to_string(&out).expect("sample");
+    let first: serde_json::Value =
+        serde_json::from_str(text.lines().next().expect("line")).expect("json");
+    // "<134>fictional line" in base64: the exact bytes come back.
+    assert_eq!(first["raw_payload_base64"], "PDEzND5maWN0aW9uYWwgbGluZQ==");
+    assert_eq!(first["ingest_id"], format!("{:032x}", 0));
+    assert_eq!(
+        fs::metadata(&out).expect("mode").permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        catalog::quarantine::export(&mut admin, &root, "NO_PARSER", None, 10, &out).is_err(),
+        "never overwritten"
+    );
+    let other = db.dir.join("other.jsonl");
+    assert!(
+        catalog::quarantine::export(&mut admin, &root, "NO_PARSER", None, 5000, &other).is_err()
+    );
+    assert!(catalog::quarantine::export(&mut reader, &root, "NO_PARSER", None, 1, &other).is_err());
 }
 
 #[test]

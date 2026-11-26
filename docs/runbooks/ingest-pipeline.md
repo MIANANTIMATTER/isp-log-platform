@@ -44,6 +44,15 @@ systemctl enable --now isp-ingest-worker
 for shard in 0 1 2 3; do systemctl enable --now isp-segment-writer@$shard; done   # segments.writer_shards
 ```
 
+**The durable quarantine store** (ADR 0023) keeps `quarantine.events` beyond Kafka's 168 hours:
+
+```bash
+install -d -m 0700 -o isp-writer -g isp-writer /data/quarantine        # storage.quarantine_root
+# Catalog migration 8 adds its tables. platform.yaml needs the quarantine_store section.
+install -m 0644 deploy/systemd/isp-quarantine-store.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now isp-quarantine-store
+```
+
 The writer logs in as the `catalog.user` role, a member of `catalog_writer` (ADR 0017). The tenants must
 already be in the catalog (`isp-catalog load-inventory`), or registration refuses the segment.
 
@@ -87,9 +96,29 @@ Every metric, and what readiness means for each service, is in [the metrics refe
 | `parsed_in_multiple_rows` | Parsed records stored twice | **0** |
 | `archive_unexplained` | `archive_lines - parsed - quarantined - counted_discards - still_queued` | **0** |
 | `quarantine_by_reason` | Quarantined records per reason | Review |
+| `quarantine_stored` | Quarantined records of these topics in the durable store | Any |
+| `quarantine_only_in_store` | Stored records whose Kafka copy has expired. They count as quarantined, so the archive still adds up | Any |
+| `quarantine_not_stored` | Records in `quarantine.events` the store has not written yet | 0 once the store has caught up |
 
 It compares the **whole** topics and holds at most 20 million raw records, so it suits test runs and short
 windows. Continuous production reconciliation is Step 1.10. It is read-only.
+
+### Quarantine, for admins only (ADR 0023)
+
+```bash
+C=/etc/isp-log-platform/platform.yaml
+isp-catalog quarantine-list --config $C --user <admin role> --password-file <its file>   # counts only
+isp-catalog quarantine-export --config $C --user <admin role> --password-file <its file> \
+  --reason NO_PARSER --device <id> --limit 100 --out /root/quarantine-sample.jsonl
+```
+
+- **The listing** shows records and files, the oldest and newest receive time, and counts by reason, by
+  device, and by reason and device. It never shows content.
+- **The export** writes at most 1,000 records to a new file of mode 0600, as JSON lines. The exact original
+  bytes are in base64. Each quarantine file is verified against its checksum first. These are real log lines:
+  keep the file on the server, and never put it in a repository, a ticket or a report.
+- **Access:** both commands need an admin role (`catalog_admin`). The search role, `catalog_reader`, cannot read
+  quarantine at all.
 
 ## 6. Prove exact-byte retrieval (D-20)
 
@@ -114,6 +143,8 @@ and compares the exact bytes with `raw_message`. It reads the archive only and p
 | Free space below `min_free_space_percent` | The writer stops reading. Kafka keeps the input | Free space before Kafka retention (24 h) runs out |
 | The writer logs an offset out of range | Kafka has already deleted input the writer has not stored. **It never skips silently** | Escalate. Backfill from the archive (Step 1.10) |
 | `with_multiple_outputs` or `parsed_in_multiple_rows` above 0 | A copy got through | Keep the evidence and raise it as an incident |
+| Quarantine store crash | The next start moves its unregistered files to `/data/quarantine/.superseded/<run>/` and reads their records again | Nothing. Review `.superseded/` and remove it only by an owner decision |
+| Quarantine store down | `quarantine.events` keeps the records for 168 hours. The `QuarantineStoreDown` alert fires after 5 minutes | Start it before the 168 hours run out. If its offset has expired, it stops and reports. It never skips |
 
 ## 8. Roll back
 
@@ -136,3 +167,6 @@ binaries to verify them, so keep those binaries.
 | `isp_writer_replay_overlap_rows_total` rising | Input is being replayed. Expected only after a reset or replay |
 | `isp_writer_invalid_records_total` above 0 | A record in `normalized.events` was not a valid event. It is in quarantine. Investigate |
 | Consumer lag near 24 hours | Data loss is close (Step 1.10 alert) |
+| `isp_quarantine_store_repeats_total` rising | The same records were read again: a second worker group, or a lost commit answer. They are stored once |
+| `isp_quarantine_store_undecodable_total` above 0 | A record in `quarantine.events` was not a quarantine record. Its bytes are stored under the reason `UNSPECIFIED`. Investigate |
+| `isp_quarantine_store_disk_pause_seconds_total` rising | `/data/quarantine` is low. The store waits, and Kafka keeps the records for 168 hours |

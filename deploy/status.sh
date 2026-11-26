@@ -79,6 +79,7 @@ check_service isp-ingest-worker "$WORKER_PORT" isp-ingest-worker.service
 for ((shard = 0; shard < SHARDS; shard++)); do
     check_service "isp-segment-writer@$shard" $((WRITER_PORT + shard)) "isp-segment-writer@$shard.service"
 done
+check_service isp-quarantine-store 9630 isp-quarantine-store.service
 check_service isp-monitor "$MONITOR_PORT" isp-monitor.service
 
 # The independent "monitor is alive" check: a monitor whose loop hangs can still answer /health from its

@@ -72,6 +72,37 @@ The catalog holds metadata only (ADR 0006), and a test enforces it.
 | 1.10c3 | Admin listing by reason and device, sample export, reconciliation counting the store |
 | 1.10c4 | Replay: the envelope marker, exactly once, bounded, resumable, counted; end to end with a crash mid-replay |
 
+## Notes from Step 1.10c2
+
+- **The store** is `isp-segment-writer quarantine-store`, with one instance and the unit
+  `isp-quarantine-store.service`. It runs as the writer's user and holds a catalog lock, so two stores cannot
+  run at once.
+- **Checkpoint:** every `checkpoint_seconds` it leaves out records already stored, writes one file, then
+  registers the file, its records and the offsets in one transaction.
+- **After a crash,** its unregistered files are moved to `.superseded/<run>/` and their records are read again.
+  Nothing is deleted.
+- **Unreadable bytes are kept:** a record in `quarantine.events` that is not a quarantine record is stored with
+  its bytes under the reason `UNSPECIFIED`, and counted.
+- **Disk:** below `storage.min_free_space_percent` the store stops reading. Kafka keeps the records for its
+  retention.
+- **Offsets:** they reset to an error, never to the newest record. An offset Kafka has already expired stops the
+  store and is reported.
+- **Monitoring:** `isp-monitor` polls it (port 9630), with its lag and a `quarantine_store_down` warning. It
+  does not inhibit device alerts, because search does not depend on it.
+
+## Notes from Step 1.10c3
+
+- **Admin listing:** `isp-catalog quarantine-list`, counts only.
+- **Sample export:** `isp-catalog quarantine-export`, at most 1,000 records. It writes a new file of mode 0600
+  with the exact bytes in base64, and verifies each file first.
+- **Admin login required:** both commands refuse to run without an admin login. The grants still decide what
+  the login may read.
+- **Reconciliation** reads the store's rows of the current topics as well as `quarantine.events`. Its
+  quarantined count is the union. A stored record whose Kafka copy expired still counts, and still meets its raw
+  record if Kafka has that.
+- **New reconcile fields:** `quarantine_stored`, `quarantine_only_in_store` and `quarantine_not_stored`.
+- **Tested:** the archive equation stays at 0 unexplained after the topic's records are deleted.
+
 ## Options considered
 
 | Option | Result |

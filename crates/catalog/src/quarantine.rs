@@ -198,3 +198,234 @@ pub fn registered_paths(
     )?;
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
+
+/// Counts of the durable store, for the admin listing. Counts only, never log content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Records stored.
+    pub records: i64,
+    /// Files stored.
+    pub files: i64,
+    /// Earliest and latest receive time, RFC 3339.
+    pub oldest: Option<String>,
+    /// Latest receive time.
+    pub newest: Option<String>,
+    /// Records per reason.
+    pub by_reason: Vec<(String, i64)>,
+    /// Records per device; an empty device is shown as `(none)`.
+    pub by_device: Vec<(String, i64)>,
+    /// Records per reason and device.
+    pub by_reason_and_device: Vec<(String, String, i64)>,
+}
+
+impl Listing {
+    /// As `key=value` lines, like the other catalog reports.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut out = format!(
+            "quarantine records={} files={} oldest={} newest={}\n",
+            self.records,
+            self.files,
+            self.oldest.as_deref().unwrap_or("-"),
+            self.newest.as_deref().unwrap_or("-")
+        );
+        for (reason, n) in &self.by_reason {
+            out.push_str(&format!("reason={reason} records={n}\n"));
+        }
+        for (device, n) in &self.by_device {
+            out.push_str(&format!("device={device} records={n}\n"));
+        }
+        for (reason, device, n) in &self.by_reason_and_device {
+            out.push_str(&format!("reason={reason} device={device} records={n}\n"));
+        }
+        out
+    }
+}
+
+/// The admin listing: counts by reason and by device. Normal users' role cannot read the tables.
+///
+/// # Errors
+/// Fails on a database error, for example a role without access.
+pub fn list(client: &mut impl GenericClient) -> Result<Listing, CatalogError> {
+    let totals = client.query_one(
+        "SELECT count(*),
+                (SELECT count(*) FROM isp_catalog.quarantine_files),
+                to_char(min(receive_time) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                to_char(max(receive_time) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM isp_catalog.quarantined_records",
+        &[],
+    )?;
+    let named = |device: String| {
+        if device.is_empty() {
+            "(none)".to_owned()
+        } else {
+            device
+        }
+    };
+    let by_reason = client
+        .query(
+            "SELECT reason, count(*) FROM isp_catalog.quarantined_records GROUP BY reason ORDER BY 2 DESC, 1",
+            &[],
+        )?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let by_device = client
+        .query(
+            "SELECT device_id, count(*) FROM isp_catalog.quarantined_records GROUP BY device_id
+             ORDER BY 2 DESC, 1",
+            &[],
+        )?
+        .iter()
+        .map(|r| (named(r.get(0)), r.get(1)))
+        .collect();
+    let by_reason_and_device = client
+        .query(
+            "SELECT reason, device_id, count(*) FROM isp_catalog.quarantined_records
+             GROUP BY reason, device_id ORDER BY 1, 3 DESC, 2",
+            &[],
+        )?
+        .iter()
+        .map(|r| (r.get(0), named(r.get(1)), r.get(2)))
+        .collect();
+    Ok(Listing {
+        records: totals.get(0),
+        files: totals.get(1),
+        oldest: totals.get(2),
+        newest: totals.get(3),
+        by_reason,
+        by_device,
+        by_reason_and_device,
+    })
+}
+
+/// Most records in one sample export.
+pub const MAX_EXPORT: i64 = 1000;
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= chunk.len() {
+                char::from(BASE64[((n >> shift) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// Exports a sample of stored records to `out`, a new file of mode 0600, as JSON lines with the exact original
+/// bytes in base64. Each quarantine file is verified against the catalog first. Returns how many were
+/// written. Real log lines: the file must never leave the server or enter a repository or a report.
+///
+/// # Errors
+/// Fails if `out` exists, the limit is out of range, a file fails verification, or on a database error.
+pub fn export(
+    client: &mut impl GenericClient,
+    root: &std::path::Path,
+    reason: &str,
+    device: Option<&str>,
+    limit: i64,
+    out: &std::path::Path,
+) -> Result<u64, CatalogError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !(1..=MAX_EXPORT).contains(&limit) {
+        return Err(CatalogError::Usage(format!(
+            "--limit must be 1 to {MAX_EXPORT}"
+        )));
+    }
+    let rows = client.query(
+        "SELECT r.quarantine_id, f.relative_path, f.sha256, f.size_bytes, f.record_count, r.row_number
+         FROM isp_catalog.quarantined_records r JOIN isp_catalog.quarantine_files f USING (file_id)
+         WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2)
+         ORDER BY r.receive_time NULLS LAST, r.quarantine_id LIMIT $3",
+        &[&reason, &device, &limit],
+    )?;
+    let mut by_file: BTreeMap<String, (QuarantineFile, Vec<u32>)> = BTreeMap::new();
+    for row in &rows {
+        let path: String = row.get(1);
+        let count: i32 = row.get(4);
+        let size: i64 = row.get(3);
+        let entry = by_file.entry(path.clone()).or_insert_with(|| {
+            let records = (0..u32::try_from(count).unwrap_or(0))
+                .map(|n| segment_writer::quarantine::RecordMeta {
+                    quarantine_id: String::new(),
+                    row_number: n,
+                    ingest_id: None,
+                    reason: String::new(),
+                    tenant_id: String::new(),
+                    device_id: String::new(),
+                    receive_time_nanos: None,
+                    raw_length: 0,
+                    truncated: false,
+                    raw_archive_ref: String::new(),
+                })
+                .collect();
+            (
+                QuarantineFile {
+                    relative_path: path,
+                    sha256: row.get(2),
+                    size_bytes: u64::try_from(size).unwrap_or(0),
+                    records,
+                },
+                Vec::new(),
+            )
+        });
+        entry
+            .1
+            .push(u32::try_from(row.get::<_, i32>(5)).unwrap_or(u32::MAX));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|e| CatalogError::Io(format!("cannot create {}: {e}", out.display())))?;
+    let mut written = 0u64;
+    for (stored, wanted) in by_file.values() {
+        segment_writer::quarantine::verify_file(root, stored)
+            .map_err(|e| CatalogError::Invalid(e.to_string()))?;
+        let records = segment_writer::quarantine::read_file(&root.join(&stored.relative_path))
+            .map_err(|e| CatalogError::Invalid(e.to_string()))?;
+        for row in wanted {
+            let Some(item) = records.get(*row as usize) else {
+                return Err(CatalogError::Invalid(format!(
+                    "{} has no row {row}",
+                    stored.relative_path
+                )));
+            };
+            let r = &item.record;
+            let line = serde_json::json!({
+                "quarantine_id": r.quarantine_id,
+                "ingest_id": r.ingest_id,
+                "reason": segment_writer::quarantine::reason_name(r.reason),
+                "reason_detail": r.reason_detail,
+                "tenant_id": r.tenant_id,
+                "device_id": r.device_id,
+                "source_address": r.source_address,
+                "receive_time_utc": r.receive_time_utc.as_ref().map(|t| format!("{}.{:09}", t.seconds, t.nanos)),
+                "raw_length": r.raw_length,
+                "truncated": r.raw_payload_truncated,
+                "raw_archive_ref": r.raw_archive_ref,
+                "raw_payload_base64": base64(&r.raw_payload),
+            });
+            writeln!(file, "{line}")
+                .map_err(|e| CatalogError::Io(format!("cannot write {}: {e}", out.display())))?;
+            written += 1;
+        }
+    }
+    file.sync_all()
+        .map_err(|e| CatalogError::Io(format!("cannot sync {}: {e}", out.display())))?;
+    Ok(written)
+}

@@ -17,6 +17,10 @@ USAGE:
                          [--dry-run] [--user <role> --password-file <path>]
   isp-catalog reconcile  --config platform.yaml [--data-root <dir>] [--apply]
                          [--verify-checksums] [--max-quarantine <n>]
+  isp-catalog quarantine-list   --config platform.yaml --user <admin role> --password-file <path>
+  isp-catalog quarantine-export --config platform.yaml --user <admin role> --password-file <path>
+                         --reason <REASON> [--device <id>] --limit <n> --out <new file>
+                         [--quarantine-root <dir>]
 
 LOAD-INVENTORY:
   Validates the file, then loads it in one transaction with an audit record of who changed what.
@@ -29,6 +33,13 @@ RECONCILE:
   It NEVER deletes a file or a catalog row.
   --verify-checksums      Re-hash every catalogued file (slow on a large archive)
   --max-quarantine <n>    Refuse if more than n segments would leave search [default: 16]
+
+QUARANTINE (ADR 0023, admins only):
+  quarantine-list prints counts by reason and by device, never content.
+  quarantine-export writes at most 1000 records to a NEW file (mode 0600) as JSON lines, with the exact
+  original bytes in base64, after verifying each quarantine file. These are real log lines: keep the file
+  on the server, and never put it in a repository, a ticket or a report.
+  Normal users' role (catalog_reader) cannot read quarantine at all.
 
 OPTIONS:
   -h, --help              Show this help
@@ -56,6 +67,21 @@ pub enum Action {
         actor: String,
         /// Show the changes only.
         dry_run: bool,
+    },
+    /// Counts of the durable quarantine store.
+    QuarantineList,
+    /// A sample of stored quarantine records, to a new file.
+    QuarantineExport {
+        /// Reason name, for example `NO_PARSER`.
+        reason: String,
+        /// Only this device.
+        device: Option<String>,
+        /// Most records.
+        limit: i64,
+        /// New output file.
+        out: PathBuf,
+        /// Quarantine root override.
+        root: Option<PathBuf>,
     },
 }
 
@@ -112,22 +138,30 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CatalogE
     match name.as_str() {
         "-h" | "--help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
-        "migrate" | "add-tenant" | "reconcile" | "load-inventory" => {}
+        "migrate" | "add-tenant" | "reconcile" | "load-inventory" | "quarantine-list"
+        | "quarantine-export" => {}
         other => return Err(usage(format!("unknown command {other}"))),
     }
     let (mut config, mut user, mut password_file, mut data_root, mut tenant) =
         (None, None, None, None, None);
     let (mut inventory, mut actor, mut dry_run) = (None, None, false);
+    let (mut reason, mut device, mut limit, mut out, mut root) = (None, None, None, None, None);
     let mut options = ReconcileOptions::default();
     while let Some(flag) = it.next() {
         let flag = flag.to_string_lossy().into_owned();
         match (flag.as_str(), name.as_str()) {
             ("-h" | "--help", _) => return Ok(Command::Help),
             ("--config", _) => config = Some(PathBuf::from(value(&mut it, &flag)?)),
-            ("--user", "migrate" | "add-tenant" | "load-inventory") => {
-                user = Some(text(&mut it, &flag)?)
-            }
-            ("--password-file", "migrate" | "add-tenant" | "load-inventory") => {
+            (
+                "--user",
+                "migrate" | "add-tenant" | "load-inventory" | "quarantine-list"
+                | "quarantine-export",
+            ) => user = Some(text(&mut it, &flag)?),
+            (
+                "--password-file",
+                "migrate" | "add-tenant" | "load-inventory" | "quarantine-list"
+                | "quarantine-export",
+            ) => {
                 password_file = Some(PathBuf::from(value(&mut it, &flag)?));
             }
             ("--tenant", "add-tenant") => tenant = Some(text(&mut it, &flag)?),
@@ -136,6 +170,19 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CatalogE
             }
             ("--actor", "load-inventory") => actor = Some(text(&mut it, &flag)?),
             ("--dry-run", "load-inventory") => dry_run = true,
+            ("--reason", "quarantine-export") => reason = Some(text(&mut it, &flag)?),
+            ("--device", "quarantine-export") => device = Some(text(&mut it, &flag)?),
+            ("--limit", "quarantine-export") => {
+                limit = Some(
+                    text(&mut it, &flag)?
+                        .parse::<i64>()
+                        .map_err(|_| usage("--limit needs a number"))?,
+                );
+            }
+            ("--out", "quarantine-export") => out = Some(PathBuf::from(value(&mut it, &flag)?)),
+            ("--quarantine-root", "quarantine-export") => {
+                root = Some(PathBuf::from(value(&mut it, &flag)?));
+            }
             ("--data-root", "reconcile") => data_root = Some(PathBuf::from(value(&mut it, &flag)?)),
             ("--apply", "reconcile") => options.apply = true,
             ("--verify-checksums", "reconcile") => options.verify_checksums = true,
@@ -158,6 +205,19 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CatalogE
             inventory: inventory.ok_or_else(|| usage("--inventory is required"))?,
             actor: actor.ok_or_else(|| usage("--actor is required"))?,
             dry_run,
+        },
+        "quarantine-list" | "quarantine-export" if user.is_none() => {
+            return Err(usage(
+                "quarantine needs an admin login: --user and --password-file",
+            ));
+        }
+        "quarantine-list" => Action::QuarantineList,
+        "quarantine-export" => Action::QuarantineExport {
+            reason: reason.ok_or_else(|| usage("--reason is required"))?,
+            device,
+            limit: limit.ok_or_else(|| usage("--limit is required"))?,
+            out: out.ok_or_else(|| usage("--out is required"))?,
+            root,
         },
         _ => Action::Reconcile(options),
     };
@@ -225,7 +285,50 @@ pub fn run(args: &Args) -> Result<u8, CatalogError> {
             print!("{}", report.text());
             Ok(if report.needs_attention() { 3 } else { 0 })
         }
+        Action::QuarantineList => {
+            print!("{}", crate::quarantine::list(&mut client)?.text());
+            Ok(0)
+        }
+        Action::QuarantineExport {
+            reason,
+            device,
+            limit,
+            out,
+            root,
+        } => {
+            let root = match root {
+                Some(root) => root.clone(),
+                None => quarantine_root(&args.config)?,
+            };
+            let written = crate::quarantine::export(
+                &mut client,
+                &root,
+                reason,
+                device.as_deref(),
+                *limit,
+                out,
+            )?;
+            println!("exported={written} out={}", out.display());
+            Ok(0)
+        }
     }
+}
+
+/// `storage.quarantine_root` from the platform configuration.
+fn quarantine_root(config: &std::path::Path) -> Result<PathBuf, CatalogError> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        storage: Storage,
+    }
+    #[derive(serde::Deserialize)]
+    struct Storage {
+        quarantine_root: PathBuf,
+    }
+    let text = std::fs::read_to_string(config)
+        .map_err(|e| CatalogError::Config(format!("cannot read {}: {e}", config.display())))?;
+    let doc: Doc = serde_yaml_ng::from_str(&text)
+        .map_err(|e| CatalogError::Config(format!("invalid {}: {e}", config.display())))?;
+    Ok(doc.storage.quarantine_root)
 }
 
 #[cfg(test)]
