@@ -17,6 +17,7 @@ struct Doc {
     forward: Option<Listen>,
     worker: Option<Listen>,
     writer_service: Option<Listen>,
+    quarantine_store: Option<Listen>,
     segments: Segments,
     monitor: Option<MonitorDoc>,
     kafka: Option<Kafka>,
@@ -248,6 +249,14 @@ impl MonitorSettings {
                     partitions: (0..partitions).filter(|p| p % shards == shard).count() as u32,
                 });
             }
+        }
+        if let Some(store) = doc.quarantine_store {
+            targets.push(Target {
+                name: "isp-quarantine-store".to_owned(),
+                address: loopback(&store.metrics_listen, "quarantine_store.metrics_listen")?,
+                // It reads every partition of quarantine.events, which ends each in a commit marker.
+                partitions,
+            });
         }
         if targets.is_empty() {
             return Err(MonitorError::Config(

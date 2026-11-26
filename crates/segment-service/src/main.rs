@@ -18,11 +18,13 @@ const USAGE: &str = "isp-segment-writer: writes catalogued segments and reconcil
 
 USAGE:
   isp-segment-writer run --config platform.yaml [--shard N]
+  isp-segment-writer quarantine-store --config platform.yaml
   isp-segment-writer reconcile --config platform.yaml [--inventory devices.yaml]
       [--input <archive file or dir>]... [--rsyslog-stats file] [--require-reconciled]
   isp-segment-writer verify-raw --config platform.yaml --archive-root dir [--sample N] [--require-pass]
 
-`run` stops cleanly on SIGTERM or SIGINT. `reconcile` and `verify-raw` are read-only and print
+`run` stops cleanly on SIGTERM or SIGINT. `quarantine-store` keeps quarantine.events durably under
+storage.quarantine_root, with catalog rows (ADR 0023), and also stops on SIGTERM. `reconcile` and `verify-raw` are read-only and print
 counts as JSON, never log content.
 
 EXIT CODES:
@@ -81,7 +83,9 @@ fn parse() -> Result<Option<Args>, ServiceError> {
                     .map_err(|_| ServiceError::Config("--sample needs a number".to_owned()))?;
             }
             "--require-reconciled" | "--require-pass" => args.require = true,
-            "run" | "reconcile" | "verify-raw" if args.command.is_empty() => args.command = flag,
+            "run" | "reconcile" | "verify-raw" | "quarantine-store" if args.command.is_empty() => {
+                args.command = flag;
+            }
             other => return Err(ServiceError::Config(format!("unknown option {other}"))),
         }
     }
@@ -107,6 +111,14 @@ fn execute(args: Args) -> Result<(), ServiceError> {
                     .map_err(|e| ServiceError::Io(format!("cannot handle signals: {e}")))?;
             }
             run(&config, args.shard, &stop)
+        }
+        "quarantine-store" => {
+            let stop = Arc::new(AtomicBool::new(false));
+            for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+                signal_hook::flag::register(signal, stop.clone())
+                    .map_err(|e| ServiceError::Io(format!("cannot handle signals: {e}")))?;
+            }
+            segment_service::quarantine_store::run(&config, &stop)
         }
         "reconcile" => {
             let report = reconcile(
@@ -142,7 +154,7 @@ fn execute(args: Args) -> Result<(), ServiceError> {
             Ok(())
         }
         _ => Err(ServiceError::Config(
-            "expected run, reconcile or verify-raw".to_owned(),
+            "expected run, quarantine-store, reconcile or verify-raw".to_owned(),
         )),
     }
 }

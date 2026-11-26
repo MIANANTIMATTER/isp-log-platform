@@ -687,6 +687,43 @@
         }
       }
     },
+    "quarantine_store": {
+      "description": "The durable quarantine store, isp-segment-writer quarantine-store (ADR 0023).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "consumer_group",
+        "metrics_listen",
+        "checkpoint_seconds",
+        "max_batch_records",
+        "max_batch_bytes"
+      ],
+      "properties": {
+        "consumer_group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$"
+        },
+        "metrics_listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "checkpoint_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "max_batch_records": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "max_batch_bytes": {
+          "type": "integer",
+          "minimum": 1048576,
+          "maximum": 17179869184
+        }
+      }
+    },
     "monitor": {
       "description": "isp-monitor (ADR 0022).",
       "type": "object",

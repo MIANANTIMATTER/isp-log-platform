@@ -361,6 +361,22 @@ impl Session<'_> {
     }
 
     fn checkpoint(&mut self) -> Result<(), ServiceError> {
+        // A transactional topic ends each transaction in a commit marker that is never delivered. Once read past
+        // it, the consumer's position is beyond the last record. Committing that position, not the last record
+        // + 1, keeps a caught-up writer's offset valid after retention removes the marker; otherwise a restart
+        // would find its offset gone and stop (D-40).
+        if let Ok(positions) = self.consumer.position() {
+            for element in positions.elements() {
+                if let (Offset::Offset(position), Some(entry)) = (
+                    element.offset(),
+                    self.progress.get_mut(&element.partition()),
+                ) && position > entry.next_offset
+                {
+                    entry.next_offset = position;
+                    self.dirty = true;
+                }
+            }
+        }
         if !self.dirty {
             self.last_checkpoint = Instant::now();
             return Ok(());

@@ -1,0 +1,54 @@
+# The durable quarantine store (ADR 0023). NOT installed by anything in this repository.
+# See docs/runbooks/ingest-pipeline.md.
+#
+# It runs as the segment writer's user, so quarantine files (mode 0600) and Parquet segments share an owner:
+#   install -d -m 0700 -o isp-writer -g isp-writer /data/quarantine
+[Unit]
+Description=ISP log platform durable quarantine store
+Documentation=file:/opt/isp-log-platform/docs/runbooks/ingest-pipeline.md
+After=network-online.target kafka.service postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=isp-writer
+Group=isp-writer
+ExecStart=/opt/isp-log-platform/bin/isp-segment-writer quarantine-store --config /etc/isp-log-platform/platform.yaml
+# Safe to restart at any time: files, catalog rows and offsets commit together, and an unregistered file is
+# moved to .superseded and read again. Nothing is ever deleted.
+Restart=always
+RestartSec=2
+# SIGTERM lets the last checkpoint commit.
+TimeoutStopSec=120
+
+# Bounded resources.
+MemoryMax=2G
+TasksMax=64
+LimitNOFILE=4096
+
+# Least privilege.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/data/quarantine
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -28,7 +28,7 @@ const NAT_POOL_MISMATCH: &str = "nat_pool_mismatch";
 const BUCKETS: i64 = 60;
 
 /// The lag gauge and the reading counter of each Kafka reader.
-const READERS: [(&str, &str, &str); 2] = [
+const READERS: [(&str, &str, &str); 3] = [
     (
         WORKER,
         "isp_worker_consumer_lag_records",
@@ -38,6 +38,11 @@ const READERS: [(&str, &str, &str); 2] = [
         WRITER,
         "isp_writer_consumer_lag_records",
         "isp_writer_rows_received_total",
+    ),
+    (
+        "isp-quarantine-store",
+        "isp_quarantine_store_consumer_lag_records",
+        "isp_quarantine_store_records_received_total",
     ),
 ];
 

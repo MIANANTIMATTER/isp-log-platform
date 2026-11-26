@@ -52,6 +52,13 @@ writer_service:                    # ADR 0021: isp-segment-writer
   max_buffered_bytes: 1073741824   # 1 GiB of rows waiting to be written, per shard
   max_open_windows: 64
 
+quarantine_store:                  # ADR 0023: isp-segment-writer quarantine-store; never deletes
+  consumer_group: quarantine-store
+  metrics_listen: 127.0.0.1:9630
+  checkpoint_seconds: 30           # one quarantine file per checkpoint, at most
+  max_batch_records: 100000        # records in one file
+  max_batch_bytes: 268435456       # 256 MiB of original bytes in one file
+
 monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alertmanager, Grafana or exporters
   listen: 127.0.0.1:9620           # its own /metrics, /health and /ready; loopback only
   poll_seconds: 15                 # every service's /metrics and /ready, and the disks

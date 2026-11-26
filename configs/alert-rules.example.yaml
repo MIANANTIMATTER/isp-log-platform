@@ -33,6 +33,15 @@ rules:
     severity: critical
     notify: [noc]
     inhibits: [DeviceSilent, DeviceAllQuarantined, WorkerLag, WriterLag]
+  # Search does not depend on the quarantine store, so it does not inhibit device alerts. While it is down,
+  # quarantine.events keeps the records for 168 hours.
+  - id: quarantine_store_down
+    description: The durable quarantine store does not answer /ready with 200
+    check: service_not_ready
+    where: {service: isp-quarantine-store}
+    condition: {for_seconds: 300}
+    severity: warning
+    notify: [noc]
   # The worker's last-seen times trail its reading. While it is behind, devices only look silent.
   - id: worker_lag
     description: The ingest worker would need more than 5 minutes to read what is waiting in raw.syslog
