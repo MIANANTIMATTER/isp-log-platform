@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kafka_io::metrics_http::{self, Endpoints, Status};
 use monitor::MonitorError;
-use monitor::alerts::{Event, Lifecycle};
+use monitor::alerts::{Event, Lifecycle, Message, group};
 use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
 use monitor::rules::RulesFile;
@@ -98,17 +98,43 @@ impl Rules {
     }
 }
 
-/// Logs each alert transition. Messages are sent from Step 1.10b4.
+/// Logs each alert transition. A transition held back by a silence or an inhibition says so.
 fn log_events(events: &[Event]) {
     for event in events {
         let a = &event.alert;
+        let held = match (&a.inhibited_by, event.announce) {
+            (_, true) => String::new(),
+            (Some(by), false) => format!(" (inhibited by {by})"),
+            (None, false) => " (not announced)".to_owned(),
+        };
         eprintln!(
-            "isp-monitor: {} [{}] {} {}: {}",
+            "isp-monitor: {} [{}] {} {}: {}{held}",
             event.kind.as_str().to_uppercase(),
             a.level.as_str().to_uppercase(),
             a.alert,
             a.subject,
             a.summary
+        );
+    }
+}
+
+/// Logs the grouped messages that are due. They are sent by email from Step 1.10b4.
+fn log_messages(messages: &[Message]) {
+    for m in messages {
+        let subjects: Vec<&str> = m
+            .subjects
+            .iter()
+            .take(20)
+            .map(|(s, _)| s.as_str())
+            .collect();
+        eprintln!(
+            "isp-monitor: message due to {}: [{}] {} {} for {} subject(s): {}",
+            m.notify.join(","),
+            m.level.as_str().to_uppercase(),
+            m.alert,
+            m.kind.as_str(),
+            m.subjects.len(),
+            subjects.join(", ")
         );
     }
 }
@@ -180,9 +206,11 @@ fn run(
         let mut text = collector.render(true);
         if let Some(rules) = rules.as_mut() {
             let outcomes = rules.evaluate(&collector, now);
-            log_events(&rules.lifecycle.update(now, &outcomes));
+            let events = rules.lifecycle.update(now, &outcomes);
+            log_events(&events);
+            log_messages(&group(&events));
             text.push_str(&checks::render(&outcomes));
-            text.push_str(&rules.lifecycle.render(&rules.ids));
+            text.push_str(&rules.lifecycle.render(&rules.ids, now));
         }
         status.set_ready();
         *rendered.lock().unwrap_or_else(PoisonError::into_inner) = text;

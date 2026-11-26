@@ -136,6 +136,17 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 - **Rules are read once, at start.** The controlled reload in decision 7 is not built yet. Until then a
   change needs a restart, and a restart with an invalid file fails. It is planned with the CLI in 1.10b4.
 
+## Notes from Step 1.10b2b2
+
+- **Announced or not is decided after every rule has moved**, so an inhibitor that fires in the same poll
+  already holds back the alerts it names.
+- **Inhibition is by alert name**, from any firing alert of another rule. When it lifts, a still-firing alert
+  that was never announced is announced then. One that cleared meanwhile resolves without a message.
+- **Silence** holds back every announcement until its end. **Acknowledge** stops repeats only. Both record
+  who, when and why. Operators get the commands in 1.10b4.
+- **Grouping is per poll:** one message per alert name, kind and receiver groups. A wait that would gather
+  subjects across polls is not built. Add it only if the pilot shows a need.
+
 ## Rollback
 
 Stop `isp-monitor`. Every other service runs unchanged, because the monitor only reads them. Its schema and

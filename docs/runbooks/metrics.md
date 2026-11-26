@@ -138,7 +138,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 - **`once` sees one poll**, so the checks that count events over a window find nothing there. It shows
   matches, not alerts.
 
-### Alert lifecycle (Step 1.10b2b1)
+### Alert lifecycle (Steps 1.10b2b1 and 1.10b2b2)
 
 Each rule and subject is one alert.
 
@@ -148,12 +148,23 @@ Each rule and subject is one alert.
 | `fired` | It matched for `for_seconds`. A pending alert that stops matching is dropped, and nothing is announced |
 | `repeated` | It is still firing `repeat_hours` (4) after it was last announced |
 | `resolved` | After firing, it stopped matching for `resolve_after_seconds` (60). A match in between keeps it firing |
+| `acknowledged` | An operator is on it. It stops repeating. Its resolution is still announced |
+| `silenced` | An operator silenced it until a time. Nothing about it is announced before then |
 
 - **Missing data moves nothing.** While a rule's data is missing, its alerts keep their state. Missing data
   is neither a match nor a recovery.
 - **Each transition is logged**, for example `isp-monitor: FIRED [CRITICAL] PipelineDown isp-segment-writer@0:
   ...`. History is Step 1.10b3, and email is Step 1.10b4.
-- **Not built yet:** acknowledge, silence, inhibition and grouping (Step 1.10b2b2).
+- **Announced or not.** A transition is announced (a message is due) unless the alert is silenced or
+  inhibited. A firing alert that was never announced is announced once neither holds it back. A resolution is
+  announced only if the firing was.
+- **Inhibition:** while an alert fires, the alert names its rule lists in `inhibits` are not announced. The
+  shipped `pipeline_down` rule inhibits the device alerts, so a pipeline outage gives one `PipelineDown`, not a
+  flood. A rule never inhibits its own alerts.
+- **Grouping:** the announced transitions of one poll become one message per alert name, kind and receiver
+  groups, listing every subject. Ten devices that go silent in the same poll give one message. Devices that go
+  silent in different polls give separate messages.
+- **Acknowledge and silence have no operator command yet.** The CLI and JSON API arrive in Step 1.10b4.
 - **Alerts live in memory.** A monitor restart starts every alert again from pending, until history exists
   (Step 1.10b3).
 - **The rules file is read once, at start.** A change applies at the next restart. A restart with an invalid
@@ -163,5 +174,7 @@ Each rule and subject is one alert.
 | Metric | Meaning |
 |---|---|
 | `isp_monitor_alerts{rule,state}` | Open alerts per rule, `pending` or `firing` |
-| `isp_monitor_alert_events_total{kind}` | Transitions so far: `fired`, `repeated`, `resolved` |
+| `isp_monitor_alerts_held{rule,reason}` | Open alerts that are `acknowledged`, `silenced` or `inhibited` |
+| `isp_monitor_alert_events_total{kind}` | Transitions so far: `fired`, `repeated`, `resolved`, `acknowledged`, `silenced` |
+| `isp_monitor_messages_total` | Grouped messages that were due. Email sends them from Step 1.10b4 |
 

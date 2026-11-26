@@ -4,9 +4,9 @@
 //! - **Collector (1.10b1):** polls every service's `/metrics` and `/ready` and reads the host's disk state
 //!   itself, with every input bounded.
 //! - **Rules and checks (1.10b2a):** the rules file and the eight built-in checks, run after every poll.
-//! - **Alert lifecycle (1.10b2b1):** pending, firing, resolved and repeat.
-//! - **Later:** acknowledge, silence, inhibition and grouping (1.10b2b2), history (1.10b3), and email, CLI
-//!   and JSON API (1.10b4).
+//! - **Alert lifecycle (1.10b2b):** pending, firing, resolved, repeat, acknowledge, silence, inhibition and
+//!   grouping.
+//! - **Later:** history (1.10b3), and email, CLI and JSON API (1.10b4).
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

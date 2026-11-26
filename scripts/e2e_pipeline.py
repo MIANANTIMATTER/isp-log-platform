@@ -545,6 +545,7 @@ def check_kafka(p, _report, extra):
 
 
 def postgres_down(p):
+    messages_before = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_messages_total")
     e.api("POST", f"/containers/{p.postgres}/stop?t=2", allow=(304,), timeout=30)
     time.sleep(10)
     committed_while_down = p.writer_counter("rows_committed")
@@ -555,6 +556,8 @@ def postgres_down(p):
     rule_saw = p.wait_rule("pipeline_down", lambda n: n >= SHARDS, timeout=6)
     # Step 1.10b2b1: after for_seconds (4 s in this test), it fires for each writer.
     fired = p.wait_firing("pipeline_down", lambda n: n >= SHARDS, timeout=10)
+    # Step 1.10b2b2: the writers' PipelineDown alerts are grouped into messages that are due.
+    messages = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_messages_total") - messages_before
     time.sleep(4)
     frozen = p.writer_counter("rows_committed") == committed_while_down
     e.start(p.postgres)
@@ -567,7 +570,8 @@ def postgres_down(p):
     return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back,
             "monitor_saw_not_ready": monitor_saw, "monitor_saw_ready_again": monitor_back,
             "pipeline_down_matched": rule_saw, "pipeline_down_cleared": rule_back,
-            "pipeline_down_fired": fired, "pipeline_down_resolved": resolved}
+            "pipeline_down_fired": fired, "pipeline_down_resolved": resolved,
+            "pipeline_down_messages_due": messages}
 
 
 def check_postgres(p, _report, extra):
@@ -576,7 +580,8 @@ def check_postgres(p, _report, extra):
     ready_flips = all(status == 503 for status in extra["writer_ready_while_down"]) and extra["writer_ready_after"] \
         and extra["monitor_saw_not_ready"] and extra["monitor_saw_ready_again"] \
         and extra["pipeline_down_matched"] and extra["pipeline_down_cleared"] \
-        and extra["pipeline_down_fired"] and extra["pipeline_down_resolved"]
+        and extra["pipeline_down_fired"] and extra["pipeline_down_resolved"] \
+        and 1 <= extra["pipeline_down_messages_due"] <= SHARDS
     return extra["no_commit_while_down"] and failed > 0 and ready_flips, \
         {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
 
