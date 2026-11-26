@@ -138,6 +138,11 @@ impl Store {
             .filter(move |(key, _)| key.target == target && key.name == name)
     }
 
+    /// Every series.
+    pub fn iter(&self) -> impl Iterator<Item = (&SeriesKey, &Reading)> {
+        self.series.iter()
+    }
+
     /// Series held.
     #[must_use]
     pub fn len(&self) -> usize {

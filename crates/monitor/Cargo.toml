@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 inventory.workspace = true
+jiff.workspace = true
 jsonschema.workspace = true
 kafka-io.workspace = true
 postgres.workspace = true

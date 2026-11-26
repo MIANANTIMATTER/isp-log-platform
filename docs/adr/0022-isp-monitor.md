@@ -107,7 +107,8 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 | 1.10b2b1 | The lifecycle: pending, firing, resolved and repeat, with missing data keeping state, unit-tested on fake data |
 | 1.10b2b2 | Acknowledge, silence, inhibition and grouping, unit-tested on fake data |
 | 1.10b3a | Alert history: migration 4, `alert_events`, open alerts restored after a restart, a bounded queue while PostgreSQL is down |
-| 1.10b3b | Samples and one-minute summaries, with bounded retention in batches, measured |
+| 1.10b3b1 | Samples (migration 5), with bounded retention in batches, measured |
+| 1.10b3b2 | One-minute summaries kept 30 days, with bounded retention |
 | 1.10b4 | Email to a local mail catcher in tests, CLI and JSON API, systemd watchdog, `status.sh` check, end-to-end: a silent device gives one email, then a resolved email |
 
 ## Notes from Step 1.10b2a
@@ -160,6 +161,17 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   database is unreachable, events wait in a queue of at most 10,000. The oldest are dropped and counted, and
   the connection is retried every 10 s.
 - **Login:** the monitor logs in with its own role, on the loopback catalog connection.
+
+## Notes from Step 1.10b3b1
+
+- **Migration 5** adds `isp_monitor.series` and `isp_monitor.samples`. `monitor_writer` may add series but
+  never change or remove one. It may add samples and remove expired ones.
+- **Retention is a bounded batch delete, not dropping partitions.** Dropping partitions would need the
+  monitor's role to own tables. Each poll removes at most 20,000 expired rows. That is more than one poll
+  adds at the default cap, so the table cannot grow past `sample_keep_hours`.
+- **Volume is capped by `max_sample_series`** (5,000 a poll) and measured in the pipeline end to end:
+  `docs/measurements/2026-11-26-monitor-samples.md`.
+- **Samples are not queued** while the database is down, unlike alert events. They are skipped and counted.
 
 ## Rollback
 

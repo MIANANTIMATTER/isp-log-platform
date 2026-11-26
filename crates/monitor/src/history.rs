@@ -7,8 +7,12 @@
 //!   `PipelineDown` fires for the writers, events wait in a bounded queue. The oldest are dropped and counted
 //!   once the queue is full. Every call is bounded in time, and a failed connection is retried every
 //!   `RETRY` at most.
+//! - Raw samples go to `isp_monitor.samples` in one COPY per poll, at most `max_sample_series` series. Rows
+//!   older than `sample_keep_hours` are removed in batches of at most `DELETE_BATCH` after each poll, more
+//!   than one poll adds, so the table cannot grow without bound. Samples taken while the database is
+//!   unreachable are skipped and counted, not queued.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -18,13 +22,18 @@ use postgres::{Client, NoTls};
 
 use crate::alerts::{Acknowledgement, Alert, Event, Lifecycle, Silence, State};
 use crate::checks::Level;
+use crate::collector::TargetState;
 use crate::settings::HistorySettings;
+use crate::store::{SeriesKey, Store};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(10);
 const SESSION_LIMITS: &str = "SET statement_timeout = '5s'; SET lock_timeout = '2s'; \
                               SET idle_in_transaction_session_timeout = '10s';";
 const MAX_PASSWORD_BYTES: u64 = 1024;
+/// Most expired samples removed after one poll.
+pub const DELETE_BATCH: i64 = 20_000;
+const MAX_LABELS_TEXT: usize = 4000;
 /// Events held while the database is unreachable.
 pub const MAX_BACKLOG: usize = 10_000;
 
@@ -97,6 +106,64 @@ pub struct History {
     pub restored_alerts: u64,
     /// The latest failure, for the log. Never holds the password.
     pub last_error: String,
+    series_ids: HashMap<SeriesKey, i32>,
+    /// Samples written.
+    pub samples_written: u64,
+    /// Samples not written: beyond `max_sample_series`, not a finite number, or the database unreachable.
+    pub samples_skipped: u64,
+    /// Expired samples removed.
+    pub samples_deleted: u64,
+}
+
+/// Labels as one text, in the same form as the metrics: `name="value",...`, sorted by name.
+fn labels_text(key: &SeriesKey) -> String {
+    let mut out = String::new();
+    for (index, (name, value)) in key.labels.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let value = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let _ = write!(out, "{name}=\"{value}\"");
+    }
+    out
+}
+
+/// A COPY text field: tabs, newlines and backslashes escaped.
+fn copy_field(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// The series to sample this poll: fresh readings only, in a stable order, at most `max`. Returns them and
+/// how many were left out.
+fn pick<'a>(
+    store: &'a Store,
+    targets: &BTreeMap<String, TargetState>,
+    max: usize,
+) -> (Vec<(&'a SeriesKey, f64)>, u64) {
+    let mut fresh: Vec<(&SeriesKey, f64)> = store
+        .iter()
+        .filter(|(key, reading)| {
+            targets
+                .get(&key.target)
+                .is_some_and(|t| t.up && t.last_ok_ms == reading.at_ms)
+        })
+        .map(|(key, reading)| (key, reading.value))
+        .collect();
+    fresh.sort_by(|a, b| a.0.cmp(b.0));
+    let before = fresh.len();
+    fresh.retain(|(key, value)| value.is_finite() && labels_text(key).len() <= MAX_LABELS_TEXT);
+    let mut skipped = (before - fresh.len()) as u64;
+    if fresh.len() > max {
+        skipped += (fresh.len() - max) as u64;
+        fresh.truncate(max);
+    }
+    (fresh, skipped)
 }
 
 impl History {
@@ -116,6 +183,10 @@ impl History {
             failures: 0,
             restored_alerts: 0,
             last_error: String::new(),
+            series_ids: HashMap::new(),
+            samples_written: 0,
+            samples_skipped: 0,
+            samples_deleted: 0,
         }
     }
 
@@ -367,19 +438,130 @@ impl History {
         Ok(count)
     }
 
+    /// Writes one poll's fresh readings and removes one batch of expired samples. Never fails: a problem is
+    /// counted, and the connection is retried at the next poll.
+    pub fn write_samples(
+        &mut self,
+        store: &Store,
+        targets: &BTreeMap<String, TargetState>,
+        now_ms: i64,
+    ) {
+        let max = self.settings.max_sample_series;
+        let (picked, skipped) = pick(store, targets, max);
+        self.samples_skipped += skipped;
+        if !self.connected() {
+            self.samples_skipped += picked.len() as u64;
+            return;
+        }
+        let keep_ms = i64::from(self.settings.sample_keep_hours) * 3_600_000;
+        match self.store_samples(&picked, now_ms, now_ms - keep_ms) {
+            Ok((written, deleted)) => {
+                self.samples_written += written;
+                self.samples_deleted += deleted;
+            }
+            Err(error) => {
+                self.samples_skipped += picked.len() as u64;
+                self.fail(error);
+            }
+        }
+    }
+
+    fn store_samples(
+        &mut self,
+        picked: &[(&SeriesKey, f64)],
+        now_ms: i64,
+        cutoff_ms: i64,
+    ) -> Result<(u64, u64), String> {
+        let missing: Vec<&SeriesKey> = picked
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| !self.series_ids.contains_key(*key))
+            .collect();
+        let client = self.client.as_mut().ok_or("not connected")?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| format!("cannot begin: {e}"))?;
+        if !missing.is_empty() {
+            let targets: Vec<&str> = missing.iter().map(|k| k.target.as_str()).collect();
+            let names: Vec<&str> = missing.iter().map(|k| k.name.as_str()).collect();
+            let labels: Vec<String> = missing.iter().map(|k| labels_text(k)).collect();
+            tx.execute(
+                "INSERT INTO isp_monitor.series (target, name, labels)
+                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[]) ON CONFLICT DO NOTHING",
+                &[&targets, &names, &labels],
+            )
+            .map_err(|e| format!("cannot add series: {e}"))?;
+            let rows = tx
+                .query(
+                    "SELECT s.series_id, s.target, s.name, s.labels FROM isp_monitor.series AS s
+                     JOIN unnest($1::text[], $2::text[], $3::text[]) AS n (target, name, labels)
+                       USING (target, name, labels)",
+                    &[&targets, &names, &labels],
+                )
+                .map_err(|e| format!("cannot read series ids: {e}"))?;
+            let by_text: HashMap<(String, String, String), i32> = rows
+                .iter()
+                .map(|r| ((r.get(1), r.get(2), r.get(3)), r.get(0)))
+                .collect();
+            for key in missing {
+                let text = (key.target.clone(), key.name.clone(), labels_text(key));
+                if let Some(id) = by_text.get(&text) {
+                    self.series_ids.insert(key.clone(), *id);
+                }
+            }
+        }
+        let at = jiff::Timestamp::from_millisecond(now_ms)
+            .map_err(|e| format!("invalid time: {e}"))?
+            .to_string();
+        let mut body = String::with_capacity(picked.len() * 48);
+        let mut written = 0u64;
+        for (key, value) in picked {
+            if let Some(id) = self.series_ids.get(*key) {
+                let _ = writeln!(body, "{id}\t{}\t{value}", copy_field(&at));
+                written += 1;
+            }
+        }
+        if written > 0 {
+            let mut writer = tx
+                .copy_in("COPY isp_monitor.samples (series_id, at, value) FROM STDIN")
+                .map_err(|e| format!("cannot start COPY: {e}"))?;
+            std::io::Write::write_all(&mut writer, body.as_bytes())
+                .map_err(|e| format!("cannot copy samples: {e}"))?;
+            writer
+                .finish()
+                .map_err(|e| format!("cannot finish COPY: {e}"))?;
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM isp_monitor.samples WHERE ctid IN (
+                     SELECT ctid FROM isp_monitor.samples
+                     WHERE at < to_timestamp($1::float8 / 1000) LIMIT $2)",
+                &[&(cutoff_ms as f64), &DELETE_BATCH],
+            )
+            .map_err(|e| format!("cannot remove expired samples: {e}"))?;
+        tx.commit().map_err(|e| format!("cannot commit: {e}"))?;
+        Ok((written, deleted))
+    }
+
     /// The writer's state as monitor metrics.
     #[must_use]
     pub fn render(&self) -> String {
         format!(
             "isp_monitor_history_connected {}\nisp_monitor_history_backlog {}\n\
              isp_monitor_history_events_written_total {}\nisp_monitor_history_events_dropped_total {}\n\
-             isp_monitor_history_failures_total {}\nisp_monitor_history_restored_alerts {}\n",
+             isp_monitor_history_failures_total {}\nisp_monitor_history_restored_alerts {}\n\
+             isp_monitor_history_samples_written_total {}\nisp_monitor_history_samples_skipped_total {}\n\
+             isp_monitor_history_samples_deleted_total {}\nisp_monitor_history_series_known {}\n",
             u8::from(self.connected()),
             self.backlog.len(),
             self.written,
             self.dropped,
             self.failures,
-            self.restored_alerts
+            self.restored_alerts,
+            self.samples_written,
+            self.samples_skipped,
+            self.samples_deleted,
+            self.series_ids.len()
         )
     }
 }
@@ -398,6 +580,8 @@ mod tests {
             database: "isp_log_catalog".to_owned(),
             user: "isp_log_monitor".to_owned(),
             password_file: password_file.to_owned(),
+            sample_keep_hours: 48,
+            max_sample_series: 5000,
         }
     }
 
@@ -474,6 +658,46 @@ mod tests {
         std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert_eq!(read_password(&password).expect("read"), "secret");
         std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn only_fresh_finite_readings_are_sampled_in_a_stable_order_and_capped() {
+        use crate::parse::Sample;
+        let mut store = Store::new(100);
+        let sample = |name: &str, device: &str, value: f64| Sample {
+            name: name.to_owned(),
+            labels: vec![("device_id".to_owned(), device.to_owned())],
+            value,
+        };
+        store.update(
+            "isp-ingest-worker",
+            vec![
+                sample("b_total", "d1", 1.0),
+                sample("a_total", "d2", 2.0),
+                sample("c", "d3", f64::NAN),
+            ],
+            10,
+        );
+        store.update("isp-forward", vec![sample("old_total", "d4", 1.0)], 5);
+        let mut targets = BTreeMap::new();
+        for (name, last_ok_ms) in [("isp-ingest-worker", 10), ("isp-forward", 9)] {
+            targets.insert(
+                name.to_owned(),
+                TargetState {
+                    up: true,
+                    last_ok_ms,
+                    ..TargetState::default()
+                },
+            );
+        }
+        let (picked, skipped) = pick(&store, &targets, 10);
+        let names: Vec<&str> = picked.iter().map(|(k, _)| k.name.as_str()).collect();
+        // The forward's reading is from an older answer, and NaN is no number: neither is written.
+        assert_eq!((names, skipped), (vec!["a_total", "b_total"], 1));
+        let (picked, skipped) = pick(&store, &targets, 1);
+        assert_eq!((picked.len(), skipped), (1, 2));
+        assert_eq!(labels_text(picked[0].0), "device_id=\"d2\"");
+        assert_eq!(copy_field("a\tb\\c"), "a\\tb\\\\c");
     }
 
     #[test]

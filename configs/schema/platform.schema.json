@@ -749,6 +749,18 @@
             },
             "password_file": {
               "$ref": "#/definitions/abs_path"
+            },
+            "sample_keep_hours": {
+              "description": "Raw samples older than this are removed in bounded batches (default 48).",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720
+            },
+            "max_sample_series": {
+              "description": "Most series sampled per poll; 0 stores no samples (default 5000).",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
             }
           }
         }

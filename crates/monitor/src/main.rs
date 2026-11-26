@@ -226,6 +226,7 @@ fn run(
             if let Some(history) = rules.history.as_mut() {
                 history.record(&events);
                 history.sync(&mut rules.lifecycle, now);
+                history.write_samples(collector.store(), collector.targets(), now);
                 text.push_str(&history.render());
             }
         }

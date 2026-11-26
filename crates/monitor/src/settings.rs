@@ -36,6 +36,8 @@ struct CatalogDoc {
 struct HistoryDoc {
     user: String,
     password_file: PathBuf,
+    sample_keep_hours: Option<u32>,
+    max_sample_series: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +84,10 @@ pub struct HistorySettings {
     pub user: String,
     /// File holding the password.
     pub password_file: PathBuf,
+    /// Raw samples older than this are removed.
+    pub sample_keep_hours: u32,
+    /// Most series sampled per poll. 0 stores no samples.
+    pub max_sample_series: usize,
 }
 
 /// One service to poll.
@@ -218,6 +224,8 @@ impl MonitorSettings {
                     database: c.database,
                     user: h.user,
                     password_file: h.password_file,
+                    sample_keep_hours: h.sample_keep_hours.unwrap_or(48),
+                    max_sample_series: h.max_sample_series.unwrap_or(5000),
                 })
             }
         };
@@ -305,6 +313,7 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
         let settings = MonitorSettings::parse(&with_history).expect("history");
         let h = settings.history.expect("history settings");
         assert_eq!((h.user.as_str(), h.port), ("isp_log_monitor", 5432));
+        assert_eq!((h.sample_keep_hours, h.max_sample_series), (48, 5000));
         // No catalog section, or a remote one without TLS: refused.
         assert!(MonitorSettings::parse(&with_monitor(history)).is_err());
         assert!(

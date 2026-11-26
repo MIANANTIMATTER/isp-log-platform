@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 4));
+    assert_eq!((again.applied, again.version), (0, 5));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (4, 4));
+    assert_eq!((report.applied, report.version), (5, 5));
 }
 
 #[test]
@@ -332,6 +332,33 @@ fn monitor_history_is_append_only_and_its_role_sees_nothing_else() {
     denied(&mut auditor, "DELETE FROM isp_monitor.open_alerts");
     let mut writer = db.login("catalog_writer");
     denied(&mut writer, "SELECT * FROM isp_monitor.alert_events");
+
+    // Migration 5: samples, which the monitor adds and removes in batches, and a series it can only add to.
+    monitor
+        .batch_execute(
+            "INSERT INTO isp_monitor.series (target, name, labels)
+                 VALUES ('isp-ingest-worker', 'isp_worker_records_total', '');
+             INSERT INTO isp_monitor.samples (series_id, at, value)
+                 SELECT series_id, now() - interval '49 hours', 1 FROM isp_monitor.series;
+             INSERT INTO isp_monitor.samples (series_id, at, value)
+                 SELECT series_id, now(), 2 FROM isp_monitor.series;
+             DELETE FROM isp_monitor.samples WHERE ctid IN (
+                 SELECT ctid FROM isp_monitor.samples WHERE at < now() - interval '48 hours' LIMIT 20000);",
+        )
+        .expect("the monitor adds samples and removes expired ones");
+    let left: i64 = auditor
+        .query_one("SELECT count(*) FROM isp_monitor.samples", &[])
+        .expect("auditor reads samples")
+        .get(0);
+    assert_eq!(left, 1);
+    for sql in [
+        "UPDATE isp_monitor.samples SET value = 0",
+        "UPDATE isp_monitor.series SET name = 'x'",
+        "DELETE FROM isp_monitor.series",
+    ] {
+        denied(&mut monitor, sql);
+    }
+    denied(&mut writer, "SELECT * FROM isp_monitor.samples");
 }
 
 #[test]
@@ -789,7 +816,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=4 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=5 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

@@ -255,6 +255,11 @@ class Pipeline:
         rows = dict(line.split("|") for line in text.split() if "|" in line) if code == 0 else {}
         return {kind: int(count) for kind, count in rows.items()}
 
+    def sql(self, query):
+        """One value from the catalog database, as the admin."""
+        code, text = e.execute(self.postgres, ["psql", "-U", ADMIN, "-d", DATABASE, "-At", "-c", query], check=False)
+        return text.strip() if code == 0 else ""
+
     def wait_history(self, rule, test, timeout=60):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -413,6 +418,40 @@ def gauge_sum(text, name, label=None):
             if line[len(name)] in " {":
                 total += float(line.rsplit(" ", 1)[1])
     return total
+
+
+def check_samples(p):
+    """Step 1.10b3b1: the monitor writes samples, removes expired ones in batches, and the table's size is
+    measured. Laptop numbers, not server numbers."""
+    problems = []
+    deadline = time.time() + 30
+    while time.time() < deadline and not int(p.sql("SELECT count(*) FROM isp_monitor.samples") or 0):
+        time.sleep(1)
+    # A sample older than the 48 hours kept: the next poll must remove it.
+    p.sql("INSERT INTO isp_monitor.samples (series_id, at, value) "
+          "SELECT min(series_id), now() - interval '49 hours', 0 FROM isp_monitor.series")
+    deadline = time.time() + 20
+    old = "1"
+    while time.time() < deadline and old != "0":
+        time.sleep(1)
+        old = p.sql("SELECT count(*) FROM isp_monitor.samples WHERE at < now() - interval '48 hours'")
+    if old != "0":
+        problems.append(f"monitor kept {old} expired samples")
+    row = p.sql("SELECT count(*), count(DISTINCT series_id), count(DISTINCT at), "
+                "pg_total_relation_size('isp_monitor.samples'), pg_total_relation_size('isp_monitor.series') "
+                "FROM isp_monitor.samples").split("|")
+    rows, series, polls, table_bytes, series_bytes = (int(x) for x in row) if len(row) == 5 else (0,) * 5
+    if rows == 0:
+        problems.append("monitor wrote no samples")
+    metrics = p.http(MONITOR_PORT, "/metrics")[1]
+    measured = {"rows": rows, "series": series, "polls": polls, "samples_table_bytes": table_bytes,
+                "series_table_bytes": series_bytes,
+                "bytes_per_row": round(table_bytes / rows, 1) if rows else None,
+                "skipped": gauge_sum(metrics, "isp_monitor_history_samples_skipped_total"),
+                "deleted": gauge_sum(metrics, "isp_monitor_history_samples_deleted_total")}
+    if measured["deleted"] < 1:
+        problems.append("monitor deleted no expired sample")
+    return problems, measured
 
 
 def check_monitor_restart(p):
@@ -656,6 +695,8 @@ def scenario_clean(workspace, lines):
     exact = report["quarantine_by_reason"].get("UNKNOWN_DEVICE", 0) == unknown
     endpoint_problems, moved = check_endpoints(p, report)
     endpoint_problems += check_monitor_restart(p)
+    sample_problems, samples = check_samples(p)
+    endpoint_problems += sample_problems
     # A clean stop: SIGTERM, the last checkpoint commits, and nothing changes afterwards.
     started = time.time()
     for name in ("worker", "writer0", "writer1"):
@@ -666,6 +707,7 @@ def scenario_clean(workspace, lines):
     return e.result("clean run", clean(report, verify) and exact and unknown > 0 and stopped_clean
                     and not endpoint_problems, endpoint_problems=endpoint_problems, counters=moved,
                     sent=sent["lines"], unknown_sender_lines=unknown, graceful_stop_seconds=stop_seconds,
+                    monitor_samples=samples,
                     **p.column_costs(), **summary(report, verify))
 
 

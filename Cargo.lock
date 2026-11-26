@@ -1282,6 +1282,7 @@ name = "monitor"
 version = "0.1.0"
 dependencies = [
  "inventory",
+ "jiff",
  "jsonschema",
  "kafka-io",
  "postgres",

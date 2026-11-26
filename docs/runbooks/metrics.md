@@ -197,6 +197,8 @@ loopback, because TLS is not built yet.
 |---|---|---|
 | `isp_monitor.alert_events` | Every transition: when, what, rule, alert, subject, severity, summary, whether it was announced, inhibited by what, and who and why for acknowledge and silence | No automatic removal until the owner approves a retention period. Append-only: even the owner cannot update or delete a row |
 | `isp_monitor.open_alerts` | The alerts open now | Replaced after each poll that changed them |
+| `isp_monitor.series` | One row per series: service, metric name and labels | Kept |
+| `isp_monitor.samples` | Each poll's fresh readings: series, time, value (migration 5) | `sample_keep_hours` (48). Older rows are removed after each poll, at most 20,000 at a time |
 
 - **`monitor_writer`** may only insert events and manage open alerts. It cannot read the catalog.
   `catalog_auditor` may read both tables.
@@ -205,6 +207,10 @@ loopback, because TLS is not built yet.
   `PipelineDown` for the writers fires exactly when the database is down.
 - **At start**, the monitor takes back the open alerts before its first poll. It does not announce them again,
   and it keeps their acknowledgement and silence.
+- **Samples:** each poll writes its fresh readings in one COPY, for at most `max_sample_series` (5,000)
+  series in a stable order. The rest, values that are not finite numbers, and everything while the database
+  is unreachable are skipped and counted. They are not queued. A sample holds a number and labels only, never
+  a log line.
 - **Counter windows start empty after a restart.** An event alert such as `UnknownSenderSeen` that was taken
   back as firing therefore resolves `resolve_after_seconds` later, unless new events match.
 
@@ -215,4 +221,6 @@ loopback, because TLS is not built yet.
 | `isp_monitor_history_events_written_total`, `isp_monitor_history_events_dropped_total` | Events written, and dropped because the queue was full |
 | `isp_monitor_history_failures_total` | Failed connections or writes |
 | `isp_monitor_history_restored_alerts` | Open alerts taken back at start |
+| `isp_monitor_history_samples_written_total`, `isp_monitor_history_samples_skipped_total`, `isp_monitor_history_samples_deleted_total` | Samples written, skipped, and removed after `sample_keep_hours` |
+| `isp_monitor_history_series_known` | Series with an id in `isp_monitor.series` |
 
