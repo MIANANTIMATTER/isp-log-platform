@@ -1,6 +1,5 @@
 //! `isp-monitor`: the platform's own monitoring (ADR 0022).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kafka_io::metrics_http::{self, Endpoints, Status};
 use monitor::MonitorError;
+use monitor::alerts::{Event, Lifecycle};
 use monitor::checks::{self, DeviceInfo, Evaluator, Outcome, View};
 use monitor::collector::Collector;
 use monitor::rules::RulesFile;
@@ -41,6 +41,8 @@ fn now_ms() -> i64 {
 /// The rules and the devices they read.
 struct Rules {
     evaluator: Evaluator,
+    lifecycle: Lifecycle,
+    ids: Vec<String>,
     devices: Vec<DeviceInfo>,
 }
 
@@ -77,6 +79,8 @@ impl Rules {
             None => Vec::new(),
         };
         Ok(Some(Self {
+            lifecycle: Lifecycle::new(&file),
+            ids: file.rules.iter().map(|r| r.id.clone()).collect(),
             evaluator: Evaluator::new(file),
             devices,
         }))
@@ -94,27 +98,18 @@ impl Rules {
     }
 }
 
-/// Logs each rule whose matching subjects changed. Alerts and their messages follow in Step 1.10b2b.
-fn log_changes(outcomes: &[Outcome], last: &mut BTreeMap<String, Vec<String>>) {
-    for outcome in outcomes {
-        let subjects: Vec<String> = outcome.findings.iter().map(|f| f.subject.clone()).collect();
-        if last.get(&outcome.rule) != Some(&subjects) {
-            let shown: Vec<&str> = outcome
-                .findings
-                .iter()
-                .take(10)
-                .map(|f| f.summary.as_str())
-                .collect();
-            eprintln!(
-                "isp-monitor: rule {} ({}) matches {}{}{}",
-                outcome.rule,
-                outcome.alert,
-                subjects.len(),
-                if shown.is_empty() { "" } else { ": " },
-                shown.join("; ")
-            );
-            last.insert(outcome.rule.clone(), subjects);
-        }
+/// Logs each alert transition. Messages are sent from Step 1.10b4.
+fn log_events(events: &[Event]) {
+    for event in events {
+        let a = &event.alert;
+        eprintln!(
+            "isp-monitor: {} [{}] {} {}: {}",
+            event.kind.as_str().to_uppercase(),
+            a.level.as_str().to_uppercase(),
+            a.alert,
+            a.subject,
+            a.summary
+        );
     }
 }
 
@@ -178,7 +173,6 @@ fn run(
         },
     )?;
     let mut collector = Collector::new(settings);
-    let mut last = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = now_ms();
@@ -186,8 +180,9 @@ fn run(
         let mut text = collector.render(true);
         if let Some(rules) = rules.as_mut() {
             let outcomes = rules.evaluate(&collector, now);
-            log_changes(&outcomes, &mut last);
+            log_events(&rules.lifecycle.update(now, &outcomes));
             text.push_str(&checks::render(&outcomes));
+            text.push_str(&rules.lifecycle.render(&rules.ids));
         }
         status.set_ready();
         *rendered.lock().unwrap_or_else(PoisonError::into_inner) = text;

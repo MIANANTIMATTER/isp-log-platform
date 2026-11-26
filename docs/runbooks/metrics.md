@@ -127,8 +127,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 | `isp_monitor_rule_matches{rule,alert}` | Subjects (devices, services, paths or senders) that match the rule after the latest poll |
 | `isp_monitor_rule_data_missing{rule}` | 1 if a service the rule reads did not answer, so the rule could not decide |
 
-- **Matches are not alerts yet.** `for_seconds`, resolve, inhibition, grouping, repeat, acknowledge and
-  silence are the alert lifecycle (Step 1.10b2b). Until then the monitor logs each change in a rule's matches.
+- **Matches become alerts** in the lifecycle below.
 - **Counters are read as increases.** A restart gives no increase for that interval, so it is never read as
   silence or as a flood. A counter series that first appears after a service's first answer counts from 0.
 - **`device_silent` remembers each device's newest last-seen time.** After a restart, the worker reports 0
@@ -136,5 +135,33 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
   case is `DeviceNeverSeen`, a later check.
 - **A lagging worker makes devices look silent.** The worker's last-seen times trail its reading, so the
   shipped `worker_lag` rule inhibits the device alerts.
-- **`once` sees one poll**, so the checks that count events over a window find nothing there.
+- **`once` sees one poll**, so the checks that count events over a window find nothing there. It shows
+  matches, not alerts.
+
+### Alert lifecycle (Step 1.10b2b1)
+
+Each rule and subject is one alert.
+
+| State or event | When |
+|---|---|
+| `pending` | The rule matches the subject, for less than the rule's `for_seconds` so far |
+| `fired` | It matched for `for_seconds`. A pending alert that stops matching is dropped, and nothing is announced |
+| `repeated` | It is still firing `repeat_hours` (4) after it was last announced |
+| `resolved` | After firing, it stopped matching for `resolve_after_seconds` (60). A match in between keeps it firing |
+
+- **Missing data moves nothing.** While a rule's data is missing, its alerts keep their state. Missing data
+  is neither a match nor a recovery.
+- **Each transition is logged**, for example `isp-monitor: FIRED [CRITICAL] PipelineDown isp-segment-writer@0:
+  ...`. History is Step 1.10b3, and email is Step 1.10b4.
+- **Not built yet:** acknowledge, silence, inhibition and grouping (Step 1.10b2b2).
+- **Alerts live in memory.** A monitor restart starts every alert again from pending, until history exists
+  (Step 1.10b3).
+- **The rules file is read once, at start.** A change applies at the next restart. A restart with an invalid
+  file fails, and the old rules do not stay. SIGHUP ends the process. A controlled reload is planned with the
+  CLI (Step 1.10b4).
+
+| Metric | Meaning |
+|---|---|
+| `isp_monitor_alerts{rule,state}` | Open alerts per rule, `pending` or `firing` |
+| `isp_monitor_alert_events_total{kind}` | Transitions so far: `fired`, `repeated`, `resolved` |
 

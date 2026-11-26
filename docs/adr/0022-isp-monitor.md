@@ -104,7 +104,8 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
 |---|---|
 | 1.10b1 | This ADR, the spec copy, the collector: config, bounded text parser, polling of every service and disk, counter restarts, series limit, and `isp-monitor`'s own endpoints |
 | 1.10b2a | Rules file and JSON Schema, and the eight built-in checks, unit-tested on fake data |
-| 1.10b2b | The lifecycle (pending, firing, resolved, acknowledge, silence, mute, inhibition, grouping, repeat), unit-tested on fake data |
+| 1.10b2b1 | The lifecycle: pending, firing, resolved and repeat, with missing data keeping state, unit-tested on fake data |
+| 1.10b2b2 | Acknowledge, silence, inhibition and grouping, unit-tested on fake data |
 | 1.10b3 | History and `alert_events` in PostgreSQL (migration, downsampling, bounded retention) |
 | 1.10b4 | Email to a local mail catcher in tests, CLI and JSON API, systemd watchdog, `status.sh` check, end-to-end: a silent device gives one email, then a resolved email |
 
@@ -125,6 +126,15 @@ Step 1.10a already gave every service `/metrics`, `/health` and `/ready` (`docs/
   later check.
 - **Missing data:** a rule whose service did not answer reports its data as missing. It does not report that
   nothing or everything matches.
+
+## Notes from Step 1.10b2b1
+
+- **One alert per rule and subject.** A pending alert that stops matching is dropped, and nothing is
+  announced. A firing alert resolves only after `resolve_after_seconds` without a match.
+- **Missing data keeps state.** A rule whose service did not answer neither fires nor resolves its alerts.
+- **Alerts live in memory until Step 1.10b3.** A monitor restart starts every alert again from pending.
+- **Rules are read once, at start.** The controlled reload in decision 7 is not built yet. Until then a
+  change needs a restart, and a restart with an invalid file fails. It is planned with the CLI in 1.10b4.
 
 ## Rollback
 

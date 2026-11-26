@@ -127,7 +127,13 @@ def write_configs(workspace, changes=()):
     replay = second.replace("group_id: parser-workers", "group_id: parser-workers-replay", 1).replace(
         "instance_id: worker-2", "instance_id: worker-replay", 1).replace(
         "seed_records_per_partition: 200000", "seed_records_per_partition: 0", 1)
+    # Short waits, so that a scenario sees PipelineDown fire and resolve (Step 1.10b2b1).
     rules = (e.ROOT / "configs/alert-rules.example.yaml").read_text()
+    for old, new in (("resolve_after_seconds: 60", "resolve_after_seconds: 6"),
+                     ("condition: {for_seconds: 60}", "condition: {for_seconds: 4}")):
+        if old not in rules:
+            raise e.Failure(f"alert rules example no longer contains {old}")
+        rules = rules.replace(old, new, 1)
     for name, text in (("pipeline.yaml", base), ("pipeline-2.yaml", second), ("pipeline-replay.yaml", replay),
                        ("alert-rules.yaml", rules)):
         path = workspace.cfg / name
@@ -221,6 +227,19 @@ class Pipeline:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if test(self.rule_matches(rule)):
+                return True
+            time.sleep(1)
+        return False
+
+    def firing(self, rule):
+        """Firing alerts of one rule (Step 1.10b2b1)."""
+        return gauge_sum(self.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_alerts",
+                         f'rule="{rule}",state="firing"')
+
+    def wait_firing(self, rule, test, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if test(self.firing(rule)):
                 return True
             time.sleep(1)
         return False
@@ -410,6 +429,11 @@ def check_endpoints(p, report):
     missing = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_rule_data_missing")
     if missing:
         problems.append(f"monitor rules without data={missing}")
+    # Step 1.10b2b1: UnknownSenderSeen waits 0 s, so it fires; no PipelineDown alert is left firing.
+    if not p.wait_firing("unknown_sender_seen", lambda n: n >= 1, timeout=10):
+        problems.append(f"monitor firing unknown_sender_seen={p.firing('unknown_sender_seen')}")
+    if not p.wait_firing("pipeline_down", lambda n: n == 0, timeout=15):
+        problems.append(f"monitor firing pipeline_down={p.firing('pipeline_down')}")
     forward = p.http(FORWARD_PORT, "/metrics")[1]
     worker = p.http(WORKER_PORT, "/metrics")[1]
     writers = [p.http(WRITER_PORT + shard, "/metrics")[1] for shard in range(SHARDS)]
@@ -529,6 +553,8 @@ def postgres_down(p):
                       for shard in range(SHARDS))
     # Step 1.10b2a: the PipelineDown rule matches each writer that is not ready.
     rule_saw = p.wait_rule("pipeline_down", lambda n: n >= SHARDS, timeout=6)
+    # Step 1.10b2b1: after for_seconds (4 s in this test), it fires for each writer.
+    fired = p.wait_firing("pipeline_down", lambda n: n >= SHARDS, timeout=10)
     time.sleep(4)
     frozen = p.writer_counter("rows_committed") == committed_while_down
     e.start(p.postgres)
@@ -537,9 +563,11 @@ def postgres_down(p):
     monitor_back = all(p.wait_monitor("isp_monitor_target_ready", f"isp-segment-writer@{shard}", 1)
                        for shard in range(SHARDS))
     rule_back = p.wait_rule("pipeline_down", lambda n: n == 0)
+    resolved = p.wait_firing("pipeline_down", lambda n: n == 0, timeout=30)
     return {"no_commit_while_down": frozen, "writer_ready_while_down": not_ready, "writer_ready_after": back,
             "monitor_saw_not_ready": monitor_saw, "monitor_saw_ready_again": monitor_back,
-            "pipeline_down_matched": rule_saw, "pipeline_down_cleared": rule_back}
+            "pipeline_down_matched": rule_saw, "pipeline_down_cleared": rule_back,
+            "pipeline_down_fired": fired, "pipeline_down_resolved": resolved}
 
 
 def check_postgres(p, _report, extra):
@@ -547,7 +575,8 @@ def check_postgres(p, _report, extra):
     superseded = p.writer_counter("superseded_segments")
     ready_flips = all(status == 503 for status in extra["writer_ready_while_down"]) and extra["writer_ready_after"] \
         and extra["monitor_saw_not_ready"] and extra["monitor_saw_ready_again"] \
-        and extra["pipeline_down_matched"] and extra["pipeline_down_cleared"]
+        and extra["pipeline_down_matched"] and extra["pipeline_down_cleared"] \
+        and extra["pipeline_down_fired"] and extra["pipeline_down_resolved"]
     return extra["no_commit_while_down"] and failed > 0 and ready_flips, \
         {"writer_sessions_resumed": failed, "uncommitted_segments_moved_aside": superseded}
 
