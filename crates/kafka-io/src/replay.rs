@@ -184,6 +184,8 @@ pub fn replay(
             raw_payload: line.to_vec(),
             raw_length: info.total_len,
             ingest_id: archive_ingest_id(receive.map_or(0, |t| t.seconds), info.offset),
+            replay_generation: 0,
+            replay_of: String::new(),
         };
         let payload =
             encode_envelope(&envelope, limit).map_err(|e| KafkaIoError::Delivery(e.to_string()))?;

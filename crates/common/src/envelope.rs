@@ -101,7 +101,42 @@ pub fn validate_envelope(
     if !envelope.ingest_id.is_empty() && parse_ingest_id(&envelope.ingest_id).is_none() {
         return Err(EnvelopeError::InvalidField("ingest_id"));
     }
+    // A replay (ADR 0023) names what it replays, and only a replay does.
+    let replay = envelope.replay_generation > 0;
+    if replay
+        && (envelope.ingest_id.is_empty()
+            || envelope.replay_of.is_empty()
+            || envelope.replay_of.len() > MAX_REPLAY_OF_BYTES)
+    {
+        return Err(EnvelopeError::InvalidField("replay_of"));
+    }
+    if !replay && !envelope.replay_of.is_empty() {
+        return Err(EnvelopeError::InvalidField("replay_of"));
+    }
     Ok(())
+}
+
+/// Longest `replay_of`: a quarantine id, `<stream>@<position>`.
+pub const MAX_REPLAY_OF_BYTES: usize = 600;
+
+/// The identity of one receipt (ADR 0023): the ingest id for an original line, and for its *n*-th replay the
+/// first 128 bits of SHA-256 over the ingest id and *n*. The worker's repeat check, its seeding and
+/// reconciliation all use it, so a replay is never taken for its original and two copies of one replay are one.
+#[must_use]
+pub fn receipt_key(ingest_id: &str, replay_generation: u32) -> Option<u128> {
+    let id = parse_ingest_id(ingest_id)?;
+    if replay_generation == 0 {
+        return Some(id);
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"isp-replay\x1f")
+        .chain_update(id.to_be_bytes())
+        .chain_update(replay_generation.to_be_bytes())
+        .finalize();
+    let mut first = [0u8; 16];
+    first.copy_from_slice(&digest[..16]);
+    Some(u128::from_be_bytes(first))
 }
 
 /// Encodes a valid envelope.
@@ -155,7 +190,44 @@ mod tests {
             raw_payload: b"line with a bad byte \xff and \x1a inside".to_vec(),
             raw_length: 35,
             ingest_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            replay_generation: 0,
+            replay_of: String::new(),
         }
+    }
+
+    #[test]
+    fn a_replay_has_its_own_receipt_key_and_names_what_it_replays() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let original = receipt_key(id, 0).expect("original");
+        assert_eq!(Some(original), parse_ingest_id(id));
+        let first = receipt_key(id, 1).expect("first replay");
+        let second = receipt_key(id, 2).expect("second replay");
+        assert!(original != first && first != second && original != second);
+        assert_eq!(
+            receipt_key(id, 1),
+            Some(first),
+            "a resent replay keeps its key"
+        );
+        assert_eq!(receipt_key("not an id", 1), None);
+        let mut replay = good();
+        replay.replay_generation = 1;
+        assert_eq!(
+            validate_envelope(&replay, LIMIT),
+            Err(EnvelopeError::InvalidField("replay_of"))
+        );
+        replay.replay_of = "kafka:raw.syslog:topic-id/3@12".to_owned();
+        assert_eq!(validate_envelope(&replay, LIMIT), Ok(()));
+        replay.ingest_id.clear();
+        assert!(
+            validate_envelope(&replay, LIMIT).is_err(),
+            "a replay needs its ingest id"
+        );
+        let mut stray = good();
+        stray.replay_of = "x".to_owned();
+        assert!(
+            validate_envelope(&stray, LIMIT).is_err(),
+            "only a replay names what it replays"
+        );
     }
 
     #[test]

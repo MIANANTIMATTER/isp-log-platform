@@ -124,6 +124,8 @@ fn envelope(raw: &[u8], device: &str) -> Vec<u8> {
             raw_payload: raw.to_vec(),
             raw_length: raw.len() as u64,
             ingest_id: String::new(),
+            replay_generation: 0,
+            replay_of: String::new(),
         },
         8192,
     )

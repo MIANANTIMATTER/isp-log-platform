@@ -12,6 +12,7 @@ prost.workspace = true
 pbjson.workspace = true
 pbjson-types.workspace = true
 serde.workspace = true
+sha2.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true

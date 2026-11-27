@@ -19,12 +19,16 @@ const USAGE: &str = "isp-segment-writer: writes catalogued segments and reconcil
 USAGE:
   isp-segment-writer run --config platform.yaml [--shard N]
   isp-segment-writer quarantine-store --config platform.yaml
+  isp-segment-writer quarantine-replay --config platform.yaml --reason <REASON> [--device <id>]
+      --limit <n> --actor <name>
   isp-segment-writer reconcile --config platform.yaml [--inventory devices.yaml]
       [--input <archive file or dir>]... [--rsyslog-stats file] [--require-reconciled]
   isp-segment-writer verify-raw --config platform.yaml --archive-root dir [--sample N] [--require-pass]
 
 `run` stops cleanly on SIGTERM or SIGINT. `quarantine-store` keeps quarantine.events durably under
-storage.quarantine_root, with catalog rows (ADR 0023), and also stops on SIGTERM. `reconcile` and `verify-raw` are read-only and print
+storage.quarantine_root, with catalog rows (ADR 0023), and also stops on SIGTERM.
+`quarantine-replay` sends stored originals of a replayable reason through the worker again after a parser or
+inventory fix, exactly once and resumably, at most 100000 per run, and prints counts only. `reconcile` and `verify-raw` are read-only and print
 counts as JSON, never log content.
 
 EXIT CODES:
@@ -42,6 +46,11 @@ struct Args {
     shard: u32,
     sample: u64,
     require: bool,
+    reason: Option<String>,
+    device: Option<String>,
+    limit: Option<i64>,
+    actor: Option<String>,
+    test_crash_after_send: bool,
 }
 
 fn parse() -> Result<Option<Args>, ServiceError> {
@@ -83,7 +92,21 @@ fn parse() -> Result<Option<Args>, ServiceError> {
                     .map_err(|_| ServiceError::Config("--sample needs a number".to_owned()))?;
             }
             "--require-reconciled" | "--require-pass" => args.require = true,
-            "run" | "reconcile" | "verify-raw" | "quarantine-store" if args.command.is_empty() => {
+            "--reason" => args.reason = Some(value()?.to_string_lossy().into_owned()),
+            "--device" => args.device = Some(value()?.to_string_lossy().into_owned()),
+            "--actor" => args.actor = Some(value()?.to_string_lossy().into_owned()),
+            "--limit" => {
+                args.limit = Some(
+                    value()?
+                        .to_string_lossy()
+                        .parse()
+                        .map_err(|_| ServiceError::Config("--limit needs a number".to_owned()))?,
+                );
+            }
+            "--test-crash-after-send" => args.test_crash_after_send = true,
+            "run" | "reconcile" | "verify-raw" | "quarantine-store" | "quarantine-replay"
+                if args.command.is_empty() =>
+            {
                 args.command = flag;
             }
             other => return Err(ServiceError::Config(format!("unknown option {other}"))),
@@ -120,6 +143,24 @@ fn execute(args: Args) -> Result<(), ServiceError> {
             }
             segment_service::quarantine_store::run(&config, &stop)
         }
+        "quarantine-replay" => {
+            let options = segment_service::quarantine_replay::ReplayOptions {
+                reason: args
+                    .reason
+                    .ok_or_else(|| ServiceError::Config("--reason is required".to_owned()))?,
+                device: args.device,
+                limit: args
+                    .limit
+                    .ok_or_else(|| ServiceError::Config("--limit is required".to_owned()))?,
+                actor: args
+                    .actor
+                    .ok_or_else(|| ServiceError::Config("--actor is required".to_owned()))?,
+                test_crash_after_send: args.test_crash_after_send,
+            };
+            print(&segment_service::quarantine_replay::replay(
+                &config, &options,
+            )?)
+        }
         "reconcile" => {
             let report = reconcile(
                 &config,
@@ -154,7 +195,7 @@ fn execute(args: Args) -> Result<(), ServiceError> {
             Ok(())
         }
         _ => Err(ServiceError::Config(
-            "expected run, quarantine-store, reconcile or verify-raw".to_owned(),
+            "expected run, quarantine-store, quarantine-replay, reconcile or verify-raw".to_owned(),
         )),
     }
 }

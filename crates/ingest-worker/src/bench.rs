@@ -115,6 +115,8 @@ pub fn run(
             raw_payload: line.clone(),
             raw_length: line.len() as u64,
             ingest_id: String::new(),
+            replay_generation: 0,
+            replay_of: String::new(),
         };
         records.push(RawRecord {
             partition: 0,

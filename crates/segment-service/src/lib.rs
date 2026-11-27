@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod quarantine_replay;
 pub mod quarantine_store;
 pub mod reconcile;
 pub mod service;

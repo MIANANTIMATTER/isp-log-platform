@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use arrow_array::{Array, StringArray, UInt64Array};
 use catalog::CatalogConfig;
 use common::canonical::v1::{CanonicalEvent, IngestEnvelope, QuarantineReason, QuarantineRecord};
-use common::envelope::parse_ingest_id;
+use common::envelope::receipt_key;
 use kafka_io::KafkaSettings;
 use kafka_io::audit::audit;
 use kafka_io::consumer::read_topic;
@@ -53,6 +53,9 @@ pub struct PipelineReport {
     pub quarantine_only_in_store: u64,
     /// Records in `quarantine.events` the store has not written yet. 0 once it has caught up.
     pub quarantine_not_stored: u64,
+    /// Distinct replays of stored quarantine records in `raw.syslog` (ADR 0023). Each one replaces its
+    /// original's quarantine record in the archive equation.
+    pub replayed: u64,
     /// Logical records with no output yet.
     pub without_output: u64,
     /// Logical records with more than one output.
@@ -140,7 +143,7 @@ fn raw_partition(stream: &str, prefix: &str) -> Option<i32> {
 
 fn read_raw(settings: &KafkaSettings, report: &mut PipelineReport) -> Result<Ledger, ServiceError> {
     let mut ledger = Ledger::default();
-    let (mut raw, mut repeated, mut without) = (0u64, 0u64, 0u64);
+    let (mut raw, mut repeated, mut without, mut replays) = (0u64, 0u64, 0u64, 0u64);
     read_topic(
         settings,
         &settings.raw_topic,
@@ -151,9 +154,15 @@ fn read_raw(settings: &KafkaSettings, report: &mut PipelineReport) -> Result<Led
                     "more than {MAX_RECORDS} raw records; continuous reconciliation is Step 1.10"
                 )));
             }
-            let id = IngestEnvelope::decode(payload)
+            // A replay has its own receipt key, so it is a record of its own, never a repeat of its original.
+            let (id, replay) = IngestEnvelope::decode(payload)
                 .ok()
-                .and_then(|e| parse_ingest_id(&e.ingest_id));
+                .map_or((None, false), |e| {
+                    (
+                        receipt_key(&e.ingest_id, e.replay_generation),
+                        e.replay_generation > 0,
+                    )
+                });
             let map = |e: ServiceError| kafka_io::KafkaIoError::Io(e.to_string());
             let logical = match id {
                 Some(id) => {
@@ -163,6 +172,7 @@ fn read_raw(settings: &KafkaSettings, report: &mut PipelineReport) -> Result<Led
                     } else {
                         let index = ledger.add_logical().map_err(map)?;
                         ledger.ids.insert(id, index);
+                        replays += u64::from(replay);
                         index
                     }
                 }
@@ -175,6 +185,7 @@ fn read_raw(settings: &KafkaSettings, report: &mut PipelineReport) -> Result<Led
         },
     )?;
     report.raw_records = raw;
+    report.replayed = replays;
     report.repeated_id_copies = repeated;
     report.records_without_id = without;
     report.logical_records = ledger.outputs.len() as u64;
@@ -440,9 +451,11 @@ pub fn reconcile(
         })?;
         let audited = audit(&settings, inventory, inputs, rsyslog_stats, None)?;
         let counts = audited.rsyslog.unwrap_or_default();
+        // Each replay gave its line a new output; its original quarantine record no longer counts.
         let unexplained = i128::from(audited.compared_file_lines)
             - i128::from(report.parsed)
             - i128::from(report.quarantined)
+            + i128::from(report.replayed)
             - i128::from(counts.discarded)
             - i128::from(counts.queued);
         let unexplained = i64::try_from(unexplained).unwrap_or(i64::MAX);

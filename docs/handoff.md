@@ -1,6 +1,6 @@
-# Handoff: Phase 1, Step 1.10c in progress (1.10c3 done)
+# Handoff: end of Phase 1, Step 1.10c
 
-**State on 2026-11-26.** Steps 1.9 to 1.10b and 1.10c1 to 1.10c3 are finished. 1.10b was done in parts 1.10b1 to
+**State on 2026-11-26.** Steps 1.9 to 1.10c are finished. 1.10c was done in parts 1.10c1 to 1.10c4 (ADR 0023). Step 1.10d waits for the owner's "go". 1.10b was done in parts 1.10b1 to
 1.10b4c (ADR 0022). The owner asked for all of 1.10c in one go (parts 1.10c1 to 1.10c4, ADR 0023), each part
 committed with CI, and one stop at the end. Steps 1.10 to 1.12 are split into parts of about 40 minutes each
 (`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
@@ -28,21 +28,26 @@ committed with CI, and one stop at the end. Steps 1.10 to 1.12 are split into pa
    time is the Kafka transaction. Overlap parsing with the commit, then measure on the pilot (Step 1.12, D-35).
 2. **`raw_message` is still written** in every row, by the owner's decision, until D-08 (archive checksums,
    backup and retention) is settled. The target stays Parquet with `raw_archive_ref` only (D-20, D-37).
-3. **Quarantine records are kept durably** by `isp-quarantine-store` (ADR 0023). Admins list and export them with
-   `isp-catalog`, and reconcile counts the store. Replay is 1.10c4.
+3. **Quarantine records are kept durably** by `isp-quarantine-store` (ADR 0023).
+   - **Admins:** list and export them with `isp-catalog`.
+   - **Reconcile:** it counts the store.
+   - **Replay:** `isp-segment-writer quarantine-replay` puts them back through the worker after a fix, exactly
+     once.
+   - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.10c4
+## Next: Step 1.10d
 
-Replay of the replayable reasons, after an ADR 0023 addendum for the envelope's replay marker. Already in
-place:
-- the quarantine file format and migration 8;
-- `isp-segment-writer quarantine-store`, which commits files, rows and offsets together, survives crashes,
-  waits on a full disk and survives Kafka retention expiry;
-- `isp-catalog quarantine-list` and `quarantine-export`, for admins only;
-- reconcile counting the store, so the archive still adds up after the topic expires.
+Throughput work (`docs/spec/PHASE1_PROMPT.md`), then 1.10e (range reconciliation, and the full-size suite once at
+its end).
 
-`isp-monitor` is complete for Phase 1 (ADR 0022). Then 1.10d (throughput) and 1.10e (range reconciliation, and
-the full-size suite once at its end).
+Done in 1.10c (ADR 0023):
+- the durable quarantine store, `isp-quarantine-store`;
+- admin listing and sample export;
+- reconcile counting the store;
+- replay with an envelope replay generation, which makes the worker's receipt key distinct;
+- the D-40 fix: readers of transactional topics commit their position, which is past the commit markers.
+
+`isp-monitor` is complete for Phase 1 (ADR 0022).
 
 ## Working rules
 

@@ -232,6 +232,11 @@ message IngestEnvelope {
   // boundary (ADR 0020). A retried copy has the same id. Two identical lines have different ids.
   // Empty only on records written before this field existed.
   string ingest_id = 9;
+  // 0 for an original receipt; n for the n-th replay of a quarantined line (ADR 0023). The receipt
+  // identity is then derived from (ingest_id, replay_generation), so a replay is not a repeat.
+  uint32 replay_generation = 10;
+  // For a replay: the quarantine_id of the stored record it replays. Empty otherwise.
+  string replay_of = 11;
 }
 
 // Position of a record in its ingest stream.

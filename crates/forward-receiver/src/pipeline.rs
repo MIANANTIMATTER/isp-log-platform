@@ -109,6 +109,8 @@ fn envelope(
         raw_payload: kept.to_vec(),
         raw_length: payload.len() as u64,
         ingest_id: parsed.map_or_else(String::new, |f| format_ingest_id(f.ingest_id)),
+        replay_generation: 0,
+        replay_of: String::new(),
     }
 }
 

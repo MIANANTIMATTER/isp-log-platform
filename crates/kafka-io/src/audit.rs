@@ -86,6 +86,8 @@ pub struct AuditReport {
     pub records_without_id: u64,
     /// Records whose ingest id was already seen: transport retries.
     pub retry_copies: u64,
+    /// Replays of stored quarantine records (ADR 0023). Not archive lines, so not compared.
+    pub replays: u64,
     /// Unique valid records from an address in the inventory.
     pub known_sender: u64,
     /// Unique valid records from an address outside the inventory (`UNKNOWN_DEVICE`).
@@ -149,6 +151,7 @@ impl AuditReport {
             "invalid_envelope": self.invalid_envelope,
             "records_without_id": self.records_without_id,
             "retry_copies": self.retry_copies,
+            "replays": self.replays,
             "unique_lines": self.fingerprint.lines,
             "known_sender": self.known_sender,
             "unknown_sender": self.unknown_sender,
@@ -331,6 +334,10 @@ pub fn audit(
             report.invalid_envelope += 1;
             return Ok(());
         };
+        if envelope.replay_generation > 0 {
+            report.replays += 1;
+            return Ok(());
+        }
         match parse_ingest_id(&envelope.ingest_id) {
             Some(id) => {
                 if !seen_ids.insert(id) {

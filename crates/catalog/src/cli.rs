@@ -298,7 +298,7 @@ pub fn run(args: &Args) -> Result<u8, CatalogError> {
         } => {
             let root = match root {
                 Some(root) => root.clone(),
-                None => quarantine_root(&args.config)?,
+                None => crate::quarantine::root_from_config(&args.config)?,
             };
             let written = crate::quarantine::export(
                 &mut client,
@@ -312,23 +312,6 @@ pub fn run(args: &Args) -> Result<u8, CatalogError> {
             Ok(0)
         }
     }
-}
-
-/// `storage.quarantine_root` from the platform configuration.
-fn quarantine_root(config: &std::path::Path) -> Result<PathBuf, CatalogError> {
-    #[derive(serde::Deserialize)]
-    struct Doc {
-        storage: Storage,
-    }
-    #[derive(serde::Deserialize)]
-    struct Storage {
-        quarantine_root: PathBuf,
-    }
-    let text = std::fs::read_to_string(config)
-        .map_err(|e| CatalogError::Config(format!("cannot read {}: {e}", config.display())))?;
-    let doc: Doc = serde_yaml_ng::from_str(&text)
-        .map_err(|e| CatalogError::Config(format!("invalid {}: {e}", config.display())))?;
-    Ok(doc.storage.quarantine_root)
 }
 
 #[cfg(test)]

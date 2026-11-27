@@ -230,7 +230,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 8));
+    assert_eq!((again.applied, again.version), (0, 9));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +273,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (8, 8));
+    assert_eq!((report.applied, report.version), (9, 9));
 }
 
 #[test]
@@ -600,6 +600,67 @@ fn quarantine_files_register_once_and_only_admins_read_them() {
         catalog::quarantine::export(&mut admin, &root, "NO_PARSER", None, 5000, &other).is_err()
     );
     assert!(catalog::quarantine::export(&mut reader, &root, "NO_PARSER", None, 1, &other).is_err());
+
+    // Step 1.10c4 (migration 9): replay claims, exactly once and resumable.
+    let mut first_run =
+        catalog::quarantine::claim(&mut writer, "NO_PARSER", None, "run1", "e2e", 1)
+            .expect("claim");
+    assert_eq!(first_run.len(), 1);
+    assert_eq!(first_run[0].generation, 1);
+    assert_eq!(
+        first_run[0].file.relative_path,
+        "2027/01/15/qs0-0-0.parquet"
+    );
+    let more = catalog::quarantine::claim(&mut writer, "NO_PARSER", None, "run2", "e2e", 10)
+        .expect("claim more");
+    assert_eq!(more.len(), 1, "only the other NO_PARSER record was left");
+    assert!(
+        catalog::quarantine::claim(&mut writer, "NO_PARSER", None, "run3", "e2e", 10)
+            .expect("none")
+            .is_empty()
+    );
+    assert!(matches!(
+        catalog::quarantine::claim(&mut writer, "INVALID_UTF8", None, "run4", "e2e", 10),
+        Err(CatalogError::Usage(_))
+    ));
+    // Nothing is marked sent yet: both are waiting to be sent again.
+    assert_eq!(
+        catalog::quarantine::unsent_claims(&mut writer, 10)
+            .expect("unsent")
+            .len(),
+        2
+    );
+    let sent = vec![first_run.remove(0).quarantine_id];
+    assert_eq!(
+        catalog::quarantine::mark_sent(&mut writer, &sent).expect("sent"),
+        1
+    );
+    assert_eq!(
+        catalog::quarantine::mark_sent(&mut writer, &sent).expect("again"),
+        0
+    );
+    assert_eq!(
+        catalog::quarantine::unsent_claims(&mut writer, 10)
+            .expect("unsent")
+            .len(),
+        1
+    );
+    assert_eq!(
+        catalog::quarantine::unreplayable(&mut writer, "UNKNOWN_DEVICE", None).expect("skipped"),
+        (0, 0)
+    );
+    for sql in [
+        "DELETE FROM isp_catalog.quarantine_replays",
+        "UPDATE isp_catalog.quarantine_replays SET generation = 9",
+    ] {
+        denied(&mut writer, sql);
+    }
+    denied(&mut reader, "SELECT * FROM isp_catalog.quarantine_replays");
+    let replays: i64 = admin
+        .query_one("SELECT count(*) FROM isp_catalog.quarantine_replays", &[])
+        .expect("admin reads replays")
+        .get(0);
+    assert_eq!(replays, 2);
 }
 
 #[test]
@@ -1057,7 +1118,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=8 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=9 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

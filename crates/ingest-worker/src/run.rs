@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::canonical::v1::IngestEnvelope;
-use common::envelope::parse_ingest_id;
+use common::envelope::receipt_key;
 use inventory::{DeviceMetrics, InventoryHandle, PlatformSettings, ReloadOutcome};
 use kafka_io::consumer::read_ranges;
 use kafka_io::metadata::topic_ids;
@@ -174,7 +174,7 @@ fn seed(
     let mut restored = 0u64;
     read_ranges(&settings.kafka, topic, &ranges, |_, _, payload| {
         if let Ok(envelope) = IngestEnvelope::decode(payload)
-            && let Some(id) = parse_ingest_id(&envelope.ingest_id)
+            && let Some(id) = receipt_key(&envelope.ingest_id, envelope.replay_generation)
         {
             seen.insert(id);
             restored += 1;

@@ -103,6 +103,40 @@ The catalog holds metadata only (ADR 0006), and a test enforces it.
 - **New reconcile fields:** `quarantine_stored`, `quarantine_only_in_store` and `quarantine_not_stored`.
 - **Tested:** the archive equation stays at 0 unexplained after the topic's records are deleted.
 
+## Addendum: replay (Step 1.10c4)
+
+**Problem.** The worker remembers every committed ingest id, parsed or quarantined, and drops a repeat. A
+quarantined line sent again with the same id would be dropped. Reconciliation also keys raw records by ingest
+id, so it would see two outputs for one line.
+
+1. **A replay generation in the envelope.** `IngestEnvelope.replay_generation` (field 10) is 0 for an original
+   receipt and *n* for the *n*-th replay of a line. `IngestEnvelope.replay_of` (field 11) names the stored
+   quarantine record it replays. Adding fields breaks no reader.
+2. **The receipt key is the identity:**
+   - **Original lines:** the key is the ingest id, as before.
+   - **Replays:** the key is the first 128 bits of SHA-256 over the ingest id and the generation.
+   - **Who uses it:** the worker's repeat check, the worker's seeding from Kafka, and reconciliation. A replay is
+     never taken for its original, and two copies of the same replay are one record.
+3. **Replay goes through the normal path.** `isp-segment-writer quarantine-replay` writes the stored original
+   bytes to `raw.syslog` with the original receive time, source and ingest id. The worker re-resolves identity,
+   runs admission and parses, exactly as for a live line. Each replayed line ends in exactly one output: a
+   Parquet row if it now parses, or a new quarantine record with its current reason.
+4. **Claims make it exactly once and resumable** (migration 9, `isp_catalog.quarantine_replays`).
+   - A run first claims a bounded batch of originals, with a generation per original, and commits.
+   - It then writes them to Kafka, waits until Kafka has acknowledged them, and marks them sent.
+   - **After a crash** between writing and marking, the next run sends the unsent claims again with the same
+     generation. That gives the same receipt key, so the worker keeps one copy.
+   - **Originals stay:** an original is never deleted, only marked replayed.
+5. **Only the replayable reasons** of decision 7. An original with a truncated payload or without an ingest id
+   is skipped and counted. A truncated line needs its full bytes from the archive (D-08).
+6. **Bounded and counted:**
+   - `--limit` per run, at most 100,000, in batches of 1,000.
+   - Each run prints a summary of claimed, sent again, sent and skipped records.
+7. **Reconciliation and the audit:**
+   - Replay raw records are counted as `replays` in the audit, not as retries or extra lines.
+   - In reconciliation they are counted as `replayed`, and an original whose replay is in Kafka no longer counts
+     as quarantined. `archive lines = parsed + quarantined − replayed + discards + queued` keeps 0 unexplained.
+
 ## Options considered
 
 | Option | Result |
@@ -120,7 +154,7 @@ The catalog holds metadata only (ADR 0006), and a test enforces it.
   or in reports.
 - **Truncated records.** A record longer than `quarantine_payload_limit_bytes` keeps only its first bytes. Its
   `raw_archive_ref` points to its Kafka position, which also expires. Replaying it needs the full line from
-  the archive, which is settled with D-08 before 1.10c4 replays such records.
+  the archive, so replay skips and counts such records until D-08 is settled.
 
 ## Rollback
 

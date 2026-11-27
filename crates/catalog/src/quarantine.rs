@@ -429,3 +429,189 @@ pub fn export(
         .map_err(|e| CatalogError::Io(format!("cannot sync {}: {e}", out.display())))?;
     Ok(written)
 }
+
+/// The reasons a configuration or parser change can fix, so replaying them can help (ADR 0023 decision 7).
+pub const REPLAYABLE: [&str; 8] = [
+    "NO_PARSER",
+    "UNKNOWN_DEVICE",
+    "DEVICE_DISABLED",
+    "DEVICE_IDENTITY_MISMATCH",
+    "UNSUPPORTED_FORMAT",
+    "AMBIGUOUS_TIMESTAMP",
+    "NAT_POOL_MISMATCH",
+    "CLOCK_SKEW",
+];
+
+/// One claimed original and where its bytes are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// The stored original.
+    pub quarantine_id: String,
+    /// Its ingest id.
+    pub ingest_id: String,
+    /// Replay generation, from 1.
+    pub generation: u32,
+    /// The file that holds it, as the catalog describes it.
+    pub file: QuarantineFile,
+    /// Its row in that file.
+    pub row_number: u32,
+}
+
+const CLAIM_COLUMNS: &str =
+    "c.quarantine_id, c.ingest_id, c.generation, f.relative_path, f.sha256, f.size_bytes,
+     f.record_count, r.row_number";
+
+fn claims_from(rows: &[postgres::Row]) -> Vec<Claim> {
+    rows.iter()
+        .map(|row| {
+            let count: i32 = row.get(6);
+            let size: i64 = row.get(5);
+            let records = (0..u32::try_from(count).unwrap_or(0))
+                .map(|n| segment_writer::quarantine::RecordMeta {
+                    quarantine_id: String::new(),
+                    row_number: n,
+                    ingest_id: None,
+                    reason: String::new(),
+                    tenant_id: String::new(),
+                    device_id: String::new(),
+                    receive_time_nanos: None,
+                    raw_length: 0,
+                    truncated: false,
+                    raw_archive_ref: String::new(),
+                })
+                .collect();
+            Claim {
+                quarantine_id: row.get(0),
+                ingest_id: row.get(1),
+                generation: u32::try_from(row.get::<_, i32>(2)).unwrap_or(1),
+                file: QuarantineFile {
+                    relative_path: row.get(3),
+                    sha256: row.get(4),
+                    size_bytes: u64::try_from(size).unwrap_or(0),
+                    records,
+                },
+                row_number: u32::try_from(row.get::<_, i32>(7)).unwrap_or(u32::MAX),
+            }
+        })
+        .collect()
+}
+
+/// Claims that were made but never marked sent: a run stopped between writing to Kafka and recording it.
+/// They are sent again with the same generation, which the worker recognises as the same receipt.
+///
+/// # Errors
+/// Fails on a database error.
+pub fn unsent_claims(
+    client: &mut impl GenericClient,
+    limit: i64,
+) -> Result<Vec<Claim>, CatalogError> {
+    let rows = client.query(
+        &format!(
+            "SELECT {CLAIM_COLUMNS} FROM isp_catalog.quarantine_replays c
+             JOIN isp_catalog.quarantined_records r USING (quarantine_id)
+             JOIN isp_catalog.quarantine_files f USING (file_id)
+             WHERE c.sent_at IS NULL ORDER BY c.claimed_at, c.quarantine_id LIMIT $1"
+        ),
+        &[&limit],
+    )?;
+    Ok(claims_from(&rows))
+}
+
+/// Claims at most `limit` stored originals of `reason` that were never replayed, have their complete bytes
+/// and an ingest id. Each gets the next generation for its ingest id. One transaction.
+///
+/// # Errors
+/// `Usage` for a reason that is not replayable; otherwise database errors.
+pub fn claim(
+    client: &mut Client,
+    reason: &str,
+    device: Option<&str>,
+    run_id: &str,
+    actor: &str,
+    limit: i64,
+) -> Result<Vec<Claim>, CatalogError> {
+    if !REPLAYABLE.contains(&reason) {
+        return Err(CatalogError::Usage(format!(
+            "{reason} is not replayable; the replayable reasons are {}",
+            REPLAYABLE.join(", ")
+        )));
+    }
+    let mut tx = client.transaction()?;
+    tx.execute(
+        "WITH picked AS (
+             SELECT r.quarantine_id, r.ingest_id FROM isp_catalog.quarantined_records r
+             WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2)
+               AND NOT r.truncated AND r.ingest_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM isp_catalog.quarantine_replays c
+                               WHERE c.quarantine_id = r.quarantine_id)
+             ORDER BY r.receive_time NULLS LAST, r.quarantine_id LIMIT $3)
+         INSERT INTO isp_catalog.quarantine_replays (quarantine_id, ingest_id, generation, run_id, actor)
+         SELECT p.quarantine_id, p.ingest_id,
+                1 + (SELECT count(*) FROM isp_catalog.quarantine_replays q WHERE q.ingest_id = p.ingest_id),
+                $4, $5
+         FROM picked p",
+        &[&reason, &device, &limit, &run_id, &actor],
+    )?;
+    let rows = tx.query(
+        &format!(
+            "SELECT {CLAIM_COLUMNS} FROM isp_catalog.quarantine_replays c
+             JOIN isp_catalog.quarantined_records r USING (quarantine_id)
+             JOIN isp_catalog.quarantine_files f USING (file_id)
+             WHERE c.run_id = $1 AND c.sent_at IS NULL ORDER BY c.quarantine_id"
+        ),
+        &[&run_id],
+    )?;
+    tx.commit()?;
+    Ok(claims_from(&rows))
+}
+
+/// Records that Kafka acknowledged these replays.
+///
+/// # Errors
+/// Fails on a database error.
+pub fn mark_sent(client: &mut impl GenericClient, ids: &[String]) -> Result<u64, CatalogError> {
+    Ok(client.execute(
+        "UPDATE isp_catalog.quarantine_replays SET sent_at = now()
+         WHERE quarantine_id = ANY($1) AND sent_at IS NULL",
+        &[&ids],
+    )?)
+}
+
+/// Stored originals of `reason` that replay must skip: a cut payload (until D-08), or no ingest id.
+///
+/// # Errors
+/// Fails on a database error.
+pub fn unreplayable(
+    client: &mut impl GenericClient,
+    reason: &str,
+    device: Option<&str>,
+) -> Result<(i64, i64), CatalogError> {
+    let row = client.query_one(
+        "SELECT count(*) FILTER (WHERE truncated), count(*) FILTER (WHERE NOT truncated AND ingest_id IS NULL)
+         FROM isp_catalog.quarantined_records r
+         WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2)
+           AND NOT EXISTS (SELECT 1 FROM isp_catalog.quarantine_replays c WHERE c.quarantine_id = r.quarantine_id)",
+        &[&reason, &device],
+    )?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// `storage.quarantine_root` from the platform configuration.
+///
+/// # Errors
+/// Fails if the file is unreadable or has no such setting.
+pub fn root_from_config(config: &std::path::Path) -> Result<std::path::PathBuf, CatalogError> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        storage: Storage,
+    }
+    #[derive(serde::Deserialize)]
+    struct Storage {
+        quarantine_root: std::path::PathBuf,
+    }
+    let text = std::fs::read_to_string(config)
+        .map_err(|e| CatalogError::Config(format!("cannot read {}: {e}", config.display())))?;
+    let doc: Doc = serde_yaml_ng::from_str(&text)
+        .map_err(|e| CatalogError::Config(format!("invalid {}: {e}", config.display())))?;
+    Ok(doc.storage.quarantine_root)
+}

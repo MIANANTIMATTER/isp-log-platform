@@ -5,7 +5,7 @@
 //! an event becomes a quarantine record holding the original bytes and a reason.
 
 use common::canonical::v1::IngestEnvelope;
-use common::envelope::{decode_envelope, parse_ingest_id};
+use common::envelope::{decode_envelope, receipt_key};
 use inventory::{Observation, Snapshot};
 use jiff::tz::TimeZone;
 use kafka_io::archive_ref;
@@ -119,7 +119,7 @@ fn invalid_envelope(
             e.receive_time_utc
                 .unwrap_or_else(|| broker_time(record.broker_time_ms)),
             e.collector_id.as_str(),
-            parse_ingest_id(&e.ingest_id),
+            receipt_key(&e.ingest_id, e.replay_generation),
         ),
         None => (
             record.payload.as_slice(),
@@ -195,7 +195,7 @@ pub fn process(engine: &Engine<'_>, stream: &str, record: &RawRecord) -> Process
     Processed {
         partition: record.partition,
         offset: record.offset,
-        ingest_id: parse_ingest_id(&envelope.ingest_id),
+        ingest_id: receipt_key(&envelope.ingest_id, envelope.replay_generation),
         output: encode(outcome, reference, &envelope.ingest_id),
         observation,
     }

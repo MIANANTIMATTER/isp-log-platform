@@ -1063,6 +1063,88 @@ def scenario_quarantine_store(workspace, lines):
                     **summary(report, verify))
 
 
+def with_unknown_router(inventory):
+    """The test inventory plus a device for the synthetic unknown router, as an operator's fix would add."""
+    start = inventory.index("  - device_id: dev-e2e-r1")
+    end = inventory.index("  - device_id:", start + 10)
+    block = inventory[start:end].rstrip() + "\n"
+    for old, new in (("device_id: dev-e2e-r1", "device_id: dev-e2e-unknown"),
+                     ("hostname: EXAMPLE-R1", "hostname: EXAMPLE-UNKNOWN"),
+                     ("display_name: E2E router 1", "display_name: E2E router found in quarantine"),
+                     ("source_addresses: [192.0.2.101]", f"source_addresses: [{e.UNKNOWN_IP}]"),
+                     ("reported_name: EXAMPLE-R1", "reported_name: EXAMPLE-UNKNOWN")):
+        if old not in block:
+            raise e.Failure(f"the test inventory no longer contains {old}")
+        block = block.replace(old, new, 1)
+    fixed = inventory.replace("config_version: 1\n", "config_version: 2\n", 1)
+    return fixed.rstrip() + "\n\n" + block
+
+
+def scenario_quarantine_replay(workspace, lines):
+    """Step 1.10c4 (ADR 0023): stored originals go back through the worker after an inventory fix. Each line
+    ends exactly once: back in quarantine before the fix, in Parquet after it, also across a crash between
+    writing to Kafka and recording it."""
+    inventory_path = workspace.cfg / "devices.yaml"
+    original = inventory_path.read_text()
+    try:
+        p = Pipeline(workspace)
+        p.start_services()
+        p.stack.synth(lines, repeat_percent=0, unknown_lines=300)
+        p.stack.send()
+        report, verify = p.finish()
+        quarantined = report["quarantined"]
+        stored = p.wait_stored(quarantined)
+        replay = ["/isp/isp-segment-writer", "quarantine-replay", "--config", CONFIG, "--reason", "UNKNOWN_DEVICE",
+                  "--actor", "e2e"]
+
+        def run(*more):
+            code, text = e.execute(p.collector, replay + list(more), check=False)
+            try:
+                return code, json.loads(text)
+            except ValueError:
+                return code, {"error": text.strip()[-300:]}
+
+        # Before any fix: the replayed lines come back to quarantine with their current reason.
+        progress("quarantine replay: 50 before the fix")
+        code_before, before = run("--limit", "50")
+        p.drain()
+        back_in_quarantine = p.wait_stored(quarantined + 50)
+        # The fix: the router is added to the inventory, and the worker picks it up.
+        progress("quarantine replay: fixing the inventory")
+        inventory_path.write_text(with_unknown_router(original))
+        inventory_path.chmod(0o644)
+        deadline = time.time() + 90
+        reloaded = False
+        while time.time() < deadline and not reloaded:
+            time.sleep(2)
+            reloaded = e.shell(p.collector, f"grep -q 'inventory reloaded' {LOG_DIR}/worker.log", check=False)[0] == 0
+        # A replay that stops after Kafka has the lines and before they are marked sent, as a crash would.
+        progress("quarantine replay: crash after sending")
+        code_crash, crashed = run("--limit", "100", "--test-crash-after-send")
+        progress("quarantine replay: resuming")
+        code_resume, resumed = run("--limit", "100000")
+        p.drain()
+        after = p.reconcile(archive=True)
+        exactly_once = after["with_multiple_outputs"] == 0 and after["parsed_in_multiple_rows"] == 0 \
+            and after["without_output"] == 0
+        all_parsed = after["parsed"] == report["parsed"] + quarantined
+        archive_adds_up = after.get("archive_unexplained") == 0 and after.get("extra_lines") == 0
+        good = clean(report, verify) and stored and quarantined == 300 and code_before == 0 \
+            and before.get("sent") == 50 and back_in_quarantine and reloaded and code_crash != 0 \
+            and code_resume == 0 and resumed.get("resent") == 100 and resumed.get("claimed") == 200 \
+            and after["replayed"] == 350 and exactly_once and all_parsed and archive_adds_up
+        return e.result("quarantine replay", good, quarantined_first=quarantined, replayed_before_fix=before.get("sent"),
+                        back_in_quarantine=back_in_quarantine, inventory_reloaded=reloaded,
+                        crash_run_exit=code_crash, crash_run=crashed.get("error", "")[-160:], resumed=resumed,
+                        replayed=after["replayed"], repeated_id_copies=after["repeated_id_copies"],
+                        parsed_before=report["parsed"], parsed_after=after["parsed"],
+                        quarantined_after=after["quarantined"], exactly_once=exactly_once,
+                        archive_unexplained_after=after.get("archive_unexplained"),
+                        extra_lines_after=after.get("extra_lines"), segment_rows_after=after["segment_rows"])
+    finally:
+        inventory_path.write_text(original)
+
+
 def scenario_identical(workspace, lines):
     """The same file twice: identical lines have different ids, so all of them stay."""
     p = Pipeline(workspace)
@@ -1301,6 +1383,7 @@ def main():
         "clean": lambda w: scenario_clean(w, lines),
         "device-silent": lambda w: scenario_device_silent(w, lines),
         "quarantine-store": lambda w: scenario_quarantine_store(w, lines),
+        "quarantine-replay": lambda w: scenario_quarantine_replay(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),

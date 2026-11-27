@@ -102,6 +102,8 @@ fn envelope(raw: &[u8], source: &str, receive: Timestamp) -> IngestEnvelope {
         raw_payload: raw.get(..MAX_MESSAGE).unwrap_or(raw).to_vec(),
         raw_length: raw.len() as u64,
         ingest_id: format!("{:032x}", 1),
+        replay_generation: 0,
+        replay_of: String::new(),
     }
 }
 
@@ -231,6 +233,29 @@ fn undecodable_bytes_are_quarantined_and_kept() {
     assert_eq!(reason_name(reason), "INVALID_ENVELOPE");
     assert_eq!(decode_quarantine(&bytes).raw_payload, garbage);
     assert_eq!(done.ingest_id, None);
+}
+
+#[test]
+fn a_replay_has_its_own_receipt_key_so_it_is_never_dropped_as_its_originals_repeat() {
+    // ADR 0023: the worker remembers every committed key. A replay of a quarantined line carries the same
+    // ingest id with a generation, so its key differs from the original's, and a resent copy keeps its key.
+    let file = cases();
+    let snap = snapshot();
+    let original = envelope(file.good.as_bytes(), "192.0.2.101", time(&file.receive));
+    let mut replay = original.clone();
+    replay.replay_generation = 1;
+    replay.replay_of = "kafka:raw.syslog:topic-id/0@7".to_owned();
+    let first = run_record(&snap, AdmissionMode::Enforce, original.encode_to_vec()).ingest_id;
+    let second = run_record(&snap, AdmissionMode::Enforce, replay.encode_to_vec()).ingest_id;
+    let resent = run_record(&snap, AdmissionMode::Enforce, replay.encode_to_vec()).ingest_id;
+    assert_eq!(first, Some(1));
+    assert!(second.is_some() && second != first, "{second:?}");
+    assert_eq!(second, resent);
+    let mut seen = SeenIds::new(10);
+    if let Some(key) = first {
+        seen.insert(key);
+    }
+    assert_eq!(seen.select(&[first, second]), [false, true]);
 }
 
 #[test]

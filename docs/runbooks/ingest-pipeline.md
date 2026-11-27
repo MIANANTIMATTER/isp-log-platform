@@ -99,6 +99,7 @@ Every metric, and what readiness means for each service, is in [the metrics refe
 | `quarantine_stored` | Quarantined records of these topics in the durable store | Any |
 | `quarantine_only_in_store` | Stored records whose Kafka copy has expired. They count as quarantined, so the archive still adds up | Any |
 | `quarantine_not_stored` | Records in `quarantine.events` the store has not written yet | 0 once the store has caught up |
+| `replayed` | Distinct replays of stored quarantine records. Each replaces its original's quarantine record in `archive_unexplained` | Any |
 
 It compares the **whole** topics and holds at most 20 million raw records, so it suits test runs and short
 windows. Continuous production reconciliation is Step 1.10. It is read-only.
@@ -119,6 +120,28 @@ isp-catalog quarantine-export --config $C --user <admin role> --password-file <i
   keep the file on the server, and never put it in a repository, a ticket or a report.
 - **Access:** both commands need an admin role (`catalog_admin`). The search role, `catalog_reader`, cannot read
   quarantine at all.
+
+### Replay quarantined lines after a fix (ADR 0023)
+
+After a parser is added or the inventory is corrected, replay the stored originals of the reason it fixes:
+
+```bash
+/opt/isp-log-platform/bin/isp-segment-writer quarantine-replay --config /etc/isp-log-platform/platform.yaml \
+  --reason UNKNOWN_DEVICE [--device <id>] --limit 10000 --actor <your name>
+```
+
+- **Replayable reasons:**
+  - `NO_PARSER`, `UNKNOWN_DEVICE` and `DEVICE_DISABLED`;
+  - `DEVICE_IDENTITY_MISMATCH` and `UNSUPPORTED_FORMAT`;
+  - `AMBIGUOUS_TIMESTAMP`, `NAT_POOL_MISMATCH` and `CLOCK_SKEW`.
+
+  Damaged input would only be quarantined again, so it is refused.
+- **Exactly once.** Each line goes through the worker again and ends exactly once: a Parquet row if it now
+  parses, or a new quarantine record with its current reason. Originals stay in the store, marked replayed.
+- **Resumable.** A run that stops part-way leaves unsent claims, and the next run sends them first.
+- **Skipped:** originals with only their first bytes stored, until D-08, and originals without an ingest id.
+  Both are counted.
+- **Bounded:** at most 100,000 per run, in batches of 1,000. The run prints counts only.
 
 ## 6. Prove exact-byte retrieval (D-20)
 
