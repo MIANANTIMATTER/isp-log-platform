@@ -6,27 +6,50 @@
 //! offsets are committed together, so the new process aborts the old transaction and resumes from the
 //! committed offsets (ADR 0021).
 
+use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-/// The call in progress and when it must have returned.
+/// A call, its deadline and its limit.
+type Mark = (&'static str, Instant, Duration);
+type Marks = HashMap<ThreadId, Vec<Mark>>;
+
+/// The calls in progress, per thread, and when each must have returned (Step 1.10d: the worker's commit
+/// runs on its own thread while the main thread polls, so each thread keeps its own marks). A thread's marks
+/// form a stack, so a call marked inside another, such as the wait for an open transaction inside `poll`,
+/// restores the outer mark when it returns. The outer call then gets its full limit again from that moment,
+/// so a long but allowed inner wait does not make it look overdue.
 pub struct Watch {
-    current: Mutex<Option<(&'static str, Instant)>>,
+    current: Mutex<Marks>,
 }
 
 /// The worker's watch.
 pub static WATCH: LazyLock<Watch> = LazyLock::new(Watch::new);
 
-/// Clears the mark when the call returns, however it returns.
-pub struct Guard<'a>(&'a Watch);
+/// Clears the mark when the call returns, however it returns. It stays on the thread that made it.
+pub struct Guard<'a> {
+    watch: &'a Watch,
+    thread: ThreadId,
+    _not_send: PhantomData<*const ()>,
+}
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        *self
-            .0
+        let mut marks = self
+            .watch
             .current
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(stack) = marks.get_mut(&self.thread) {
+            stack.pop();
+            if let Some((_, deadline, limit)) = stack.last_mut() {
+                *deadline = (*deadline).max(Instant::now() + *limit);
+            } else {
+                marks.remove(&self.thread);
+            }
+        }
     }
 }
 
@@ -41,23 +64,38 @@ impl Watch {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            current: Mutex::new(None),
+            current: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Marks the start of `call`, which must return within `limit`.
+    /// Marks the start of `call` on this thread, which must return within `limit`.
     #[must_use]
     pub fn enter(&self, call: &'static str, limit: Duration) -> Guard<'_> {
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((call, Instant::now() + limit));
-        Guard(self)
+        let thread = std::thread::current().id();
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(thread)
+            .or_default()
+            .push((call, Instant::now() + limit, limit));
+        Guard {
+            watch: self,
+            thread,
+            _not_send: PhantomData,
+        }
     }
 
-    /// The call in progress and how long past its deadline it is, if it is overdue at `now`.
+    /// The most overdue call in progress on any thread, judged by each thread's innermost mark, and how long
+    /// past its deadline it is at `now`.
     #[must_use]
     pub fn overdue_at(&self, now: Instant) -> Option<(&'static str, Duration)> {
-        let current = *self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        current.and_then(|(call, deadline)| (now > deadline).then(|| (call, now - deadline)))
+        let marks = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        marks
+            .values()
+            .filter_map(|stack| stack.last())
+            .filter(|(_, deadline, _)| now > *deadline)
+            .map(|(call, deadline, _)| (*call, now - *deadline))
+            .max_by_key(|(_, late)| *late)
     }
 }
 
@@ -99,5 +137,55 @@ mod tests {
         assert!(matches!(late, Some(("commit_transaction", d)) if d >= Duration::from_secs(14)));
         drop(guard);
         assert_eq!(watch.overdue_at(start + Duration::from_secs(75)), None);
+    }
+
+    #[test]
+    fn each_thread_keeps_its_own_mark() {
+        // Step 1.10d: a short poll on the main thread must neither hide nor clear the commit thread's mark.
+        let watch = Watch::new();
+        let start = Instant::now();
+        let (marked, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commit = watch.enter("commit_transaction", Duration::from_secs(60));
+                marked.wait();
+                release.wait();
+            });
+            marked.wait();
+            drop(watch.enter("poll", Duration::from_secs(1)));
+            let late = watch.overdue_at(start + Duration::from_secs(75));
+            assert!(matches!(late, Some(("commit_transaction", _))), "{late:?}");
+            release.wait();
+        });
+        assert_eq!(watch.overdue_at(start + Duration::from_secs(75)), None);
+    }
+
+    #[test]
+    fn an_inner_mark_restores_the_outer_one() {
+        let watch = Watch::new();
+        let start = Instant::now();
+        let poll = watch.enter("poll", Duration::from_secs(1));
+        let wait = watch.enter("wait_for_commit", Duration::from_secs(600));
+        // The longer inner deadline applies while the inner call runs.
+        assert_eq!(watch.overdue_at(start + Duration::from_secs(30)), None);
+        drop(wait);
+        assert!(matches!(
+            watch.overdue_at(start + Duration::from_secs(30)),
+            Some(("poll", _))
+        ));
+        drop(poll);
+        assert_eq!(watch.overdue_at(start + Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn after_a_long_inner_wait_the_outer_call_gets_its_limit_again() {
+        let watch = Watch::new();
+        let poll = watch.enter("poll", Duration::from_millis(200));
+        let wait = watch.enter("wait_for_open_transaction", Duration::from_secs(600));
+        std::thread::sleep(Duration::from_millis(400));
+        drop(wait);
+        // The poll's first deadline has passed, but it restarted when the wait returned.
+        assert_eq!(watch.overdue_at(Instant::now()), None);
+        drop(poll);
     }
 }

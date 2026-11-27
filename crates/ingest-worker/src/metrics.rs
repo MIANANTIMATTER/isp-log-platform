@@ -36,8 +36,13 @@ pub struct Metrics {
     pub forgotten_ids: AtomicU64,
     /// Time spent parsing.
     pub parse_micros: AtomicU64,
-    /// Time spent producing and committing.
+    /// Time spent producing and committing, on the commit thread.
     pub commit_micros: AtomicU64,
+    /// The part of that spent handing records to the producer, before the offsets and the commit.
+    pub send_micros: AtomicU64,
+    /// Time the main thread waited for the previous transaction (Step 1.10d). With the work overlapped this
+    /// is the part of the transaction that parsing did not hide.
+    pub wait_micros: AtomicU64,
     /// Quarantined records by reason number.
     pub reasons: [AtomicU64; REASONS],
 }
@@ -107,8 +112,18 @@ impl Metrics {
             ("parse_micros", "Time spent parsing", &self.parse_micros),
             (
                 "commit_micros",
-                "Time spent producing and committing",
+                "Time spent producing and committing, on the commit thread",
                 &self.commit_micros,
+            ),
+            (
+                "send_micros",
+                "Time spent handing records to the producer, part of commit_micros",
+                &self.send_micros,
+            ),
+            (
+                "wait_micros",
+                "Time the loop waited for the previous transaction",
+                &self.wait_micros,
             ),
         ] {
             let _ = writeln!(out, "# HELP isp_worker_{name}_total {help}");

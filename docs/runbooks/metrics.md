@@ -56,6 +56,7 @@ and treats a drop as a restart. Gauges are current values.
 | Ready (gauge, 0 or 1) | use `/ready` | `isp_worker_ready` | `isp_writer_ready` |
 | Failures | `isp_forward_batches_failed_total`, `isp_forward_kafka_failed_total` | `isp_worker_session_failures_total` | `isp_writer_session_failures_total`, `isp_writer_disk_pause_seconds_total` |
 | Version (gauge) | `isp_forward_build_info{version}` | `isp_worker_build_info{version}` | `isp_writer_build_info{version}` |
+| Time spent (microseconds) | — | `isp_worker_parse_micros_total`, `isp_worker_commit_micros_total` (whole transaction, on the commit thread), `isp_worker_send_micros_total` (its sends), `isp_worker_wait_micros_total` (main thread waiting for the open transaction, Step 1.10d) | `isp_writer_checkpoint_micros_total` |
 
 **Per device.**
 - `isp-ingest-worker` exposes `isp_device_lines_total{device_id,router,source_ip,stage}`, where `stage` is

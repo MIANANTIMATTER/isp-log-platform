@@ -1,10 +1,10 @@
-# Handoff: end of Phase 1, Step 1.10c
+# Handoff: Phase 1, Step 1.10d in progress
 
-**State on 2026-11-26.** Steps 1.9 to 1.10c are finished. 1.10c was done in parts 1.10c1 to 1.10c4 (ADR 0023). Step 1.10d waits for the owner's "go". 1.10b was done in parts 1.10b1 to
-1.10b4c (ADR 0022). The owner asked for all of 1.10c in one go (parts 1.10c1 to 1.10c4, ADR 0023), each part
-committed with CI, and one stop at the end. Steps 1.10 to 1.12 are split into parts of about 40 minutes each
-(`docs/spec/PHASE1_PROMPT.md`). Step 1.10b is split into 1.10b1, 1.10b2a, 1.10b2b1, 1.10b2b2, 1.10b3 and
-1.10b4 (ADR 0022).
+**State on 2026-11-27.** Steps 1.9 to 1.10c are finished (1.10c in parts 1.10c1 to 1.10c4, ADR 0023; 1.10b in
+parts 1.10b1 to 1.10b4c, ADR 0022). In Step 1.10d, parts 1.10d1 (baseline profile) and 1.10d2 (pipelined
+worker, ADR 0021 decision 16) are done and pushed with `[skip ci]`. **Next is 1.10d3.** Steps 1.10 to 1.12 are
+split into parts of about 40 minutes each (`docs/spec/PHASE1_PROMPT.md`). CI runs only on the last commit of a
+whole step (1.10e), by working rule 5.
 
 > **Do not apply anything under `deploy/` to production** without the owner's approval. No production system
 > or live router has been touched.
@@ -24,8 +24,10 @@ committed with CI, and one stop at the end. Steps 1.10 to 1.12 are split into pa
 
 ## Most important open items
 
-1. **Throughput is below 2 GB/min on the laptop.** The worker commits about 50,000 lines/s, and 73% of its
-   time is the Kafka transaction. Overlap parsing with the commit, then measure on the pilot (Step 1.12, D-35).
+1. **Throughput is below 2 GB/min on the laptop.** With the pipelined worker (1.10d2), one worker process
+   with 4 threads commits 59,621 to 77,678 lines/s, against 121,700 needed
+   ([measurements](measurements/2026-11-27-worker-pipeline.md)). Still to measure in 1.10d3: lz4, two worker
+   processes, 4 writer shards. Then the pilot (Step 1.12, D-35).
 2. **`raw_message` is still written** in every row, by the owner's decision, until D-08 (archive checksums,
    backup and retention) is settled. The target stays Parquet with `raw_archive_ref` only (D-20, D-37).
 3. **Quarantine records are kept durably** by `isp-quarantine-store` (ADR 0023).
@@ -35,10 +37,24 @@ committed with CI, and one stop at the end. Steps 1.10 to 1.12 are split into pa
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.10d
+## Next: Step 1.10d3
 
-Throughput work (`docs/spec/PHASE1_PROMPT.md`), then 1.10e (range reconciliation, and the full-size suite once at
-its end).
+The owner's questions for the 1.10d report (27 Nov):
+1. Before and after table with thread, shard and partition counts, on the generator and the real sample: done
+   for one worker process and 2 writer shards (measurement file). Add the 1.10d3 runs.
+2. Do the exactly-once scenarios (worker-kill, rebalance, kafka-restart, receiver-kill, repeated-ids) pass with
+   pipelining on: **yes.** The 1.10d2 quick profile passed 16 of 16, and each of these shows 0 unexplained,
+   0 extra lines and 0 records with more than one output; repeated-ids dropped its 50,000 copies.
+3. The rebalance wait stays below `max.poll.interval.ms`: 360 s limit + 5 s watchdog check < 600 s, with a
+   compile-time check (ADR 0021 decision 16).
+4. Can lz4 and/or two worker processes (each owning different partitions, with the same-partition retry rule)
+   reach 121,700 lines/s on the laptop, and what would the pilot need: **open, measure in 1.10d3.** Use the
+   profile driver (`~/isp-handoff/phase-1.9/tools/profile_1_10d.py`, outside the repo; `--workers 2`,
+   `--compressions lz4`, `--shards 4`, `--threads N`). Its approach: `Pipeline(config_changes=...)`, a second worker with `/cfg/pipeline-2.yaml`, the
+   sum of both workers' counters, and Kafka's on-disk bytes per topic for lz4's disk cost. Take no safety
+   trade-off for speed; stop and ask if one seems needed. Claim no rate that was not measured.
+
+Then 1.10e (range reconciliation, and the full-size suite once at its end, with CI).
 
 Done in 1.10c (ADR 0023):
 - the durable quarantine store, `isp-quarantine-store`;
@@ -52,6 +68,7 @@ Done in 1.10c (ADR 0023):
 ## Working rules
 
 - One step at a time. Stop for the owner's "go" after each step.
+- Parts are pushed with `[skip ci]` after local tests pass; CI runs on the last commit of a whole step (rule 5).
 - Show any `sudo` or host install command and wait for approval. Pin every tool version.
 - Real logs are read-only and never enter the repo or a report. Use memory-only containers.
 - The leak scan must be empty before every push.

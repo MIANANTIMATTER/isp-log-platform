@@ -1277,6 +1277,14 @@ def rate_after_first(read, target, timeout=900):
     return round((value - first_value) / (time.time() - first_time))
 
 
+def config_value(p, key):
+    """A top-level `key: value` of the worker section in the scenario's platform config."""
+    text = (p.cfg / "pipeline.yaml").read_text()
+    section = text[text.index("\nworker:"):]
+    match = re.search(rf"^  {key}: (\S+)", section, re.M)
+    return int(match.group(1)) if match else None
+
+
 def scenario_throughput(workspace, lines):
     """Loads Kafka first, then measures the worker and the writer on their own."""
     p = Pipeline(workspace)
@@ -1286,10 +1294,14 @@ def scenario_throughput(workspace, lines):
     p.start_worker()
     worker_rate = rate_after_first(lambda: p.worker_counter("records"), loaded)
     parsed = p.worker_counter("events")
-    # Where the worker's time went: parsing, or producing and committing the transaction.
-    split = {"worker_batches": p.worker_counter("batches"),
+    # Where the worker's time went (Step 1.10d): parsing on the main thread, the transaction on the commit
+    # thread (sends, then offsets and commit), and how long the main thread waited for it.
+    split = {"worker_threads": config_value(p, "threads"), "writer_shards": SHARDS, "partitions": PARTITIONS,
+             "worker_batches": p.worker_counter("batches"),
              "worker_parse_seconds": round(p.worker_counter("parse_micros") / 1e6, 1),
-             "worker_produce_commit_seconds": round(p.worker_counter("commit_micros") / 1e6, 1)}
+             "worker_produce_commit_seconds": round(p.worker_counter("commit_micros") / 1e6, 1),
+             "worker_send_seconds": round(p.worker_counter("send_micros") / 1e6, 1),
+             "worker_wait_seconds": round(p.worker_counter("wait_micros") / 1e6, 1)}
     p.start_writers()
     writer_rate = rate_after_first(lambda: p.writer_counter("rows_committed"), parsed)
     split["writer_checkpoints"] = p.writer_counter("checkpoints")

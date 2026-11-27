@@ -177,6 +177,29 @@ Kafka call with its own deadline plus 30 seconds. When one is overdue, the proce
 systemd (`Restart=always`) starts it again. That is safe because of decision 1: the new process aborts the old
 transaction and resumes at the committed offsets.
 
+**16. The worker overlaps parsing with the transaction (added 2026-11-27, Step 1.10d).** A batch's transaction
+(sends, offsets, commit) runs on a commit thread while the main thread reads and parses the next batch. The
+rules that keep decision 1 and the id check exact:
+
+- At most one transaction is open. The next one begins only after the previous one returned.
+- A batch's ids join the accepted ids, and its counters move, only after its commit returned. The next batch
+  is checked against them only after that. A failed commit ends the session, which resumes at the committed
+  offsets with the id memory read back from Kafka, as before.
+- With nothing new to read, the loop still applies a finished transaction at once.
+- A revocation waits until the open transaction has committed or failed (`pre_rebalance`), so a partition never
+  moves to another worker while its records are in an open transaction.
+- Every wait of the main thread for the open transaction is limited to 360 seconds. The limit is above the
+  commit's own retries (300 + 30 seconds). With the watchdog's 5-second check it stays below
+  `max.poll.interval.ms` (600 seconds), so the group never removes a worker for waiting. A compile-time check
+  keeps these numbers in order. If the limit is passed, the watchdog ends the process (decision 15).
+- The watchdog keeps its marks per thread, so the main thread's `poll` neither hides nor clears the commit
+  thread's mark. A nested wait gives the outer call its full limit again when it returns.
+- Memory: two batches can be held at once (each at most `max_batch_records` and `max_batch_bytes` of input,
+  plus its encoded output).
+
+Measured on the laptop: +19% to +30% (details in
+[`2026-11-27-worker-pipeline.md`](../measurements/2026-11-27-worker-pipeline.md)). Not enough for 2 GB/min.
+
 ## Options considered
 
 | Option | Result |
@@ -211,7 +234,7 @@ The next change is to overlap the two, then measure on the pilot server (D-35). 
 
 | Limit | Effect | Where it is handled |
 |---|---|---|
-| Worker and writer throughput (above) | Below 2 GB/min on the laptop | Pipelined worker, then measured on the pilot (Step 1.12, D-35) |
+| Worker and writer throughput (above) | Below 2 GB/min on the laptop, also with the pipelined worker (decision 16): at most 77,678 lines/s measured | lz4, more worker processes and 4 writer shards still to be measured (Step 1.10d), then the pilot (Step 1.12, D-35) |
 | The id memory is bounded (2,000,000) and not shared between worker processes | A copy further back than that, or one that reaches another worker after an inventory change, gets through | Reconciliation reports it as `with_multiple_outputs`. Run one worker process on the single server |
 | The writer's watermark is not saved | After a restart, replayed rows can go to an on-time file instead of a late file | Rows are never lost. ADR 0011 still holds for the window |
 | Nothing cleans `.superseded/` | It grows with every crash | Visible and counted. Cleanup needs an owner decision |

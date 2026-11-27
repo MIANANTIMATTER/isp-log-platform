@@ -37,7 +37,8 @@ Before writing any code in a new session, re-read:
 2. **Time limit: no step is longer than about 40 minutes of work.** If a step is turning out bigger, stop, tell the owner, and split it. Do not run a single prompt for hours.
 3. **Test profile:** use the **quick** profile in every step. Run the **full-size suite once**, at the end of the last part of a group (1.10e, 1.11b, 1.12e) and in CI. Do not run it in every part.
 4. **Long commands:** nothing over 10 minutes in the foreground. Run long commands in the background and tell the owner what you are waiting for.
-5. Every step leaves the repo buildable, with tests passing and docs updated. One commit and one push per part. CI must be green before the owner is asked for "go".
+5. Every step leaves the repo buildable, with tests passing and docs updated. One commit and one push per part.
+   **CI rule (owner, 26 Nov 2026):** do not wait for CI after each part. Test each part **locally**: unit tests, `make check`, the quick profile and the leak scan, all green before the commit. Push every part as a backup, with `[skip ci]` in the commit message, and ask for the owner's "go" on the next part without waiting for CI. **CI runs and must be green only at the end of a whole step** (1.10, 1.11, 1.12): the last commit of that step has no `[skip ci]`. The owner's "go" for the next whole step needs that green CI. If CI fails, fix it before anything else, and report what the local tests missed.
 6. Bounded everything: channels, batches, memory, message size. No `unwrap()` on input data. Malformed input goes to quarantine and never panics.
 7. **Never deduplicate by content.** Identical lines with different ingest ids are separate events. Only an exact repeated ingest id is dropped (retry safety). `message repeated N times` gives `repeat_count = N`.
 8. Use real samples only after they are anonymized. Never commit real IPs, pppoe names or MACs. Run the leak scan before every commit.
