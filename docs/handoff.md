@@ -2,8 +2,16 @@
 
 **State on 2026-11-28.** Steps 1.9 and 1.10 are finished, with CI green on dafe8d1 (the forward e2e passed on a
 re-run; its first run hit a timing flake in rsyslog's repeat counting). Step 1.11 is split into 1.11a1, 1.11a2
-and 1.11b. **1.11a1 is done:** the `hostile-input` scenario, and the bug it found, fixed by migration 11. Parts
-are pushed with `[skip ci]`; the last part of Step 1.11 runs CI (working rule 5).
+and 1.11b. **1.11a1 and 1.11a2 are done:** the `hostile-input` and `long-outage` scenarios, the bug found and
+fixed by migration 11, and the failure coverage table (`docs/failure-coverage.md`). Parts are pushed with
+`[skip ci]`; the last part of Step 1.11 runs CI (working rule 5).
+
+**Tests per part (working rule 3, owner, 29 Nov 2026; also in `CLAUDE.md`).** A part that changes only tests,
+scripts or docs runs `make check` and only its new or changed scenarios; a part that changes product code runs
+the whole quick profile. 1.11a2 changed no product code: it ran `make check` (301 passed) and `long-outage` and
+`hostile-input` (2 of 2). **The whole pipeline quick profile and the forward quick suite are deferred to 1.11b**
+by this rule, where they run once before CI. A whole-profile run that had been chained after 1.11a2's `make
+check` was stopped at its 10th scenario.
 
 **Full-size suite deferred to 1.12e (owner's rule, 28 Nov 2026, working rule 3).** It runs only once in Phase 1,
 at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.10 ended with the quick profile
@@ -18,6 +26,7 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
 | Topic | Location |
 |---|---|
 | Worker, writer and segment format v2: decisions and numbers | [ADR 0021](adr/0021-ingest-worker-and-segment-writer-service.md) |
+| Which test proves each failure behaviour (spec §11.3) | [Failure coverage](failure-coverage.md) |
 | Range reconciliation design (Step 1.10e) | [ADR 0024](adr/0024-range-reconciliation.md) |
 | Run, reconcile, verify, recover, roll back | [Ingest pipeline runbook](runbooks/ingest-pipeline.md) |
 | Measurements | [2026-11-25 ingest pipeline](measurements/2026-11-25-ingest-pipeline.md) |
@@ -43,17 +52,20 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.11a2
+## Next: Step 1.11b
 
 - **1.11a1 ✅** e2e scenario `hostile-input` in enforce mode: a clock-skew burst (CLOCK_SKEW), a NAT-pool storm
   (NAT_POOL_MISMATCH, with the `NatPoolMismatch` email), garbage, binary and oversized lines from known routers.
   Every line has one output, the range reconciles, nothing partial is searchable, raw retrieval is exact.
   **Found and fixed:** migration 8 refused reason names with digits, so the first `INVALID_UTF8` record stopped
   the quarantine store for good (migration 11, ADR 0023 note, unit and integration tests).
-- **1.11a2** `long-outage`: forward-queue replay after a long receiver outage (0 discards, exactly once, lag
-  alert fires and resolves), and a table mapping each spec §11.3 row to the scenario that proves it.
-- **1.11b** end-to-end acceptance as specified, ending with CI. Run both quick e2e suites (forward and pipeline)
-  before that commit.
+- **1.11a2 ✅** `long-outage`: the receiver is unreachable for 2 minutes while lines keep arriving; rsyslog's
+  forward queue spills to disk (peak 36,736 lines) and replays: 50,000 of 50,000 exactly once, 0 discards,
+  `PipelineDown` emailed and resolved, the range reconciles. Spec §11.3 coverage: `docs/failure-coverage.md`;
+  every row is covered except Restore, which needs backups and an RPO and RTO agreed with the ISP (spec §11.4;
+  the archive's backup is D-08).
+- **1.11b** end-to-end acceptance as specified, ending with CI. Run the whole pipeline quick profile and the
+  forward quick suite once before that commit (working rule 3).
 
 Done in 1.10e (ADR 0024):
 - **1.10e1** migration 10: each segment's receive-time bounds from the Parquet footer (NULL = always read), and

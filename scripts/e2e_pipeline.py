@@ -1363,6 +1363,54 @@ def scenario_hostile(workspace, lines):
                     **summary(report, verify))
 
 
+# Step 1.11a2: rsyslog's forward queue holds 5,000 lines in memory here (500,000 in production), so a long outage
+# must spill to its disk queue, and the replay comes from disk.
+SPILL_QUEUE = {"queue.size": "5000", "queue.highWatermark": "4000", "queue.lowWatermark": "1000",
+               "queue.lightDelayMark": "5000", "queue.fullDelayMark": "5000", "queue.dequeueBatchSize": "128",
+               "batch.maxsize": "128", "queue.maxDiskSpace": "500m", "queue.maxFileSize": "8m"}
+
+
+def disk_queue_size(p):
+    """Lines in the forward's disk-assisted queues, from rsyslog's latest statistics."""
+    queues, _, _ = p.stack.stats()
+    return sum(int(item.get("size", 0)) for name, item in queues.items() if "[DA]" in name)
+
+
+def scenario_long_outage(workspace, lines, outage_seconds=120):
+    """The forward's receiver is unreachable for two minutes while lines keep arriving. rsyslog keeps them in its
+    disk queue and replays them: no discards, every line exactly once, PipelineDown fires and resolves."""
+    p = Pipeline(workspace, queue=SPILL_QUEUE)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    # Sending lasts longer than the outage, so lines arrive before, during and after it.
+    rate = f"{max(1, lines * 250 * 60 // (outage_seconds + 30) // 1_000_000)}mb-min"
+    thread, holder = e.background_send(p.stack, rate)
+    time.sleep(5)
+    p.stack.pause_receiver()
+    paused = time.time()
+    fired = p.wait_mail(lambda m: "PipelineDown" in m["subject"] and "RESOLVED" not in m["subject"],
+                        timeout=outage_seconds)
+    peak_disk_queue = 0
+    while time.time() - paused < outage_seconds:
+        peak_disk_queue = max(peak_disk_queue, disk_queue_size(p))
+        time.sleep(5)
+    p.stack.resume_receiver()
+    thread.join(timeout=600)
+    resolved = p.wait_mail(lambda m: m["subject"].startswith("[RESOLVED] PipelineDown"), timeout=180)
+    report, verify = p.finish()
+    sent = holder.get("report", {}).get("lines", 0)
+    p.wait_stored(report["quarantined"], timeout=90)
+    files = archive_files(p)
+    _, ranged = reconcile_range(p, minute_of_file(files[0]), minute_of_file(files[-1], 1))
+    delivered = report["parsed"] + report["quarantined"] == sent + p.stack.nudged
+    good = clean(report, verify) and delivered and report["counted_discards"] == 0 and peak_disk_queue > 0 \
+        and bool(fired) and bool(resolved) and range_ok(ranged, still_queued=0)
+    return e.result("long forward outage", good, sent=sent, outage_seconds=outage_seconds, send_rate=rate,
+                    peak_disk_queue_lines=peak_disk_queue, pipeline_down_mailed=bool(fired),
+                    pipeline_down_resolved=bool(resolved), every_line_once=delivered,
+                    range={k: ranged.get(k) for k in RANGE_KEYS}, **summary(report, verify))
+
+
 def scenario_identical(workspace, lines):
     """The same file twice: identical lines have different ids, so all of them stay."""
     p = Pipeline(workspace)
@@ -1616,6 +1664,7 @@ def main():
         "quarantine-replay": lambda w: scenario_quarantine_replay(w, lines),
         "range": lambda w: scenario_range(w, lines),
         "hostile-input": lambda w: scenario_hostile(w, lines),
+        "long-outage": lambda w: scenario_long_outage(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),
