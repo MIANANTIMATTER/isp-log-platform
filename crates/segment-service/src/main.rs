@@ -23,13 +23,17 @@ USAGE:
       --limit <n> --actor <name>
   isp-segment-writer reconcile --config platform.yaml [--inventory devices.yaml]
       [--input <archive file or dir>]... [--rsyslog-stats file] [--require-reconciled]
+  isp-segment-writer reconcile-range --config platform.yaml --from YYYY-MM-DDTHH:MM --to YYYY-MM-DDTHH:MM
+      --archive-root dir [--rsyslog-stats file] [--require-reconciled]
   isp-segment-writer verify-raw --config platform.yaml --archive-root dir [--sample N] [--require-pass]
 
 `run` stops cleanly on SIGTERM or SIGINT. `quarantine-store` keeps quarantine.events durably under
 storage.quarantine_root, with catalog rows (ADR 0023), and also stops on SIGTERM.
 `quarantine-replay` sends stored originals of a replayable reason through the worker again after a parser or
-inventory fix, exactly once and resumably, at most 100000 per run, and prints counts only. `reconcile` and `verify-raw` are read-only and print
-counts as JSON, never log content.
+inventory fix, exactly once and resumably, at most 100000 per run, and prints counts only. `reconcile-range`
+checks the archive minute files from --from up to --to (exclusive, in worker.archive_timezone) against the
+segments, the quarantine store and what is still queued, also after Kafka retention (ADR 0024).
+`reconcile`, `reconcile-range` and `verify-raw` are read-only and print counts as JSON, never log content.
 
 EXIT CODES:
   0 ok   1 I/O, broker or database error   2 usage or config error   4 did not reconcile or verify
@@ -51,6 +55,8 @@ struct Args {
     limit: Option<i64>,
     actor: Option<String>,
     test_crash_after_send: bool,
+    from: Option<String>,
+    to: Option<String>,
 }
 
 fn parse() -> Result<Option<Args>, ServiceError> {
@@ -104,7 +110,10 @@ fn parse() -> Result<Option<Args>, ServiceError> {
                 );
             }
             "--test-crash-after-send" => args.test_crash_after_send = true,
-            "run" | "reconcile" | "verify-raw" | "quarantine-store" | "quarantine-replay"
+            "--from" => args.from = Some(value()?.to_string_lossy().into_owned()),
+            "--to" => args.to = Some(value()?.to_string_lossy().into_owned()),
+            "run" | "reconcile" | "reconcile-range" | "verify-raw" | "quarantine-store"
+            | "quarantine-replay"
                 if args.command.is_empty() =>
             {
                 args.command = flag;
@@ -178,6 +187,33 @@ fn execute(args: Args) -> Result<(), ServiceError> {
             }
             Ok(())
         }
+        "reconcile-range" => {
+            let options = segment_service::reconcile_range::RangeOptions {
+                from: args
+                    .from
+                    .ok_or_else(|| ServiceError::Config("--from is required".to_owned()))?,
+                to: args
+                    .to
+                    .ok_or_else(|| ServiceError::Config("--to is required".to_owned()))?,
+                archive_root: args
+                    .archive_root
+                    .ok_or_else(|| ServiceError::Config("--archive-root is required".to_owned()))?,
+                rsyslog_stats: args.stats,
+            };
+            let report = segment_service::reconcile_range::reconcile_range(&config, &options)?;
+            print(&report)?;
+            if args.require && !report.reconciled {
+                return Err(ServiceError::Mismatch(format!(
+                    "the range did not reconcile: {} lines missing, {} extra outputs, unexplained {}",
+                    report.missing_lines,
+                    report.extra_outputs,
+                    report
+                        .archive_unexplained
+                        .map_or_else(|| "unknown".to_owned(), |u| u.to_string())
+                )));
+            }
+            Ok(())
+        }
         "verify-raw" => {
             let root: &Path = args
                 .archive_root
@@ -195,7 +231,8 @@ fn execute(args: Args) -> Result<(), ServiceError> {
             Ok(())
         }
         _ => Err(ServiceError::Config(
-            "expected run, quarantine-store, quarantine-replay, reconcile or verify-raw".to_owned(),
+            "expected run, quarantine-store, quarantine-replay, reconcile, reconcile-range or verify-raw"
+                .to_owned(),
         )),
     }
 }

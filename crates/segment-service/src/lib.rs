@@ -9,6 +9,7 @@
 pub mod quarantine_replay;
 pub mod quarantine_store;
 pub mod reconcile;
+pub mod reconcile_range;
 pub mod service;
 pub mod settings;
 pub mod sweep;

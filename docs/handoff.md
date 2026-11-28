@@ -2,7 +2,8 @@
 
 **State on 2026-11-28.** Steps 1.9 to 1.10d are finished (1.10d in parts 1.10d1 to 1.10d3; 1.10c in parts
 1.10c1 to 1.10c4, ADR 0023; 1.10b in parts 1.10b1 to 1.10b4c, ADR 0022). Step 1.10e is split into 1.10e1 to
-1.10e3 (ADR 0024). **1.10e1 is done** (segment receive-time bounds, migration 10). Parts are pushed with
+1.10e3 (ADR 0024). **1.10e1 and 1.10e2 are done** (segment receive-time bounds, migration 10; the
+`reconcile-range` command). Parts are pushed with
 `[skip ci]`. The last part, 1.10e3, runs CI, which must be green before the owner's "go" for 1.11 (working rule
 5). Steps 1.10 to 1.12 are split into parts of about 40 minutes each (`docs/spec/PHASE1_PROMPT.md`).
 
@@ -39,19 +40,18 @@
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.10e2
+## Next: Step 1.10e3
 
 Range reconciliation, as designed in [ADR 0024](adr/0024-range-reconciliation.md):
 - **1.10e1 ✅** migration 10: `receive_time_min_ns` and `receive_time_max_ns` on `isp_catalog.segments`, read from
   the Parquet footer at registration (NULL = always read), and an index on `quarantined_records.receive_time`.
-- **1.10e2** `isp-segment-writer reconcile-range --from --to --input <archive> [--rsyslog-stats]`: one minute at
-  a time, lines matched by hash to segment rows and stored quarantine records whose reference names the same
-  minute or a neighbour, minus replayed originals; discards and still-queued terms; memory bounded per minute.
-  Open risk: whether rsyslog's statistics lines carry timestamps for per-range discards; if not, report
-  "discards unknown", never 0.
-- **1.10e3** e2e scenario (range after Kafka retention removed it, partial range, minute boundary), runbook,
-  phase plan, handoff; then the full-size suite once, `make check`, the leak scan, and the step's CI commit
-  without `[skip ci]`.
+- **1.10e2 ✅** `isp-segment-writer reconcile-range --from --to --archive-root <archive> [--rsyslog-stats]`
+  (runbook section 5). Smoke test in a throwaway stack: 20,000 of 20,000 lines matched, 0 extra, reconciled.
+  rsyslog's statistics lines do carry a timestamp, so discards are counted per range.
+- **1.10e3** e2e scenario: several minutes, a partial range, a line one minute off, a missing output and a
+  doubled output detected, a replayed line, and the range still reconciling after Kafka retention removed it.
+  Then the runbook, phase plan and handoff; the full-size suite once, `make check`, the leak scan, and the
+  step's CI commit without `[skip ci]`.
 
 Decisions for the owner from 1.10d (measurement file):
 - lz4 for Kafka: faster worker, but about twice the disk for `normalized.events` on the real sample.

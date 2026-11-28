@@ -23,6 +23,7 @@ mimalloc = ["dep:mimalloc"]
 arrow-array.workspace = true
 catalog.workspace = true
 common.workspace = true
+jiff.workspace = true
 kafka-io.workspace = true
 mimalloc = { workspace = true, optional = true }
 parquet.workspace = true
@@ -36,4 +37,5 @@ segment-writer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+sha2.workspace = true
 signal-hook.workspace = true

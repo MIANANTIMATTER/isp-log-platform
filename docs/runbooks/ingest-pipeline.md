@@ -105,8 +105,47 @@ Every metric, and what readiness means for each service, is in [the metrics refe
 
 It compares the **whole** topics and holds at most 20 million raw records, so it suits test runs and short
 windows. It is read-only. For a time range, also after Kafka retention has removed it, use range
-reconciliation from the archive, the segments and the quarantine store (ADR 0024; the command arrives in Step
-1.10e2).
+reconciliation.
+
+### Reconcile a time range (ADR 0024)
+
+```bash
+/opt/isp-log-platform/bin/isp-segment-writer reconcile-range \
+  --config /etc/isp-log-platform/platform.yaml \
+  --from 2026-11-19T00:00 --to 2026-11-19T01:00 \
+  --archive-root <log-archive> --rsyslog-stats /var/log/isp-forward/rsyslog-stats.log \
+  --require-reconciled
+```
+
+- `--from` and `--to` are minutes in `worker.archive_timezone`; `--to` is exclusive. At most 31 days.
+- It reads the archive minute files, the published segments, the quarantine store and its replay claims, and
+  from Kafka only what is still queued. A range older than Kafka retention still reconciles.
+- It holds one minute and its two neighbours at a time: at most 20 million lines and 20 million outputs per
+  minute (4 GB/min is about 14.6 million), and 20 million queued records in all. Past a limit it stops with an
+  error instead of guessing.
+- Read-only. Counts only, never log content. Exit code 4 with `--require-reconciled` when it does not
+  reconcile.
+
+| Field | Meaning | Must be |
+|---|---|---|
+| `archive_lines` | Lines in the range's minute files | Any |
+| `parsed`, `quarantined`, `still_queued` | Lines matched to a segment row, a stored quarantine record, or a record still in Kafka | Any |
+| `missing_lines` | Lines with no output | Covered by discards |
+| `extra_outputs` | Outputs of the range with no line: a line stored twice, or a row whose line is not in the archive | **0** |
+| `counted_discards` | rsyslog's forward discards over the range. Empty when the statistics file does not cover the range: never assumed 0 | Review |
+| `discards_at_edges` | Discards in the 10-second statistics intervals across the range's edges, which may belong just outside it | Review |
+| `forward_queue_lines`, `forward_queue_counted` | rsyslog's forward queue at its latest sample, counted only for a range that reaches that minute | 0 once drained |
+| `archive_unexplained` | `missing_lines - counted_discards - forward queue` | **0** |
+| `long_lines`, `outputs_without_reference` | Lines above the Kafka message limit and truncated records; matched by count, not by hash | Any |
+| `replayed_originals` | Stored records replaced by their replay; the replay's output counts instead | Any |
+| `unsent_replay_claims` | Replays not yet confirmed. Run `quarantine-replay` again first | **0** |
+| `segments_without_bounds` | Segments registered before migration 10, read in full for every minute | 0 for new data |
+
+- **Exact results need a caught-up pipeline.** While it lags, `still_queued` may include forward retries that
+  the worker will drop, which show as `extra_outputs`. Reconcile a range again once lag is 0.
+- A line is matched in its own minute or the next or previous one, because rsyslog chooses the file when it
+  writes. The minutes just outside the range are read only for that.
+- A range across a change of the archive timezone's offset (daylight saving) is refused; split it there.
 
 ### Quarantine, for admins only (ADR 0023)
 

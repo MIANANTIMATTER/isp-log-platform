@@ -274,6 +274,80 @@ pub fn read_rsyslog_counts(path: &Path) -> Result<RsyslogCounts, KafkaIoError> {
         }))
 }
 
+/// rsyslog's forward counters at one statistics sample (Step 1.10e2, ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsSample {
+    /// When rsyslog wrote the sample.
+    pub at: jiff::Timestamp,
+    /// Lines the forward discarded up to this sample, across restarts.
+    pub discarded: u64,
+    /// Lines in the forward's queues at this sample.
+    pub queued: u64,
+}
+
+/// The time an impstats line starts with, such as `Sat Nov 28 13:13:02 2026`, in rsyslog's local time.
+fn stats_time(line: &str, zone: &jiff::tz::TimeZone) -> Option<jiff::Timestamp> {
+    let (head, _) = line.split_once(": {")?;
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let text = words.join(" ");
+    let civil = jiff::civil::DateTime::strptime("%a %b %d %H:%M:%S %Y", &text).ok()?;
+    zone.to_ambiguous_timestamp(civil).compatible().ok()
+}
+
+/// Reads the forward's counters per statistics sample, in time order. Lines without a readable time are
+/// skipped. rsyslog writes the time in its local zone, `zone`, which on the single server is the archive's.
+///
+/// # Errors
+/// Fails if the file is unreadable or above the size limit.
+pub fn read_rsyslog_samples(
+    path: &Path,
+    zone: &jiff::tz::TimeZone,
+) -> Result<Vec<StatsSample>, KafkaIoError> {
+    let failed = |e: std::io::Error| KafkaIoError::Io(format!("{}: {e}", path.display()));
+    let file = File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.len() > MAX_STATS_BYTES {
+        return Err(KafkaIoError::Usage(format!(
+            "{} is above the {MAX_STATS_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let mut queues: HashMap<String, QueueTotal> = HashMap::new();
+    let mut samples: Vec<StatsSample> = Vec::new();
+    let total = |queues: &HashMap<String, QueueTotal>, at| {
+        queues.values().fold(
+            StatsSample {
+                at,
+                discarded: 0,
+                queued: 0,
+            },
+            |sum, q| StatsSample {
+                at,
+                discarded: sum.discarded + q.carried + q.last_discarded,
+                queued: sum.queued + q.size,
+            },
+        )
+    };
+    let mut current: Option<jiff::Timestamp> = None;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(failed)?;
+        let Some(at) = stats_time(&line, zone) else {
+            continue;
+        };
+        if current.is_some_and(|c| c != at)
+            && let Some(previous) = current
+        {
+            samples.push(total(&queues, previous));
+        }
+        current = Some(at);
+        add_stats_line(&line, &mut queues);
+    }
+    if let Some(at) = current {
+        samples.push(total(&queues, at));
+    }
+    samples.sort_by_key(|s| s.at);
+    Ok(samples)
+}
+
 /// Reads the whole raw topic and classifies each record. With `inputs`, also finds exactly which
 /// lines differ from those files, counting identical lines one by one. With `rsyslog_stats`, also
 /// reconciles the difference against rsyslog's counters. With `missing_out`, writes every missing
@@ -608,6 +682,48 @@ mod tests {
                 queued: 1
             }
         );
+    }
+
+    #[test]
+    fn samples_carry_rsyslogs_time_and_survive_a_restart() {
+        // ADR 0024: impstats lines start with rsyslog's local time, with a space-padded day.
+        let zone = jiff::tz::TimeZone::get("Asia/Karachi").expect("zone");
+        let queue = |full: u64, size: u64| {
+            format!(
+                r#"{{"name":"isp_forward queue","origin":"core.queue","size":{size},"discarded.full":{full},"discarded.nf":0}}"#
+            )
+        };
+        let text = [
+            format!("Sat Nov  7 10:00:00 2026: {}", queue(4, 0)),
+            r#"Sat Nov  7 10:00:00 2026: { "name": "global", "origin": "dynstats" }"#.to_owned(),
+            format!("Sat Nov  7 10:00:10 2026: {}", queue(6, 2)),
+            format!("Sat Nov  7 10:00:20 2026: {}", queue(1, 0)),
+            queue(9, 9),
+        ]
+        .join("\n");
+        let dir = std::env::temp_dir().join(format!("isp-stats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("stats.log");
+        std::fs::write(&path, text).expect("write");
+        let samples = read_rsyslog_samples(&path, &zone).expect("samples");
+        std::fs::remove_dir_all(&dir).expect("clean");
+        let start = jiff::civil::date(2026, 11, 7)
+            .at(10, 0, 0, 0)
+            .to_zoned(zone)
+            .expect("zoned")
+            .timestamp();
+        assert_eq!(samples.len(), 3, "the line without a time is skipped");
+        assert_eq!(samples[0].at, start);
+        assert_eq!(
+            (
+                samples[0].discarded,
+                samples[1].discarded,
+                samples[1].queued
+            ),
+            (4, 6, 2)
+        );
+        // rsyslog restarted: its counter fell to 1, and the 6 before are kept.
+        assert_eq!(samples[2].discarded, 7);
     }
 
     #[test]

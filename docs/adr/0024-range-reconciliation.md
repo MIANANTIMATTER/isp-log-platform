@@ -68,6 +68,25 @@ can carry any event time, so event time cannot say which segments hold the rows 
 6. **Counts only.** The report never prints a line, an address or a name. File names are archive minute paths
    relative to the archive root.
 
+## Notes from 1.10e2 (2026-11-28)
+
+- **Discards per range work.** Every impstats line begins with rsyslog's local time, for example
+  `Sat Nov 28 13:13:02 2026: {...}`, every 10 seconds (checked in the test stack). The range's discards are the
+  rise of the cumulative counter from the last sample at or before the range's start to the first sample at or
+  after its end. The discards in the two samples that straddle the edges are shown as `discards_at_edges`. A
+  counter that falls (an rsyslog restart) keeps the total before it.
+- **Still queued** reads Kafka from each consumer's committed position to the end: `raw.syslog` from the
+  worker's group, `normalized.events` from the writers' checkpoints, `quarantine.events` from the store's
+  checkpoints, both in `isp_catalog.writer_checkpoints`. These records count by the minute of their receive time.
+  While the pipeline lags this may include retried copies that the worker will drop.
+- **rsyslog's forward queue** is one number per sample, not per minute, so it explains missing lines only in a
+  range that reaches the minute of the latest sample.
+- **Lines above the Kafka message limit and truncated records** carry no hash of the whole line (the worker
+  gives a truncated record a stream reference). They are matched by count within the same minute tolerance.
+- **Replay claims not yet marked sent** are counted as quarantined and reported, because their replay may or
+  may not be in Kafka yet.
+- A range across a change of the archive timezone's offset is refused, so that minutes map to files one to one.
+
 ## Options considered
 
 | Option | Result |
