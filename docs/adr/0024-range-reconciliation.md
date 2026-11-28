@@ -1,6 +1,6 @@
 # ADR 0024: Range reconciliation from durable stores
 
-- **Status:** Proposed (Phase 1 Step 1.10e; not applied to production)
+- **Status:** Accepted for Phase 1 (Steps 1.10e1 to 1.10e3; not applied to production)
 - **Date:** 2026-11-28
 - **Decided by:** the owner's requirement for Step 1.10e and the split approved on 2026-11-28
 - **Changes:** catalog migration 10 (segment receive-time bounds), a new `reconcile-range` command (1.10e2)
@@ -86,6 +86,26 @@ can carry any event time, so event time cannot say which segments hold the rows 
 - **Replay claims not yet marked sent** are counted as quarantined and reported, because their replay may or
   may not be in Kafka yet.
 - A range across a change of the archive timezone's offset is refused, so that minutes map to files one to one.
+
+## Test results (Step 1.10e3, development laptop, fictional data)
+
+The e2e scenario `range` sends lines in three batches a minute apart, with unknown senders among them, so the
+range has segment rows and stored quarantine records over three archive minute files.
+
+| Check | Result |
+|---|---|
+| Whole range (49,998 lines, 3 files) | Reconciled: every line matched once, 0 missing, 0 extra |
+| Partial range (the middle minute, 16,666 lines) | Reconciled, discards counted as 0 |
+| A line moved into the next minute's file | Still reconciled: matched in the neighbour file |
+| One added line with no output, one line removed | Found: 1 missing, 1 extra, 1 unexplained, exit code 4 |
+| After Kafka retention deleted every record of `raw.syslog`, `normalized.events` and `quarantine.events` | Reconciled with the same counts, from the archive, the segments and the store alone |
+| Replay scenario, over its whole range | Reconciled, with the 350 replayed originals replaced by their replays' outputs |
+
+- When rsyslog's statistics file has no sample at or before the range's start (rsyslog started, or the file
+  was rotated, inside the range), the discards are reported as unknown. With nothing missing the range still
+  reconciles. With lines missing it does not, rather than assuming 0 discards.
+- The full-size suite is deferred to Step 1.12e by the owner's rule (working rule 3); Step 1.10 ended with the
+  quick profile.
 
 ## Options considered
 

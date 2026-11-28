@@ -238,8 +238,8 @@ The next change is to overlap the two, then measure on the pilot server (D-35). 
 | The id memory is bounded (2,000,000) and not shared between worker processes | A copy further back than that, or one that reaches another worker after an inventory change, gets through | Reconciliation reports it as `with_multiple_outputs`. Run one worker process on the single server |
 | The writer's watermark is not saved | After a restart, replayed rows can go to an on-time file instead of a late file | Rows are never lost. ADR 0011 still holds for the window |
 | Nothing cleans `.superseded/` | It grows with every crash | Visible and counted. Cleanup needs an owner decision |
-| Quarantine records live only in Kafka (168 h) | No durable quarantine store and no `NO_PARSER` replay yet | Step 1.10 |
-| Reconciliation holds at most 20 million records and compares whole topics | Suits tests and short windows | Continuous reconciliation, Step 1.10 |
+| Quarantine records live only in Kafka (168 h) | Resolved in Step 1.10c: durable quarantine store and replay | [ADR 0023](0023-durable-quarantine-store.md) |
+| `reconcile` holds at most 20 million records and compares whole topics | Suits tests and short windows | Resolved for production ranges in Step 1.10e: `reconcile-range`, bounded per minute and independent of Kafka retention ([ADR 0024](0024-range-reconciliation.md)) |
 | Rows are sorted inside a row group, not across a file, and each checkpoint closes files | More, smaller files per window | Compaction, later |
 | The archive reference costs more than `raw_message` (8.9 against 6.6 bytes per row on the real sample) | Rows carry both today, about 15.5 of 22.0 bytes per row | Kept as is (D-37). `raw_message` goes in format v3, after D-08 and the other D-20 conditions |
 | librdkafka still uses musl's `malloc` | The Kafka client gains nothing from mimalloc | Measured on the pilot |

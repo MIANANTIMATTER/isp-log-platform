@@ -1,11 +1,15 @@
-# Handoff: Phase 1, Step 1.10e in progress
+# Handoff: end of Phase 1, Step 1.10
 
-**State on 2026-11-28.** Steps 1.9 to 1.10d are finished (1.10d in parts 1.10d1 to 1.10d3; 1.10c in parts
-1.10c1 to 1.10c4, ADR 0023; 1.10b in parts 1.10b1 to 1.10b4c, ADR 0022). Step 1.10e is split into 1.10e1 to
-1.10e3 (ADR 0024). **1.10e1 and 1.10e2 are done** (segment receive-time bounds, migration 10; the
-`reconcile-range` command). Parts are pushed with
-`[skip ci]`. The last part, 1.10e3, runs CI, which must be green before the owner's "go" for 1.11 (working rule
-5). Steps 1.10 to 1.12 are split into parts of about 40 minutes each (`docs/spec/PHASE1_PROMPT.md`).
+**State on 2026-11-28.** Steps 1.9 and 1.10 are finished: 1.10a, 1.10b (parts 1.10b1 to 1.10b4c, ADR 0022),
+1.10c (1.10c1 to 1.10c4, ADR 0023), 1.10d (1.10d1 to 1.10d3, ADR 0021 decision 16) and 1.10e (1.10e1 to 1.10e3,
+ADR 0024). The last commit of Step 1.10 runs CI, which must be green before the owner's "go" for Step 1.11
+(working rule 5). **Next is Step 1.11** after that "go". Steps 1.10 to 1.12 are split into parts of about 40
+minutes each (`docs/spec/PHASE1_PROMPT.md`).
+
+**Full-size suite deferred to 1.12e (owner's rule, 28 Nov 2026, working rule 3).** It runs only once in Phase 1,
+at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.10 ended with the quick profile
+(17 of 17), `make check` (300 passed), the leak scan and CI. A full-size run that had been chained after the
+1.10e3 gates was stopped before it started.
 
 > **Do not apply anything under `deploy/` to production** without the owner's approval. No production system
 > or live router has been touched.
@@ -40,18 +44,20 @@
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.10e3
+## Next: Step 1.11
 
-Range reconciliation, as designed in [ADR 0024](adr/0024-range-reconciliation.md):
-- **1.10e1 ✅** migration 10: `receive_time_min_ns` and `receive_time_max_ns` on `isp_catalog.segments`, read from
-  the Parquet footer at registration (NULL = always read), and an index on `quarantined_records.receive_time`.
-- **1.10e2 ✅** `isp-segment-writer reconcile-range --from --to --archive-root <archive> [--rsyslog-stats]`
-  (runbook section 5). Smoke test in a throwaway stack: 20,000 of 20,000 lines matched, 0 extra, reconciled.
-  rsyslog's statistics lines do carry a timestamp, so discards are counted per range.
-- **1.10e3** e2e scenario: several minutes, a partial range, a line one minute off, a missing output and a
-  doubled output detected, a replayed line, and the range still reconciling after Kafka retention removed it.
-  Then the runbook, phase plan and handoff; the full-size suite once, `make check`, the leak scan, and the
-  step's CI commit without `[skip ci]`.
+Read Step 1.11 in `docs/spec/PHASE1_PROMPT.md` and state its scope, files, risks and acceptance tests first.
+
+Done in 1.10e (ADR 0024):
+- **1.10e1** migration 10: each segment's receive-time bounds from the Parquet footer (NULL = always read), and
+  an index on `quarantined_records.receive_time`.
+- **1.10e2** `isp-segment-writer reconcile-range` (runbook section 5): archive minute files against segments,
+  the quarantine store minus replayed originals, and what is still queued; matched by line hash with a
+  one-minute tolerance; discards per range from rsyslog's timed statistics; bounded per minute, which lifts the
+  20 million cap for ranges.
+- **1.10e3** e2e scenario `range`: whole and partial ranges, a line one minute off, a missing and an extra
+  output detected (exit 4), and the range still reconciling after Kafka retention deleted every topic's
+  records; the replay scenario's range check with 350 replayed originals replaced.
 
 Decisions for the owner from 1.10d (measurement file):
 - lz4 for Kafka: faster worker, but about twice the disk for `normalized.events` on the real sample.
@@ -79,8 +85,9 @@ Done in 1.10c (ADR 0023):
 - Show any `sudo` or host install command and wait for approval. Pin every tool version.
 - Real logs are read-only and never enter the repo or a report. Use memory-only containers.
 - The leak scan must be empty before every push.
-- Use the quick test profile (`make test-e2e`, `make test-pipeline`). Run the full-size suite once per step,
-  at the end.
+- Use the quick test profile (`make test-e2e`, `make test-pipeline`) in every part and at the end of every
+  step. The full-size suite runs only once in Phase 1, at 1.12e (working rule 3, owner, 28 Nov 2026); earlier
+  only if a change could affect behaviour at large sizes, with the reason stated.
 - Do not delete anything, run `cargo clean` or prune Docker unless the owner says so.
 
 ## Commands

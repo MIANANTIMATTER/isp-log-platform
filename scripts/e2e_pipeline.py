@@ -10,6 +10,7 @@ exactly one searchable row, and archive lines = parsed + quarantined + counted d
 """
 
 import argparse
+import datetime
 import json
 import re
 import secrets
@@ -1129,7 +1130,11 @@ def scenario_quarantine_replay(workspace, lines):
             and after["without_output"] == 0
         all_parsed = after["parsed"] == report["parsed"] + quarantined
         archive_adds_up = after.get("archive_unexplained") == 0 and after.get("extra_lines") == 0
-        good = clean(report, verify) and stored and quarantined == 300 and code_before == 0 \
+        # ADR 0024: over its archive minutes, every line has one output, and the replayed originals are replaced.
+        files = archive_files(p)
+        _, ranged = reconcile_range(p, minute_of_file(files[0]), minute_of_file(files[-1], 1))
+        range_adds_up = range_ok(ranged, replayed_originals=350, unsent_replay_claims=0)
+        good = clean(report, verify) and stored and quarantined == 300 and code_before == 0 and range_adds_up \
             and before.get("sent") == 50 and back_in_quarantine and reloaded and code_crash != 0 \
             and code_resume == 0 and resumed.get("resent") == 100 and resumed.get("claimed") == 200 \
             and after["replayed"] == 350 and exactly_once and all_parsed and archive_adds_up
@@ -1137,12 +1142,121 @@ def scenario_quarantine_replay(workspace, lines):
                         back_in_quarantine=back_in_quarantine, inventory_reloaded=reloaded,
                         crash_run_exit=code_crash, crash_run=crashed.get("error", "")[-160:], resumed=resumed,
                         replayed=after["replayed"], repeated_id_copies=after["repeated_id_copies"],
+                        range={k: ranged.get(k) for k in RANGE_KEYS},
                         parsed_before=report["parsed"], parsed_after=after["parsed"],
                         quarantined_after=after["quarantined"], exactly_once=exactly_once,
                         archive_unexplained_after=after.get("archive_unexplained"),
                         extra_lines_after=after.get("extra_lines"), segment_rows_after=after["segment_rows"])
     finally:
         inventory_path.write_text(original)
+
+
+# Step 1.10e3 (ADR 0024): range reconciliation from the archive, the segments and the quarantine store.
+def archive_files(p, root="/archive"):
+    """Minute files below `root`, as paths relative to it, in time order."""
+    text = e.shell(p.collector, f"cd {root} && ls */*/*/*/*.log 2>/dev/null | sort", check=False)[1]
+    return [name for name in text.split() if name.endswith(".log")]
+
+
+def minute_of_file(name, step=0):
+    """`2026/11/28/13/24.log` as `2026-11-28T13:24`, moved by `step` minutes."""
+    moment = datetime.datetime.strptime(name, "%Y/%m/%d/%H/%M.log") + datetime.timedelta(minutes=step)
+    return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def file_lines(p, root, name):
+    return int(e.shell(p.collector, f"wc -l < {root}/{name}")[1].strip())
+
+
+def reconcile_range(p, start, end, root="/archive", require=False):
+    """Runs reconcile-range. Returns its exit code and its JSON report (counts only)."""
+    arguments = ["/isp/isp-segment-writer", "reconcile-range", "--config", CONFIG, "--from", start, "--to", end,
+                 "--archive-root", root, "--rsyslog-stats", f"{LOG_DIR}/rsyslog-stats.log"]
+    if require:
+        arguments.append("--require-reconciled")
+    code, text = e.execute(p.collector, arguments, check=False)
+    if "{" not in text:
+        raise e.Failure(f"reconcile-range printed no report (exit {code})")
+    return code, json.loads(text[text.index("{"):text.rindex("}") + 1])
+
+
+def wait_next_minute():
+    time.sleep(60 - time.time() % 60 + 2)
+
+
+def range_ok(report, **expected):
+    return report["reconciled"] and report["missing_lines"] == 0 and report["extra_outputs"] == 0 \
+        and all(report.get(k) == v for k, v in expected.items())
+
+
+RANGE_KEYS = ("archive_lines", "parsed", "quarantined", "still_queued", "missing_lines", "extra_outputs",
+              "counted_discards", "archive_unexplained", "replayed_originals", "segments_read",
+              "segments_without_bounds", "reconciled")
+
+
+def scenario_range(workspace, lines):
+    """Lines over three minutes. A whole range, a partial range, a line written one minute off, a missing and an
+    extra output, and the same range after Kafka retention removed every topic's records."""
+    p = Pipeline(workspace)
+    p.start_services()
+    per_batch = max(lines // 3, 1000)
+    for batch in range(3):
+        if batch:
+            wait_next_minute()
+        p.stack.synth(per_batch, repeat_percent=0, unknown_lines=10)
+        p.stack.send()
+    report, verify = p.finish()
+    time.sleep(8)  # the store's checkpoint
+    files = archive_files(p)
+    if len(files) < 2:
+        raise e.Failure(f"the lines fell into {len(files)} archive minute files")
+    start, end = minute_of_file(files[0]), minute_of_file(files[-1], 1)
+    # A statistics sample after the range's end, so its discards are known.
+    end_seconds = datetime.datetime.strptime(end, "%Y-%m-%dT%H:%M").replace(tzinfo=datetime.timezone.utc).timestamp()
+    time.sleep(max(0.0, end_seconds + 12 - time.time()))
+    total = p.stack.archive_lines()
+    _, whole = reconcile_range(p, start, end)
+    # rsyslog started inside the first minute, so no statistics sample precedes the range: its discards are
+    # unknown, never assumed 0. Nothing is missing, so nothing is unexplained.
+    whole_ok = range_ok(whole, archive_lines=total, still_queued=0, segments_without_bounds=0, archive_unexplained=0) \
+        and whole["counted_discards"] in (0, None) \
+        and whole["parsed"] + whole["quarantined"] == total and whole["quarantined"] > 0
+    middle = files[1]
+    _, partial = reconcile_range(p, minute_of_file(middle), minute_of_file(middle, 1))
+    partial_ok = range_ok(partial, archive_lines=file_lines(p, "/archive", middle), counted_discards=0)
+
+    # Copies of the archive, edited in the test container only.
+    e.shell(p.collector, "rm -rf /tmp/shifted /tmp/defects && cp -a /archive /tmp/shifted && cp -a /archive /tmp/defects")
+    # rsyslog may write a line into the next minute's file: still one match.
+    e.shell(p.collector, f"tail -n 1 /tmp/shifted/{files[0]} >> /tmp/shifted/{files[1]} && "
+                         f"sed -i '$d' /tmp/shifted/{files[0]}")
+    _, shifted = reconcile_range(p, start, end, root="/tmp/shifted")
+    shifted_ok = range_ok(shifted, archive_lines=total)
+    # A line with no output, and an output whose line is gone: both reported, and the exit code says so. The range
+    # starts at the second minute, which the statistics cover, so the missing line is exactly 1 unexplained.
+    e.shell(p.collector, f"echo '<13>Nov 28 00:00:00 EXAMPLE-NOT-A-ROUTER range check: a line with no output' "
+                         f">> /tmp/defects/{files[1]} && sed -i '$d' /tmp/defects/{files[-1]}")
+    code_defects, defects = reconcile_range(p, minute_of_file(files[1]), end, root="/tmp/defects", require=True)
+    defects_found = code_defects == 4 and not defects["reconciled"] and defects["missing_lines"] == 1 \
+        and defects["extra_outputs"] == 1 and defects["counted_discards"] == 0 and defects["archive_unexplained"] == 1
+
+    # Kafka retention: every record of the three topics is deleted. The range reconciles from durable stores.
+    time.sleep(8)  # checkpoints past the transaction markers
+    for topic in ("raw.syslog", "normalized.events", "quarantine.events"):
+        offsets = {"version": 1, "partitions": [{"topic": topic, "partition": n, "offset": -1}
+                                                for n in range(PARTITIONS)]}
+        e.put_text(p.stack.kafka, f"/tmp/delete-{topic}.json", json.dumps(offsets))
+        e.execute(p.stack.kafka, ["/opt/kafka/bin/kafka-delete-records.sh", "--bootstrap-server", e.KAFKA_LOCAL,
+                                  "--offset-json-file", f"/tmp/delete-{topic}.json"], check=False)
+    raw_left = p.reconcile()["raw_records"]
+    code_expired, expired = reconcile_range(p, start, end, require=True)
+    expired_ok = code_expired == 0 and raw_left == 0 and range_ok(
+        expired, archive_lines=total, parsed=whole["parsed"], quarantined=whole["quarantined"], still_queued=0)
+    good = clean(report, verify) and whole_ok and partial_ok and shifted_ok and defects_found and expired_ok
+    pick = lambda r: {k: r.get(k) for k in RANGE_KEYS}
+    return e.result("range reconciliation", good, minutes=len(files), whole=pick(whole), partial=pick(partial),
+                    shifted=pick(shifted), defects=pick(defects), defects_exit=code_defects,
+                    raw_records_after_expiry=raw_left, after_expiry=pick(expired), **summary(report, verify))
 
 
 def scenario_identical(workspace, lines):
@@ -1396,6 +1510,7 @@ def main():
         "device-silent": lambda w: scenario_device_silent(w, lines),
         "quarantine-store": lambda w: scenario_quarantine_store(w, lines),
         "quarantine-replay": lambda w: scenario_quarantine_replay(w, lines),
+        "range": lambda w: scenario_range(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),

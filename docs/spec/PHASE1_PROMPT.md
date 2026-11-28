@@ -35,7 +35,7 @@ Before writing any code in a new session, re-read:
 ## Working rules (in addition to spec §17.1)
 1. **One step at a time.** At the start of a step, state its scope, the files you will touch, the risks, and the acceptance tests. At the end, run `make check` and the tests, commit (`feat(phase1.N): ...`), push, and report. Then **stop and wait for the owner's "go"**.
 2. **Time limit: no step is longer than about 40 minutes of work.** If a step is turning out bigger, stop, tell the owner, and split it. Do not run a single prompt for hours.
-3. **Test profile:** use the **quick** profile in every step. Run the **full-size suite once**, at the end of the last part of a group (1.10e, 1.11b, 1.12e) and in CI. Do not run it in every part.
+3. **Test profile:** use the **quick** profile in every part and at the end of every whole step. **Time-saving rule (owner, 28 Nov 2026):** the **full-size suite runs only once, at the end of Phase 1** (Step 1.12e, before the pilot acceptance), not at the end of each step. Steps 1.10 and 1.11 finish with the quick profile, `make check`, the leak scan and CI. Run the full-size suite earlier only if a change could affect behaviour at large sizes (batching, memory limits, queue sizes, Kafka settings) and say why.
 4. **Long commands:** nothing over 10 minutes in the foreground. Run long commands in the background and tell the owner what you are waiting for.
 5. Every step leaves the repo buildable, with tests passing and docs updated. One commit and one push per part.
    **CI rule (owner, 26 Nov 2026):** do not wait for CI after each part. Test each part **locally**: unit tests, `make check`, the quick profile and the leak scan, all green before the commit. Push every part as a backup, with `[skip ci]` in the commit message, and ask for the owner's "go" on the next part without waiting for CI. **CI runs and must be green only at the end of a whole step** (1.10, 1.11, 1.12): the last commit of that step has no `[skip ci]`. The owner's "go" for the next whole step needs that green CI. If CI fails, fix it before anything else, and report what the local tests missed.
@@ -110,7 +110,7 @@ Before writing any code in a new session, re-read:
 ### 1.10e: Range reconciliation report and docs
 - Command: for a time range, archive lines = parsed + quarantined + counted discards + still queued, with **0 unexplained**; lift the 20 million record cap or document it.
 - Update docs: runbook, ADR if needed, Phase plan.
-- Run the **full-size suite once**, `make check`, leak scan, CI.
+- Quick profile, `make check`, leak scan, CI. (The full-size suite is deferred to 1.12e, working rule 3.)
 
 **Each part:** one commit (`feat(phase1.10a): ...`), push, short report, **stop for the owner's "go"**.
 
@@ -126,7 +126,7 @@ Most worker/writer/Kafka/PostgreSQL/disk-full failure tests already exist from 1
 
 ### 1.11b: End-to-end acceptance
 - E2E: fixture replay and the real sample → Parquet + catalog, counters reconcile exactly, 20,000 of 20,000 sampled rows retrievable byte for byte.
-- Acceptance table (spec §15 Phase 1): pass/fail with evidence. Run the full-size suite once.
+- Acceptance table (spec §15 Phase 1): pass/fail with evidence. Quick profile, `make check`, leak scan and CI. (The full-size suite is deferred to 1.12e, working rule 3.)
 
 ---
 
@@ -145,7 +145,7 @@ Most worker/writer/Kafka/PostgreSQL/disk-full failure tests already exist from 1
 - Stage 6 on the **pilot** with a local rsyslog fed by replayed files: typed confirmation, 120 s watchdog, automatic rollback of the forward. `rollback.sh` for versions and for `--disconnect-logs`.
 
 ### 1.12e: Pilot runbooks and Phase 1 acceptance
-- `docs/runbooks/pilot-install.md`, `rollback.md`. Molecule test on a Rocky 9 VM/container. Phase 1 acceptance table with pass/fail and evidence. Run the full-size suite once. Then **stop**. Phase 2 needs the owner's approval.
+- `docs/runbooks/pilot-install.md`, `rollback.md`. Molecule test on a Rocky 9 VM/container. Phase 1 acceptance table with pass/fail and evidence. Run the **full-size suite once** (the only time in Phase 1, working rule 3). Then **stop**. Phase 2 needs the owner's approval.
 
 ---
 

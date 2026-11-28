@@ -146,6 +146,9 @@ reconciliation.
 - A line is matched in its own minute or the next or previous one, because rsyslog chooses the file when it
   writes. The minutes just outside the range are read only for that.
 - A range across a change of the archive timezone's offset (daylight saving) is refused; split it there.
+- `counted_discards` is empty when the statistics file has no sample at or before the range's start, for
+  example after an rsyslog restart or a log rotation inside the range. With `missing_lines` 0 the range still
+  reconciles. Otherwise check rsyslog's own logs for that time; the command never assumes 0 discards.
 
 ### Quarantine, for admins only (ADR 0023)
 

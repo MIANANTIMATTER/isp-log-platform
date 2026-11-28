@@ -306,7 +306,7 @@ parsed record is in exactly one searchable row, and archive lines = parsed + qua
 make build-static
 make test-pipeline           # quick profile: 50,000 fictional lines per scenario, 420 s limit each
 
-# One scenario, or the full size once at the end of a step:
+# One scenario, or the full size (only once in Phase 1, at Step 1.12e: working rule 3):
 python3 scripts/e2e_pipeline.py --bin-dir target/x86_64-unknown-linux-musl/release --only writer-kill
 python3 scripts/e2e_pipeline.py --bin-dir target/x86_64-unknown-linux-musl/release --lines 200000 \
   --scenario-seconds 1200 --report /path/outside/the/repo/full.json
