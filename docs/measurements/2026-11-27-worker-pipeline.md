@@ -62,13 +62,77 @@ output.
 | Real, after | 70,773 | 68,764 | 39,168 |
 
 The writer is unchanged in this step and is timed alone, so its rate does not depend on the worker. With 2 shards
-it is below 121,700 rows/s. The production default is 4 shards. A 4-shard measurement is still open.
+it is below 121,700 rows/s. The production default is 4 shards, measured in Step 1.10d3 below.
 
-## Not yet measured (open for the next part)
+## Step 1.10d3 (2026-11-28): lz4, two worker processes, 8 threads, 4 writer shards
 
-- lz4 for the worker's output, with its Kafka disk cost.
-- Two worker processes, each owning different partitions.
-- The writer with 4 shards.
+Same laptop, same binaries as 1.10d2 (pipelined worker), same method and inputs. The machine has 8 vCPU: 4 cores
+with 2 threads each (Intel i7-1185G7), and about 7.6 GB of memory for WSL, shared by every container of the
+test. One run per row. Every run reconciled with 0 unexplained, 0 extra lines and 0 records with more than one
+output.
+
+| Input | Workers x threads | Writer shards | Compression | Worker lines/s | Writer rows/s |
+|---|---|---:|---|---:|---:|
+| Generator | 1 x 4 (1.10d2) | 2 | zstd | 59,621 | 53,078 |
+| Generator | 1 x 4 (1.10d2) | 2 | lz4 | 77,308 | 44,336 |
+| Generator | 2 x 4 | 4 | zstd | 70,717 | 50,562 |
+| Generator | 2 x 4 | 4 | lz4 | 66,946 | 66,292 |
+| Generator | 1 x 8 | 4 | lz4 | 76,556 | 47,662 |
+| Real sample | 1 x 4 (1.10d2) | 2 | zstd | 71,870 | 70,773 |
+| Real sample | 1 x 4 (1.10d2) | 2 | lz4 | 76,217 | 68,764 |
+| Real sample | 2 x 4 | 4 | zstd | 82,699 | 96,059 |
+| Real sample | 2 x 4 | 4 | lz4 | **94,538** | **101,494** |
+| Real sample | 1 x 8 | 4 | lz4 | 70,211 | 91,177 |
+
+Partitions: 12 in every run. With two workers each owns 6 (range assignment).
+
+**Result: 121,700 lines/s is not reached on this laptop by any combination.** The best worker rate is 94,538
+lines/s (78%), two processes with lz4 on the real sample; the best writer rate is 101,494 rows/s (83%), 4
+shards. 243,000 lines/s is far off.
+
+- **More parser threads do not help.** 8 threads gave the same or less than 4. Parsing is not the limit.
+- **A second process helps little and not reliably.** On the generator, two processes with lz4 were slower than
+  one. These are single runs and their spread was not measured, so small differences may be noise.
+- **The machine looks saturated, not the code.** The broker, rsyslog, the forward, PostgreSQL, the workers and
+  the writers share 8 vCPU (4 physical cores). Adding workers or threads moves CPU between them.
+- **4 writer shards raise the writer** on the real sample (about 70,000 to 96,000 to 101,000 rows/s), but not on
+  the generator.
+
+### lz4 costs Kafka disk
+
+On-disk bytes of `normalized.events` after the run, minus the bytes of the nearly empty `quarantine.events` on
+the same broker (its preallocated index files; the same in every run). Approximate.
+
+| Input | zstd | lz4 | lz4 / zstd |
+|---|---:|---:|---:|
+| Generator, 1,000,000 events | about 137 MB | about 211 MB | about 1.5 |
+| Real sample, 920,806 events | about 40 MB | about 88 MB | about 2.2 |
+
+On the real sample lz4 about doubles what `normalized.events` needs on disk for the same retention. This is a
+capacity decision for the owner, not a default change in this step.
+
+### Two worker processes are a safety trade-off
+
+ADR 0021 (known limits) keeps the id memory per process. A retried copy that reaches the other process, for
+example after an inventory change gives a source another device and so another partition, is not dropped;
+reconciliation reports it as `with_multiple_outputs`. ADR 0021 therefore says to run one worker process. The
+two-process runs here are measurements, not a recommendation.
+
+### What the pilot server needs to show (Step 1.12, D-35)
+
+Nothing here predicts a server rate. To decide, measure on the pilot with the same method:
+
+- one worker process at 4 and 8 threads, zstd and lz4, with the CPU use of each process;
+- the writer at 4 shards;
+- the broker on its own disk, and whether the worker and the broker still compete for cores.
+
+Two known levers remain, each needing an owner decision: the event carries `raw_message` and
+`raw_archive_ref` (about 3.4 times the input bytes reach the broker) until D-08 and D-20 allow `raw_message` to
+go; and two worker processes, if a shared or per-partition id memory makes them safe.
+
+## Still open
+
 - The pilot server (Step 1.12, D-35).
+- Repeated runs, to give a spread instead of single values.
 
 Raw results are kept outside the repository with the other measurement files.

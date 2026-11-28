@@ -234,7 +234,7 @@ The next change is to overlap the two, then measure on the pilot server (D-35). 
 
 | Limit | Effect | Where it is handled |
 |---|---|---|
-| Worker and writer throughput (above) | Below 2 GB/min on the laptop, also with the pipelined worker (decision 16): at most 77,678 lines/s measured | lz4, more worker processes and 4 writer shards still to be measured (Step 1.10d), then the pilot (Step 1.12, D-35) |
+| Worker and writer throughput (above) | Below 2 GB/min on the laptop (8 vCPU), also with the pipelined worker (decision 16), lz4, 8 threads, two worker processes and 4 writer shards (Step 1.10d3): at most 94,538 lines/s and 101,494 rows/s measured | Measured on the pilot (Step 1.12, D-35). lz4 about doubles `normalized.events` on disk; two worker processes hit the next limit |
 | The id memory is bounded (2,000,000) and not shared between worker processes | A copy further back than that, or one that reaches another worker after an inventory change, gets through | Reconciliation reports it as `with_multiple_outputs`. Run one worker process on the single server |
 | The writer's watermark is not saved | After a restart, replayed rows can go to an on-time file instead of a late file | Rows are never lost. ADR 0011 still holds for the window |
 | Nothing cleans `.superseded/` | It grows with every crash | Visible and counted. Cleanup needs an owner decision |
