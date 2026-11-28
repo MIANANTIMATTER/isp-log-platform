@@ -227,6 +227,42 @@ fn footer_ip_ranges_match_the_rows() {
     fs::remove_dir_all(dir).expect("clean");
 }
 
+#[test]
+fn footer_receive_times_match_the_rows() {
+    // ADR 0024: range reconciliation selects files by these bounds, so they must be exact.
+    let dir = sandbox("receive-range");
+    let mut config = SegmentConfig::new(dir.clone());
+    config.allowed_lateness_seconds = 86_400;
+    let mut writer = SegmentWriter::new(config).expect("writer");
+    for e in fixture_events() {
+        writer.push(e).expect("push");
+    }
+    writer.finish().expect("finish");
+    let mut files = 0;
+    for path in list_manifests(&dir).expect("list") {
+        let manifest = verify_segment(&path).expect("verify");
+        let parquet = path.with_file_name(&manifest.file);
+        let times: Vec<i64> = read_events(&parquet)
+            .expect("read")
+            .iter()
+            .map(|e| {
+                segment_writer::schema::to_nanos(e.receive_time_utc.as_ref().expect("receive time"))
+            })
+            .collect();
+        let range = segment_writer::manifest::receive_time_range(&parquet).expect("range");
+        assert_eq!(
+            range,
+            Some((
+                *times.iter().min().expect("min"),
+                *times.iter().max().expect("max")
+            ))
+        );
+        files += 1;
+    }
+    assert!(files > 0);
+    fs::remove_dir_all(dir).expect("clean");
+}
+
 struct RecordingSink {
     seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     fail: bool,

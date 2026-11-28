@@ -33,7 +33,9 @@ install -d -m 0700 -o isp-writer -g isp-writer /data/parquet
 install -m 0755 isp-ingest-worker isp-segment-writer /opt/isp-log-platform/bin/
 
 # platform.yaml needs the worker and writer_service sections (configs/platform.example.yaml).
-# Catalog migration 3 adds the writer's checkpoint tables. Run it as the migration role.
+# Catalog migration 3 adds the writer's checkpoint tables. Migration 10 adds each segment's receive-time
+# bounds for range reconciliation (ADR 0024); older segments keep NULL and are read in full. Run it as the
+# migration role.
 /opt/isp-log-platform/bin/isp-catalog migrate --config /etc/isp-log-platform/platform.yaml \
   --user <migration-role> --password-file <its-password-file>
 
@@ -102,7 +104,9 @@ Every metric, and what readiness means for each service, is in [the metrics refe
 | `replayed` | Distinct replays of stored quarantine records. Each replaces its original's quarantine record in `archive_unexplained` | Any |
 
 It compares the **whole** topics and holds at most 20 million raw records, so it suits test runs and short
-windows. Continuous production reconciliation is Step 1.10. It is read-only.
+windows. It is read-only. For a time range, also after Kafka retention has removed it, use range
+reconciliation from the archive, the segments and the quarantine store (ADR 0024; the command arrives in Step
+1.10e2).
 
 ### Quarantine, for admins only (ADR 0023)
 

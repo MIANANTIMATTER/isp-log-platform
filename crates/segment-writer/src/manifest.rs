@@ -235,6 +235,46 @@ pub fn ip_ranges(path: &Path) -> Result<Vec<IpRange>, SegmentError> {
     Ok(out)
 }
 
+/// The receive-time column, whose footer bounds tell range reconciliation which files to read (ADR 0024).
+pub const RECEIVE_TIME_COLUMN: &str = "receive_time_utc";
+
+/// Smallest and largest receive time of a file, in nanoseconds, from the Parquet footer and without scanning
+/// rows (Step 1.10e1, ADR 0024). `None` if any row group lacks exact statistics, which means "read this file",
+/// never "no rows".
+///
+/// # Errors
+/// Fails if the file is unreadable.
+pub fn receive_time_range(path: &Path) -> Result<Option<(i64, i64)>, SegmentError> {
+    let file = File::open(path).map_err(|e| io("cannot open", path, e))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| verify_error(path, &format!("unreadable Parquet: {e}")))?;
+    let mut range: Option<(i64, i64)> = None;
+    for group in builder.metadata().row_groups() {
+        let Some(column) = group
+            .columns()
+            .iter()
+            .find(|c| c.column_path().string() == RECEIVE_TIME_COLUMN)
+        else {
+            return Ok(None);
+        };
+        let Some(Statistics::Int64(stats)) = column.statistics() else {
+            return Ok(None);
+        };
+        match (stats.min_opt(), stats.max_opt()) {
+            (Some(min), Some(max))
+                if stats.min_is_exact() && stats.max_is_exact() && min <= max =>
+            {
+                range = Some(match range {
+                    Some((low, high)) => (low.min(*min), high.max(*max)),
+                    None => (*min, *max),
+                });
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(range)
+}
+
 /// SHA-256 of a file, in lowercase hex, read with a bounded buffer.
 ///
 /// # Errors

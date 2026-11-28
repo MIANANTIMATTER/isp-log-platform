@@ -15,6 +15,7 @@ use catalog::{
 use common::canonical::v1::{CanonicalEvent, QuarantineRecord};
 use postgres::Client;
 use segment_writer::manifest::{INPROGRESS_DIR, MANIFEST_SUFFIX, read_manifest};
+use segment_writer::schema::to_nanos;
 use segment_writer::{
     SegmentConfig, SegmentError, SegmentWriter, list_manifests, read_events, verify_segment,
 };
@@ -230,7 +231,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 9));
+    assert_eq!((again.applied, again.version), (0, 10));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -273,7 +274,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (9, 9));
+    assert_eq!((report.applied, report.version), (10, 10));
 }
 
 #[test]
@@ -817,7 +818,45 @@ fn writer_registers_every_segment_after_publication() {
             &range.get::<_, Vec<u8>>(1),
             publics.iter().max().expect("max")
         );
+
+        // ADR 0024: the receive-time bounds that range reconciliation selects files by are exact.
+        let receive: Vec<i64> = events
+            .iter()
+            .map(|e| to_nanos(e.receive_time_utc.as_ref().expect("receive time")))
+            .collect();
+        let bounds = admin
+            .query_one(
+                "SELECT receive_time_min_ns, receive_time_max_ns FROM isp_catalog.segments
+                 WHERE segment_id = $1::text::uuid",
+                &[&id],
+            )
+            .expect("bounds");
+        assert_eq!(
+            bounds.get::<_, Option<i64>>(0),
+            receive.iter().min().copied()
+        );
+        assert_eq!(
+            bounds.get::<_, Option<i64>>(1),
+            receive.iter().max().copied()
+        );
     }
+    // The writer cannot change recorded bounds, and bounds are both set or both absent.
+    let mut writer = db.login("catalog_writer");
+    denied(
+        &mut writer,
+        "UPDATE isp_catalog.segments SET receive_time_min_ns = 0",
+    );
+    let half = admin.batch_execute(
+        "UPDATE isp_catalog.segments SET receive_time_max_ns = NULL
+         WHERE segment_id = (SELECT segment_id FROM isp_catalog.segments LIMIT 1)",
+    );
+    assert_eq!(
+        half.expect_err("half-set bounds")
+            .code()
+            .expect("database error")
+            .code(),
+        "23514"
+    );
     let clean = reconcile(&mut admin, &db.root(), &ReconcileOptions::default()).expect("reconcile");
     assert!(!clean.needs_attention(), "{}", clean.text());
 }
@@ -1118,7 +1157,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=9 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=10 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

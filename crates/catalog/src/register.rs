@@ -3,7 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use postgres::{Client, Transaction};
-use segment_writer::manifest::{IpRange, ip_ranges};
+use segment_writer::manifest::{IpRange, ip_ranges, receive_time_range};
 use segment_writer::{Manifest, PublishSink, SegmentError};
 
 use crate::{CatalogError, sha256_hex};
@@ -20,6 +20,8 @@ pub struct Published {
     pub manifest: Manifest,
     /// Exact address ranges from the Parquet footer.
     pub ip_ranges: Vec<IpRange>,
+    /// Smallest and largest receive time in nanoseconds, from the footer. `None` when not exact (ADR 0024).
+    pub receive_time: Option<(i64, i64)>,
 }
 
 /// What happened to one segment.
@@ -101,10 +103,13 @@ impl Published {
             )));
         }
         let ranges = ip_ranges(&parquet).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+        let receive_time =
+            receive_time_range(&parquet).map_err(|e| CatalogError::Invalid(e.to_string()))?;
         Ok(Self {
             relative_path,
             manifest: manifest.clone(),
             ip_ranges: ranges,
+            receive_time,
         })
     }
 }
@@ -154,10 +159,11 @@ pub(crate) fn insert(
             tenant_id, event_type, schema_version, segment_format_version, window_start,
             window_minutes, is_late, event_time_min_ns, event_time_max_ns, relative_path,
             size_bytes, row_count, row_groups, raw_log_bytes, sha256, codec, zstd_level,
-            writer_id, writer_sequence, parser_versions, idempotency_key
+            writer_id, writer_sequence, parser_versions, idempotency_key,
+            receive_time_min_ns, receive_time_max_ns
          ) VALUES (
             $1, $2, $3, $4, to_timestamp($5::bigint), $6, $7, $8, $9, $10, $11, $12, $13, $14,
-            $15, $16, $17, $18, $19, $20, $21
+            $15, $16, $17, $18, $19, $20, $21, $22, $23
          ) ON CONFLICT DO NOTHING RETURNING segment_id::text",
         &[
             &m.tenant_id,
@@ -181,6 +187,8 @@ pub(crate) fn insert(
             &sequence,
             &m.parser_versions,
             &key,
+            &item.receive_time.map(|(low, _)| low),
+            &item.receive_time.map(|(_, high)| high),
         ],
     )?;
     let Some(row) = inserted else {
