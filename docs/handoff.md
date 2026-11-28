@@ -1,10 +1,9 @@
-# Handoff: Phase 1, Step 1.11 in progress
+# Handoff: end of Phase 1, Step 1.11
 
-**State on 2026-11-28.** Steps 1.9 and 1.10 are finished, with CI green on dafe8d1 (the forward e2e passed on a
-re-run; its first run hit a timing flake in rsyslog's repeat counting). Step 1.11 is split into 1.11a1, 1.11a2
-and 1.11b. **1.11a1 and 1.11a2 are done:** the `hostile-input` and `long-outage` scenarios, the bug found and
-fixed by migration 11, and the failure coverage table (`docs/failure-coverage.md`). Parts are pushed with
-`[skip ci]`; the last part of Step 1.11 runs CI (working rule 5).
+**State on 2026-11-29.** Steps 1.9 to 1.11 are finished. Step 1.11 was done in parts 1.11a1, 1.11a2 and 1.11b.
+The last commit of Step 1.11 runs CI, which must be green before the owner's "go" for Step 1.12 (working rule 5).
+**Next is Step 1.12** (Rocky 9 pilot packaging, 5 parts), whose last part, 1.12e, also runs the full-size suite
+once (working rule 3). The Phase 1 acceptance table is [`docs/acceptance/phase1.md`](acceptance/phase1.md).
 
 **Tests per part (working rule 3, owner, 29 Nov 2026; also in `CLAUDE.md`).** A part that changes only tests,
 scripts or docs runs `make check` and only its new or changed scenarios; a part that changes product code runs
@@ -26,6 +25,7 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
 | Topic | Location |
 |---|---|
 | Worker, writer and segment format v2: decisions and numbers | [ADR 0021](adr/0021-ingest-worker-and-segment-writer-service.md) |
+| Phase 1 acceptance table (spec §15) | [Acceptance](acceptance/phase1.md) |
 | Which test proves each failure behaviour (spec §11.3) | [Failure coverage](failure-coverage.md) |
 | Range reconciliation design (Step 1.10e) | [ADR 0024](adr/0024-range-reconciliation.md) |
 | Run, reconcile, verify, recover, roll back | [Ingest pipeline runbook](runbooks/ingest-pipeline.md) |
@@ -52,7 +52,7 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.11b
+## Next: Step 1.12
 
 - **1.11a1 ✅** e2e scenario `hostile-input` in enforce mode: a clock-skew burst (CLOCK_SKEW), a NAT-pool storm
   (NAT_POOL_MISMATCH, with the `NatPoolMismatch` email), garbage, binary and oversized lines from known routers.
@@ -64,8 +64,13 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
   `PipelineDown` emailed and resolved, the range reconciles. Spec §11.3 coverage: `docs/failure-coverage.md`;
   every row is covered except Restore, which needs backups and an RPO and RTO agreed with the ISP (spec §11.4;
   the archive's backup is D-08).
-- **1.11b** end-to-end acceptance as specified, ending with CI. Run the whole pipeline quick profile and the
-  forward quick suite once before that commit (working rule 3).
+- **1.11b ✅** end-to-end acceptance: e2e scenario `fixtures` (the 58 golden fixture lines through the whole
+  pipeline, one output per archive line, every row byte for byte); the real sample, 920,806 lines, in monitor
+  and enforce mode (0 unexplained, 20,000 of 20,000 sampled rows byte for byte); the Phase 1 acceptance table,
+  every row a pass with evidence, and the open items listed there (throughput, restore, full-size suite at
+  1.12e). Step 1.11 ended with the whole pipeline quick profile and the forward quick suite, once.
+
+Read Step 1.12 in `docs/spec/PHASE1_PROMPT.md` and state its scope, files, risks and acceptance tests first.
 
 Done in 1.10e (ADR 0024):
 - **1.10e1** migration 10: each segment's receive-time bounds from the Parquet footer (NULL = always read), and

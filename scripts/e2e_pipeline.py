@@ -1411,6 +1411,60 @@ def scenario_long_outage(workspace, lines, outage_seconds=120):
                     range={k: ranged.get(k) for k in RANGE_KEYS}, **summary(report, verify))
 
 
+# Step 1.11b: the golden fixtures through the whole pipeline. Their field mapping is proven line by line by the
+# parser's golden tests (make check); here they go through rsyslog, the forward, Kafka, the worker, Parquet and the
+# catalog with today's receive time, so outcomes are compared by count.
+FIXTURE_SETS = ("mikrotik", "malformed")
+
+
+def fixture_expectations():
+    """Lines, and expected events and quarantine records, over the fixture sets."""
+    lines = events = quarantined = 0
+    for name in FIXTURE_SETS:
+        for log in sorted((e.ROOT / "tests/fixtures" / name).glob("*.log")):
+            data = log.read_bytes()
+            lines += data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            expected = json.loads(log.with_name(log.stem + ".expected.json").read_text())
+            events += len(expected.get("events", []))
+            quarantined += len(expected.get("quarantined", []))
+    return lines, events, quarantined
+
+
+def scenario_fixtures(workspace, _lines):
+    """Every golden fixture line through the whole pipeline: one output each, counters reconcile exactly, and every
+    searchable row is retrievable from the archive byte for byte."""
+    fixtures = e.Workspace(workspace.bin_dir, e.ROOT / "configs/devices.example.yaml")
+    try:
+        p = Pipeline(fixtures)
+        p.start_services()
+        # The sender owns the test routers' addresses only. The example inventory's routers have their own, so the
+        # sender takes those too (fictional documentation addresses; only the collector and the sender, at .10 and
+        # .30, have addresses of their own on the test network).
+        listed = re.findall(r"source_addresses: \[([^]]*)\]", (fixtures.cfg / "devices.yaml").read_text())
+        extra = sorted({a.strip() for item in listed for a in item.split(",") if a.strip()} - set(e.ROUTER_IPS))
+        e.shell(p.stack.sender, f"for a in {' '.join(extra)}; do ip addr add $a/32 dev eth0; done")
+        for name in FIXTURE_SETS:
+            for log in sorted((e.ROOT / "tests/fixtures" / name).glob("*.log")):
+                put_bytes(p.stack.sender, f"/work/fixtures/{name}-{log.name}", log.read_bytes())
+        sent = p.stack.send(inputs=("/work/fixtures",))
+        lines, expected_events, expected_quarantined = fixture_expectations()
+        report, verify = p.finish(sample=100_000)
+        every_row = verify["sampled"] == report["segment_rows"] and verify["exact_matches"] == verify["sampled"]
+        # One output per archive line. rsyslog splits a line above 8 KiB (the message-too-large fixture) into
+        # pieces, so the archive can hold more lines than were sent. Reasons can differ from the golden ones: the
+        # manifest gives each line its own receive time and source address, while here the source follows the
+        # header and lines without a known router name come from the unknown sender.
+        archive = p.stack.archive_lines()
+        one_output_each = report["parsed"] + report["quarantined"] == archive and archive >= sent["lines"]
+        good = clean(report, verify) and every_row and one_output_each and sent["lines"] == lines
+        return e.result("golden fixtures end to end", good, fixture_lines=lines, sent=sent["lines"],
+                        drain_markers=p.stack.nudged, expected_events=expected_events,
+                        expected_quarantined=expected_quarantined, every_row_byte_exact=every_row,
+                        **summary(report, verify))
+    finally:
+        fixtures.close()
+
+
 def scenario_identical(workspace, lines):
     """The same file twice: identical lines have different ids, so all of them stay."""
     p = Pipeline(workspace)
@@ -1665,6 +1719,7 @@ def main():
         "range": lambda w: scenario_range(w, lines),
         "hostile-input": lambda w: scenario_hostile(w, lines),
         "long-outage": lambda w: scenario_long_outage(w, lines),
+        "fixtures": lambda w: scenario_fixtures(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),
