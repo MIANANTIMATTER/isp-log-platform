@@ -1,10 +1,9 @@
-# Handoff: end of Phase 1, Step 1.10
+# Handoff: Phase 1, Step 1.11 in progress
 
-**State on 2026-11-28.** Steps 1.9 and 1.10 are finished: 1.10a, 1.10b (parts 1.10b1 to 1.10b4c, ADR 0022),
-1.10c (1.10c1 to 1.10c4, ADR 0023), 1.10d (1.10d1 to 1.10d3, ADR 0021 decision 16) and 1.10e (1.10e1 to 1.10e3,
-ADR 0024). The last commit of Step 1.10 runs CI, which must be green before the owner's "go" for Step 1.11
-(working rule 5). **Next is Step 1.11** after that "go". Steps 1.10 to 1.12 are split into parts of about 40
-minutes each (`docs/spec/PHASE1_PROMPT.md`).
+**State on 2026-11-28.** Steps 1.9 and 1.10 are finished, with CI green on dafe8d1 (the forward e2e passed on a
+re-run; its first run hit a timing flake in rsyslog's repeat counting). Step 1.11 is split into 1.11a1, 1.11a2
+and 1.11b. **1.11a1 is done:** the `hostile-input` scenario, and the bug it found, fixed by migration 11. Parts
+are pushed with `[skip ci]`; the last part of Step 1.11 runs CI (working rule 5).
 
 **Full-size suite deferred to 1.12e (owner's rule, 28 Nov 2026, working rule 3).** It runs only once in Phase 1,
 at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.10 ended with the quick profile
@@ -44,9 +43,17 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.11
+## Next: Step 1.11a2
 
-Read Step 1.11 in `docs/spec/PHASE1_PROMPT.md` and state its scope, files, risks and acceptance tests first.
+- **1.11a1 ✅** e2e scenario `hostile-input` in enforce mode: a clock-skew burst (CLOCK_SKEW), a NAT-pool storm
+  (NAT_POOL_MISMATCH, with the `NatPoolMismatch` email), garbage, binary and oversized lines from known routers.
+  Every line has one output, the range reconciles, nothing partial is searchable, raw retrieval is exact.
+  **Found and fixed:** migration 8 refused reason names with digits, so the first `INVALID_UTF8` record stopped
+  the quarantine store for good (migration 11, ADR 0023 note, unit and integration tests).
+- **1.11a2** `long-outage`: forward-queue replay after a long receiver outage (0 discards, exactly once, lag
+  alert fires and resolves), and a table mapping each spec §11.3 row to the scenario that proves it.
+- **1.11b** end-to-end acceptance as specified, ending with CI. Run both quick e2e suites (forward and pipeline)
+  before that commit.
 
 Done in 1.10e (ADR 0024):
 - **1.10e1** migration 10: each segment's receive-time bounds from the Parquet footer (NULL = always read), and

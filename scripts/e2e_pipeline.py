@@ -10,6 +10,7 @@ exactly one searchable row, and archive lines = parsed + quarantined + counted d
 """
 
 import argparse
+import base64
 import datetime
 import json
 import re
@@ -17,6 +18,7 @@ import secrets
 import signal
 import sys
 import time
+import zoneinfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1259,6 +1261,108 @@ def scenario_range(workspace, lines):
                     raw_records_after_expiry=raw_left, after_expiry=pick(expired), **summary(report, verify))
 
 
+# Step 1.11a1: hostile input from known routers, in enforce mode. Every line is fictional: example router names,
+# documentation address ranges and made-up subscriber names.
+DEVICE_ZONE = zoneinfo.ZoneInfo("Asia/Karachi")   # timestamp_policy.timezone of every router in tests/e2e/devices.yaml
+OUTSIDE_POOL = "203.0.113.200"                     # outside the routers' shared pool 203.0.113.0/28
+QUARANTINE_ONLY = {"MESSAGE_TOO_LARGE", "TRUNCATED_MESSAGE", "INVALID_UTF8", "UNSUPPORTED_FORMAT", "MALFORMED_SYNTAX",
+                   "NO_PARSER", "INVALID_FIELD", "FIELD_TOO_LONG", "MISSING_SYSLOG_HEADER", "EMPTY_MESSAGE",
+                   "INVALID_IP_ADDRESS", "INVALID_PORT", "MISSING_NAT_TRANSLATION"}
+
+
+def rfc3164(moment):
+    """The router's own header time: `Nov 28 19:30:00`, day space-padded, in its timezone."""
+    local = moment.astimezone(DEVICE_ZONE)
+    return f"{local.strftime('%b')} {local.day:2d} {local.strftime('%H:%M:%S')}"
+
+
+def nat_line(router, n, moment, public=None, interface=None):
+    """A firewall NAT line in the parser's format, like the generator's."""
+    subscriber = f"10.10{n % 8}.{(n // 8) % 250}.{n % 250 + 1}"
+    public = public or f"203.0.113.{n % 14 + 1}"
+    interface = interface or f"pppoe-hostile{n:05d}"
+    return (f"{rfc3164(moment)} EXAMPLE-RELAY {router}: {router} forward: in:<{interface}> out:ether1, "
+            f"connection-state:new,snat proto UDP, {subscriber}:{20000 + n % 30000}->198.51.100.{n % 200 + 1}:53, "
+            f"NAT ({subscriber}:{20000 + n % 30000}->{public}:{30000 + n % 30000})->198.51.100.{n % 200 + 1}:53, len 99")
+
+
+def put_bytes(container, path, data, piece=64 * 1024):
+    """Writes exact bytes inside a container: control characters, NUL and invalid UTF-8 survive. The file goes in
+    pieces, because Linux limits one argument to 128 KiB and a piece's base64 is about 87 KiB."""
+    e.shell(container, f"mkdir -p \"$(dirname {path})\" && : > {path}")
+    for start in range(0, len(data), piece):
+        encoded = base64.b64encode(data[start:start + piece]).decode()
+        e.shell(container, f"printf %s {encoded} | base64 -d >> {path}")
+
+
+def hostile_lines(good, skew, storm, garbage, binary, oversized):
+    """The scenario's input, and how many lines of each kind it holds."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ahead = now + datetime.timedelta(hours=1)          # beyond the routers' 300-second skew tolerance
+    lines = []
+    for n in range(good):
+        lines.append(nat_line(f"EXAMPLE-R{n % 5 + 1}", n, now).encode())
+    for n in range(skew):                              # a burst from one router whose clock jumped ahead
+        lines.append(nat_line("EXAMPLE-R1", 100_000 + n, ahead).encode())
+    for n in range(storm):                             # a storm of NAT addresses outside the pool
+        lines.append(nat_line("EXAMPLE-R2", 200_000 + n, now, public=OUTSIDE_POOL).encode())
+    for n in range(garbage):                           # a known router sending text that is not a firewall line
+        lines.append(f"{rfc3164(now)} EXAMPLE-RELAY EXAMPLE-R3: garbage {n} %%% ??? not a firewall line ~~~".encode())
+    # Binary bytes: control characters, NUL, invalid UTF-8. Never a line break, which would end the line.
+    spread = [b for b in range(256) if b not in (10, 13)]
+    for n in range(binary):
+        lines.append(f"{rfc3164(now)} EXAMPLE-RELAY EXAMPLE-R4: ".encode()
+                     + bytes([1, 2, 0, 27, 0xFE, 0xFF, 0xC3, 0x28, spread[n % len(spread)]]) + f" binary {n}".encode())
+    for n in range(oversized):                         # far above rsyslog's 8 KiB message limit
+        lines.append(nat_line("EXAMPLE-R5", 300_000 + n, now, interface="pppoe-" + "x" * 20_000).encode())
+    return b"\n".join(lines) + b"\n"
+
+
+def scenario_hostile(workspace, lines):
+    """Clock-skew burst, NAT-pool mismatch storm, garbage, binary and oversized lines from known routers, in enforce
+    mode. Required (spec 11.3): never silent loss, no partial segment searchable."""
+    p = Pipeline(workspace, config_changes=(("mode: monitor", "mode: enforce"),))
+    p.start_services()
+    good = max(lines // 5, 2000)
+    counts = {"good": good, "skew": 500, "storm": max(lines // 10, 2000), "garbage": 200, "binary": 200,
+              "oversized": 20}
+    put_bytes(p.stack.sender, "/work/hostile/hostile.log", hostile_lines(*counts.values()))
+    sent = p.stack.send(inputs=("/work/hostile",))
+    report, verify = p.finish()
+    reasons = report["quarantine_by_reason"]
+    nudged = p.stack.nudged
+    other = {k: v for k, v in reasons.items() if k not in ("CLOCK_SKEW", "NAT_POOL_MISMATCH")}
+    # The harness's drain markers carry a fixed old date and are not firewall lines, so each one is either parsed
+    # or quarantined (as late, or for its format). Exact checks are made only where the outcome is certain; the
+    # rest is covered by the accounting: every archive line has exactly one output.
+    skew_ok = reasons.get("CLOCK_SKEW", 0) - counts["skew"] in range(0, nudged + 1)
+    storm_ok = reasons.get("NAT_POOL_MISMATCH", 0) == counts["storm"]
+    parsed_ok = report["parsed"] - good in range(0, nudged + 1)
+    bad_input = counts["garbage"] + counts["binary"] + counts["oversized"]
+    rejected_ok = set(other) <= QUARANTINE_ONLY and sum(other.values()) >= bad_input
+    # rsyslog's own handling of the oversized lines shows in archive_lines (from summary) against sent.
+    # The alert for the storm, by email to the local catcher, names the router's device.
+    mail = p.wait_mail(lambda m: "NatPoolMismatch" in m["subject"] and "RESOLVED" not in m["subject"], timeout=90)
+    alerted = bool(mail) and "dev-e2e-r2" in mail[0]["body"]
+    # No partial segment is searchable: every catalogued file is complete and matches its checksum.
+    code, text = e.execute(p.collector, ["/isp/isp-catalog", "reconcile", "--config", CONFIG, "--verify-checksums"],
+                           check=False)
+    catalog_clean = code == 0
+    # The range is checked once the store holds every quarantined record, so the stored path is the one tested.
+    stored = p.wait_stored(report["quarantined"], timeout=90)
+    files = archive_files(p)
+    _, ranged = reconcile_range(p, minute_of_file(files[0]), minute_of_file(files[-1], 1))
+    good_all = clean(report, verify) and skew_ok and storm_ok and rejected_ok and parsed_ok and alerted \
+        and catalog_clean and stored and range_ok(ranged, quarantined=report["quarantined"], still_queued=0)
+    return e.result("hostile input", good_all, sent=sent["lines"], **counts, drain_markers=nudged,
+                    skew_ok=skew_ok, storm_ok=storm_ok, rejected_ok=rejected_ok,
+                    parsed_ok=parsed_ok, nat_alert_mailed=alerted, catalog_check_exit=code, all_stored=stored,
+                    range={k: ranged.get(k) for k in RANGE_KEYS} | {"long_lines": ranged.get("long_lines"),
+                                                                     "outputs_without_reference":
+                                                                         ranged.get("outputs_without_reference")},
+                    **summary(report, verify))
+
+
 def scenario_identical(workspace, lines):
     """The same file twice: identical lines have different ids, so all of them stay."""
     p = Pipeline(workspace)
@@ -1511,6 +1615,7 @@ def main():
         "quarantine-store": lambda w: scenario_quarantine_store(w, lines),
         "quarantine-replay": lambda w: scenario_quarantine_replay(w, lines),
         "range": lambda w: scenario_range(w, lines),
+        "hostile-input": lambda w: scenario_hostile(w, lines),
         "identical": lambda w: scenario_identical(w, lines),
         "repeated-ids": lambda w: scenario_repeated_ids(w, lines),
         "overlap": lambda w: scenario_overlap(w, lines),

@@ -214,6 +214,10 @@ and compares the exact bytes with `raw_message`. It reads the archive only and p
 | `with_multiple_outputs` or `parsed_in_multiple_rows` above 0 | A copy got through | Keep the evidence and raise it as an incident |
 | Quarantine store crash | The next start moves its unregistered files to `/data/quarantine/.superseded/<run>/` and reads their records again | Nothing. Review `.superseded/` and remove it only by an owner decision |
 | Quarantine store down | `quarantine.events` keeps the records for 168 hours. The `QuarantineStoreDown` alert fires after 5 minutes | Start it before the 168 hours run out. If its offset has expired, it stops and reports. It never skips |
+| Quarantine store's session failures keep rising, and its lag grows | The catalog refuses a record, so the store retries that batch and never skips it (ADR 0023, note from 1.11a1). Migration 11 fixed the known case, reasons with digits such as `INVALID_UTF8` | Read the store's log for the database error, and fix it before the 168-hour retention runs out |
+| A router sends garbage, binary bytes or a clock jump | Each line is kept and quarantined with its reason, such as `UNSUPPORTED_FORMAT`, `INVALID_UTF8` or `CLOCK_SKEW` in enforce mode. Nothing is dropped (tested by the `hostile-input` scenario) | Review `isp-catalog quarantine-list` by device. Replay after a fix |
+| A line above rsyslog's `maxMessageSize` (8 KiB) | rsyslog splits it into several messages. Each piece is archived, forwarded and quarantined (`MESSAGE_TOO_LARGE`, `TRUNCATED_MESSAGE`, `MISSING_SYSLOG_HEADER`). The whole line survives only as those pieces in the archive | Nothing is lost. Raise `maxMessageSize` only by an owner decision |
+| NAT addresses outside a router's pool (a storm) | Enforce mode quarantines each as `NAT_POOL_MISMATCH`; monitor mode flags them. The `NatPoolMismatch` alert names the device | Check the router's NAT pools in the inventory (D-30) |
 
 ## 8. Roll back
 

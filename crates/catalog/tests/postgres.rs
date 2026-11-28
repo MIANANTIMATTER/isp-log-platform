@@ -231,7 +231,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 10));
+    assert_eq!((again.applied, again.version), (0, 11));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -274,7 +274,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (10, 10));
+    assert_eq!((report.applied, report.version), (11, 11));
 }
 
 #[test]
@@ -467,6 +467,31 @@ fn quarantined(
         partition: 0,
         offset: i64::try_from(n).expect("small"),
     }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn every_quarantine_reason_can_be_stored() {
+    // Step 1.11a1: migration 8 refused reason names with digits (INVALID_UTF8), which stopped the store.
+    use common::canonical::v1::QuarantineReason;
+    use segment_writer::quarantine::write_file;
+    let db = TestDb::new("reasons");
+    let root = db.dir.join("quarantine");
+    let records: Vec<_> = (1..)
+        .map_while(|v| QuarantineReason::try_from(v).ok())
+        .zip(100u64..)
+        .map(|(reason, n)| quarantined(n, reason))
+        .collect();
+    assert!(records.len() >= 21, "{}", records.len());
+    let file = write_file(&root, "2027/01/16", "qs0-1-0", "qs0", &records).expect("write");
+    let mut writer = db.login("catalog_writer");
+    let mut tx = writer.transaction().expect("begin");
+    catalog::quarantine::register(&mut tx, &file, "qs0").expect("every reason registers");
+    tx.commit().expect("commit");
+    assert_eq!(
+        db.count("SELECT count(DISTINCT reason) FROM isp_catalog.quarantined_records"),
+        records.len() as i64
+    );
 }
 
 #[test]
@@ -1157,7 +1182,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=10 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=11 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

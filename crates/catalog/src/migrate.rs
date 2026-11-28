@@ -61,6 +61,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "segment_receive_bounds",
         sql: include_str!("../../../migrations/0010_segment_receive_bounds.sql"),
     },
+    Migration {
+        version: 11,
+        name: "quarantine_reason_digits",
+        sql: include_str!("../../../migrations/0011_quarantine_reason_digits.sql"),
+    },
 ];
 
 const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);

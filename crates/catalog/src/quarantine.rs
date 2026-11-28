@@ -615,3 +615,40 @@ pub fn root_from_config(config: &std::path::Path) -> Result<std::path::PathBuf, 
         .map_err(|e| CatalogError::Config(format!("invalid {}: {e}", config.display())))?;
     Ok(doc.storage.quarantine_root)
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+
+    #[test]
+    fn every_reason_name_fits_the_catalog_pattern() {
+        // Step 1.11a1: a name the catalog refuses would stop the store, so every reason must fit
+        // ^[A-Z][A-Z0-9_]{1,62}$ (migration 11).
+        let migration = include_str!("../../../migrations/0011_quarantine_reason_digits.sql");
+        assert!(migration.contains("'^[A-Z][A-Z0-9_]{1,62}$'"));
+        let fits = |name: &str| {
+            let bytes = name.as_bytes();
+            (2..=63).contains(&bytes.len())
+                && bytes[0].is_ascii_uppercase()
+                && bytes[1..]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        };
+        let mut seen = 0;
+        for value in 1.. {
+            let Ok(reason) = common::canonical::v1::QuarantineReason::try_from(value) else {
+                break;
+            };
+            let name = reason
+                .as_str_name()
+                .trim_start_matches("QUARANTINE_REASON_");
+            assert!(
+                fits(name),
+                "{name} does not fit the catalog's reason pattern"
+            );
+            seen += 1;
+        }
+        assert!(seen >= 21, "{seen}");
+        assert!(fits("INVALID_UTF8"));
+    }
+}

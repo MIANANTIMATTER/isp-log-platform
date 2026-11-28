@@ -137,6 +137,23 @@ id, so it would see two outputs for one line.
    - In reconciliation they are counted as `replayed`, and an original whose replay is in Kafka no longer counts
      as quarantined. `archive lines = parsed + quarantined − replayed + discards + queued` keeps 0 unexplained.
 
+## Note from Step 1.11a1 (2026-11-28): reason names with digits, migration 11
+
+- **Found by** the e2e scenario `hostile-input`: binary lines from a known router are quarantined as
+  `INVALID_UTF8`. Migration 8 limited `quarantined_records.reason` to `^[A-Z][A-Z_]{1,62}$`, without digits.
+  The store's transaction failed on the first such record and it retried the same batch forever. Every
+  quarantine record after it waited in Kafka. Nothing was lost while the topic kept them, but after the
+  168-hour retention it would have been.
+- **Fix:** migration 11 changes the check to `^[A-Z][A-Z0-9_]{1,62}$`. It only widens a check: no data
+  changes, and no row that passed before fails now.
+- **Tests:** a unit test checks that every `QuarantineReason` name fits the catalog's pattern, so a future
+  reason cannot stop the store again. A catalog integration test stores one record of every reason.
+- **Still true:** a record the catalog refuses for any other reason holds the store at that batch. It never
+  skips a record. It is visible: `isp_quarantine_store_session_failures_total` rises and the store's consumer
+  lag grows, which the monitor's lag check alerts on. The store leaves `/ready` after each failed session but
+  starts the next one at once, so `quarantine_store_down` (300 seconds not ready) may not fire; an alert on
+  repeated session failures is a candidate for later.
+
 ## Options considered
 
 | Option | Result |
