@@ -1,0 +1,36 @@
+# Defaults for every target (DEPLOYMENT_AUTOMATION_SPEC, Step 1.12c). A target's own values go in its
+# inventory, which is git-ignored because it holds real addresses: inventories/<target>/hosts.yml.
+
+# Where deploy.sh unpacks the release bundle on the server.
+isp_bundle: /var/tmp/isp-deploy
+isp_prefix: /opt/isp-log-platform
+isp_config_dir: /etc/isp-log-platform
+
+# The rsyslog archive. The real path is set in the target's inventory; it never appears in the repository.
+isp_archive_root: /srv/log-archive
+# The newest archive file must be younger than this (rsyslog is writing).
+isp_archive_max_age_minutes: 2
+
+# Mounts the platform needs, each a real mount point, none on the archive's filesystem, with this much free space.
+isp_required_mounts:
+  /var/lib/kafka: 20
+  /var/lib/pgsql: 10
+  /data/parquet: 50
+  /data/quarantine: 5
+# Minimums for the host. The pilot overrides them; production is about 128 GB RAM (D-18).
+isp_min_cpus: 4
+isp_min_ram_mb: 7000
+
+# Ports that must be free on a first install. On an upgrade they may already be held by the platform's own
+# services, which is fine.
+isp_required_free_ports: [5514, 9092, 9093, 5432, 8080, 443, 9598, 9599, 9610, 9611, 9612, 9613, 9620, 9630]
+isp_own_listeners: [isp-forward, isp-ingest-work, isp-segment-wri, isp-monitor, postgres, java]
+
+# Set by deploy.sh.
+isp_version: "0.0.0"
+isp_target: pilot
+isp_dry_run: false
+
+# Backups and reports.
+isp_backup_root: /var/backups/isp-log
+isp_report_dir: /var/log/isp-log

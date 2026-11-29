@@ -268,7 +268,7 @@ with its own role:
 # As the migration role, after `isp-catalog migrate` (schema version 4):
 psql -d isp_log_catalog -c "CREATE ROLE isp_log_monitor LOGIN PASSWORD '<from the secret file>';
                             GRANT monitor_writer TO isp_log_monitor;"
-install -m 0600 -o isp-monitor /dev/stdin /etc/isp-log/secrets/monitor-password   # never in git
+install -m 0600 -o isp-monitor /dev/stdin /etc/isp-log-platform/secrets/monitor-password   # never in git
 ```
 
 Then set `monitor.history` in `platform.yaml`. The host, port and database come from `catalog:`, which must be

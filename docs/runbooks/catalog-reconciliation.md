@@ -20,8 +20,8 @@ Put that password in a file readable only by the admin, then apply the schema. T
 must have no access for "other" users.
 
 ```bash
-isp-catalog migrate --config /etc/isp-log/platform.yaml \
-  --user isp_log_migrator --password-file /etc/isp-log/secrets/migrator-password
+isp-catalog migrate --config /etc/isp-log-platform/platform.yaml \
+  --user isp_log_migrator --password-file /etc/isp-log-platform/secrets/migrator-password
 ```
 
 The migration creates the group roles. Now create the login the platform uses:
@@ -35,8 +35,8 @@ GRANT catalog_writer TO isp_log_writer;
 Store that password at the `catalog.password_file` path in `platform.yaml`, then add the tenant:
 
 ```bash
-isp-catalog add-tenant --config /etc/isp-log/platform.yaml --tenant <tenant-id> \
-  --user isp_log_migrator --password-file /etc/isp-log/secrets/migrator-password
+isp-catalog add-tenant --config /etc/isp-log-platform/platform.yaml --tenant <tenant-id> \
+  --user isp_log_migrator --password-file /etc/isp-log-platform/secrets/migrator-password
 ```
 
 ## 2. Reconcile at startup
@@ -44,7 +44,7 @@ isp-catalog add-tenant --config /etc/isp-log/platform.yaml --tenant <tenant-id> 
 Run this **before starting the writers**.
 
 ```bash
-isp-catalog reconcile --config /etc/isp-log/platform.yaml
+isp-catalog reconcile --config /etc/isp-log-platform/platform.yaml
 ```
 
 | Exit code | Meaning |
@@ -77,7 +77,7 @@ isp-catalog reconcile --config /etc/isp-log/platform.yaml
 **Check that the data volume is mounted first** (`findmnt <data-root>`), then:
 
 ```bash
-isp-catalog reconcile --config /etc/isp-log/platform.yaml --apply
+isp-catalog reconcile --config /etc/isp-log-platform/platform.yaml --apply
 ```
 
 - If the catalog has segments but the data root has none, it refuses and changes nothing.
@@ -90,7 +90,7 @@ A normal run compares file presence, size and manifest. To re-hash every file, f
 disk fault or a restore:
 
 ```bash
-nice -n 19 ionice -c 3 isp-catalog reconcile --config /etc/isp-log/platform.yaml --verify-checksums
+nice -n 19 ionice -c 3 isp-catalog reconcile --config /etc/isp-log-platform/platform.yaml --verify-checksums
 ```
 
 This reads all segment data, so run it at a quiet time.

@@ -1,0 +1,12 @@
+# Copy to hosts.yml (git-ignored) and fill in the production server. Real addresses and paths never enter the
+# repository. Production deploys only a version that passed on the pilot (DEPLOYMENT_AUTOMATION_SPEC section 5).
+all:
+  hosts:
+    production:
+      ansible_host: 192.0.2.60            # documentation address here
+      ansible_user: deploy                 # an account with sudo
+      # Host variables, so that they win over the playbook's defaults in group_vars/all.yml.
+      isp_target: production
+      isp_archive_root: /srv/log-archive   # set the real archive root in hosts.yml, never here
+      isp_min_cpus: 16                       # to be confirmed with the server's specification (D-18)
+      isp_min_ram_mb: 120000                 # about 128 GB

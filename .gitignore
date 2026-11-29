@@ -59,3 +59,8 @@ anon-overrides.json
 isp-samples/
 samples-raw/
 **/anonymized/mapping.json
+
+# --- Deployment (DEPLOYMENT_AUTOMATION_SPEC section 4) ---
+# Real inventories hold real addresses: only *.example.yml is committed.
+deploy/ansible/inventories/*/hosts.yml
+deploy/ansible/inventories/*/host_vars/

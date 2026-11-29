@@ -1,0 +1,28 @@
+ISP log platform deployment report
+Target:   {{ isp_target }}
+Version:  {{ isp_version }}
+Time:     {{ ansible_date_time.iso8601 }}
+Host:     {{ ansible_hostname }} (Rocky Linux {{ ansible_distribution_version }}, {{ ansible_processor_vcpus }} CPUs, {{ ansible_memtotal_mb }} MB)
+
+Installed packages
+{% for line in isp_report_packages.stdout_lines | default([]) %}
+  {{ line }}
+{% else %}
+  none yet
+{% endfor %}
+
+Services
+{% for line in isp_report_services.stdout_lines | default([]) %}
+  {{ line }}
+{% endfor %}
+
+Disks
+{% for line in isp_report_disks.stdout_lines | default([]) %}
+  {{ line }}
+{% endfor %}
+
+Backup:   {{ isp_backup_dir | default('none') }}
+Logs:     journalctl -u 'isp-*'; this report: {{ isp_report_dir }}
+Routers:  the per-router table (last seen, lines per minute, parsed and quarantined) comes once the services run
+          (Stage 5, Step 1.12c3).
+rsyslog:  not touched. Connecting the NAT logs is Stage 6 (--connect-logs), a separate confirmed step.

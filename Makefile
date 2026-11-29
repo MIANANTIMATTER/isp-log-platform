@@ -47,7 +47,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline rpm test-rpm
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -126,6 +126,9 @@ rpm: ## Build the platform's RPMs into target/rpm from the static binaries (Step
 
 test-rpm: ## Build the RPMs, then install and remove them in a fresh Rocky 9 container (Step 1.12b)
 	@python3 scripts/e2e_rpm.py --bin-dir $(E2E_BIN_DIR)
+
+test-deploy: ## deploy.sh stages 0, 1 and 7 on fresh Rocky 9 containers, preflight blocking each bad host (Step 1.12c)
+	@python3 scripts/e2e_deploy.py --bin-dir $(E2E_BIN_DIR)
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)

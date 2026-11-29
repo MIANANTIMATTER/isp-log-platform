@@ -1,0 +1,46 @@
+---
+# Stage 1: backup (DEPLOYMENT_AUTOMATION_SPEC section 3). Every run makes a new, root-only directory and never
+# deletes an older one.
+
+- name: Backup directory for this run
+  ansible.builtin.set_fact:
+    isp_backup_dir: "{{ isp_backup_root }}/{{ ansible_date_time.iso8601_basic_short }}"
+
+- name: Create it, private to root
+  ansible.builtin.file:
+    path: "{{ isp_backup_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Copy the rsyslog configuration and the platform's configuration
+  ansible.builtin.shell: |
+    set -eu
+    cd {{ isp_backup_dir | quote }}
+    for source in /etc/rsyslog.conf /etc/rsyslog.d {{ isp_config_dir | quote }}; do
+      if [ -e "$source" ]; then cp -a --parents "$source" .; echo "copied $source"; fi
+    done
+  register: isp_backup_copy
+  changed_when: isp_backup_copy.stdout | length > 0
+
+- name: Is there a catalog to dump (an upgrade)?
+  ansible.builtin.shell: |
+    command -v pg_dump >/dev/null && runuser -u postgres -- psql -Atqc "SELECT 1 FROM pg_database WHERE datname = 'isp_log_catalog'" 2>/dev/null | grep -qx 1
+  register: isp_catalog_present
+  changed_when: false
+  failed_when: false
+
+- name: Dump the catalog before anything changes
+  ansible.builtin.shell: |
+    set -eu
+    runuser -u postgres -- pg_dump -Fc isp_log_catalog > {{ isp_backup_dir | quote }}/isp_log_catalog.dump
+    chmod 0600 {{ isp_backup_dir | quote }}/isp_log_catalog.dump
+  when: isp_catalog_present.rc == 0
+  changed_when: true
+
+- name: What was backed up
+  ansible.builtin.debug:
+    msg:
+      - "Backup in {{ isp_backup_dir }}: {{ isp_backup_copy.stdout_lines }}"
+      - "Catalog dump: {{ 'yes' if isp_catalog_present.rc == 0 else 'no catalog yet (first install)' }}"

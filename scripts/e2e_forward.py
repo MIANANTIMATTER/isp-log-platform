@@ -46,8 +46,11 @@ PACKAGES = [
     # Step 1.12b: the RPMs are built and installed in this image.
     "rpm-build-4.16.1.3-43.el9_9",
     "systemd-rpm-macros-252-79.el9_9.1.rocky.0.1",
+    # Step 1.12c: deploy.sh runs the playbook on the server with Rocky's own ansible-core (owner, 29 Nov 2026).
+    "ansible-core-2.14.18-5.el9",
+    "chrony-4.8-1.el9",
 ]
-IMAGE = "isp-e2e-forward:1.12b"
+IMAGE = "isp-e2e-forward:1.12c1"
 LABEL = "isp-e2e-forward"
 RUN_LABEL = "isp-e2e-run"
 # Containers are named and removed per run, so a run never touches what an earlier run left behind.

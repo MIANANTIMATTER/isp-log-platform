@@ -1,0 +1,46 @@
+---
+# Stage 7: verify and report (DEPLOYMENT_AUTOMATION_SPEC section 3). Read-only, except the report file itself.
+# Counts and states only, never log content.
+
+- name: Installed platform packages
+  ansible.builtin.shell: rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 'isp-*' | sort
+  register: isp_report_packages
+  changed_when: false
+  failed_when: false
+
+- name: Service states
+  ansible.builtin.shell: |
+    for unit in isp-forward isp-ingest-worker isp-quarantine-store isp-monitor; do
+      printf '%s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null || true)"
+    done
+    systemctl list-units --plain --no-legend 'isp-segment-writer@*' 2>/dev/null | awk '{print $1, $3}'
+  register: isp_report_services
+  changed_when: false
+  failed_when: false
+
+- name: Disk use of the platform's mounts
+  ansible.builtin.shell: df -h --output=target,size,used,avail,pcent {{ isp_required_mounts.keys() | map('quote') | join(' ') }}
+  register: isp_report_disks
+  changed_when: false
+  failed_when: false
+
+- name: Report directory
+  ansible.builtin.file:
+    path: "{{ isp_report_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Write the report
+  ansible.builtin.template:
+    src: report.txt.j2
+    dest: "{{ isp_report_dir }}/deploy-{{ ansible_date_time.iso8601_basic_short }}.txt"
+    owner: root
+    group: root
+    mode: "0640"
+  register: isp_report_file
+
+- name: Where the report is
+  ansible.builtin.debug:
+    msg: "Report: {{ isp_report_file.dest }}"

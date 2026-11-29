@@ -1457,7 +1457,7 @@ fn the_cli_loads_an_inventory_and_refuses_a_bad_one() {
         )
         .replacen("user: isp_log_writer", &format!("user: {ADMIN}"), 1)
         .replacen(
-            "/etc/isp-log/secrets/catalog-password",
+            "/etc/isp-log-platform/secrets/catalog-password",
             db.password_file.to_str().expect("utf8"),
             1,
         );

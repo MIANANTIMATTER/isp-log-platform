@@ -1,0 +1,11 @@
+# Copy to hosts.yml (git-ignored) and fill in the pilot VM. Real addresses and paths never enter the repository.
+all:
+  hosts:
+    pilot:
+      ansible_host: 192.0.2.50            # documentation address here
+      ansible_user: deploy                 # an account with sudo
+      # Host variables, so that they win over the playbook's defaults in group_vars/all.yml.
+      isp_target: pilot
+      isp_archive_root: /srv/log-archive   # set the real archive root in hosts.yml, never here
+      isp_min_cpus: 4
+      isp_min_ram_mb: 7000

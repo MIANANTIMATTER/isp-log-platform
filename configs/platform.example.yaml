@@ -75,7 +75,7 @@ monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alert
     start_notify: [noc]            # told at every start, so a crash or watchdog restart is noticed
   history:                         # alert history in the catalog database (migration 4)
     user: isp_log_monitor          # login role, member of monitor_writer
-    password_file: /etc/isp-log/secrets/monitor-password   # file contents never in git
+    password_file: /etc/isp-log-platform/secrets/monitor-password   # file contents never in git
     sample_keep_hours: 48          # raw samples, removed in bounded batches after each poll
     max_sample_series: 5000        # series sampled per poll; the rest are counted as skipped
     summary_keep_days: 30          # one-minute summaries (min, max, last, count)
@@ -165,6 +165,6 @@ catalog:                           # ADR 0006: metadata only
   port: 5432
   database: isp_log_catalog
   user: isp_log_writer            # login role, member of catalog_writer (ADR 0017)
-  password_file: /etc/isp-log/secrets/catalog-password   # file contents never in git
+  password_file: /etc/isp-log-platform/secrets/catalog-password   # file contents never in git
   sslmode: disable                 # allowed on loopback only; otherwise verify-full/verify-ca
   max_connections: 16

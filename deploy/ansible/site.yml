@@ -1,0 +1,18 @@
+---
+# The ISP log platform on one Rocky Linux 9 server (DEPLOYMENT_AUTOMATION_SPEC). deploy.sh runs this on the server
+# itself, with Rocky's own ansible-core and built-in modules only (owner's choice, 29 Nov 2026).
+#
+# Stages: 0 preflight, 1 backup, then 2 to 5 (Steps 1.12c2 and 1.12c3), and 7 report. Stage 6, connecting the NAT
+# logs, is separate (Step 1.12d). Any failure stops the run. --dry-run stops after the preflight's plan.
+
+- name: ISP log platform
+  hosts: all
+  become: true
+  gather_facts: true
+  roles:
+    - role: preflight
+      tags: [preflight, stage0]
+    - role: backup
+      tags: [backup, stage1]
+    - role: report
+      tags: [report, stage7]

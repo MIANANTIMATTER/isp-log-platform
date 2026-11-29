@@ -5,7 +5,7 @@
 #   useradd --system --no-create-home --shell /sbin/nologin isp-monitor
 #   groupadd --system isp-monitor-ops            # NOC operators who may acknowledge and silence;
 #                                                 # the unit's Group= gives the control socket this group
-#   install -m 0600 -o isp-monitor /dev/stdin /etc/isp-log/secrets/monitor-password   # never in git
+#   install -m 0600 -o isp-monitor /dev/stdin /etc/isp-log-platform/secrets/monitor-password   # never in git
 [Unit]
 Description=ISP log platform monitor (isp-monitor)
 Documentation=file:/opt/isp-log-platform/docs/runbooks/metrics.md

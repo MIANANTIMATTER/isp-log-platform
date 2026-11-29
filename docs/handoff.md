@@ -3,7 +3,7 @@
 **State on 2026-11-29.** Steps 1.9 to 1.11 are finished, with CI green on b80c375. Step 1.12 (Rocky 9 pilot
 packaging) has five parts; 1.12a is split into 1.12a1 and 1.12a2. **1.12a1 is done:** systemd priority, caps and
 hardening (ADR 0025), checked in the Rocky 9 test image. **1.12a2 is done:** SELinux module and scripts, and the
-internal-port check (ADR 0025 addendum). **1.12b is done:** RPMs (ADR 0026). Parts are pushed with `[skip ci]`; the last part,
+internal-port check (ADR 0025 addendum). **1.12b is done:** RPMs (ADR 0026). **1.12c1 is done:** `deploy.sh`, preflight, backup and report (ADR 0027). Parts are pushed with `[skip ci]`; the last part,
 1.12e, runs CI and the full-size suite once (working rules 3 and 5). The Phase 1 acceptance table is
 [`docs/acceptance/phase1.md`](acceptance/phase1.md).
 
@@ -54,7 +54,7 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.12c
+## Next: Step 1.12c2
 
 - **1.12a1 ✅** every unit: `CPUWeight`/`IOWeight` 50, `Nice=5`, `OOMScoreAdjust=300` (rsyslog keeps the defaults,
   so it wins), `MemoryHigh` below `MemoryMax`, `CPUQuota` caps (placeholders until the cores are known, D-18;
@@ -77,9 +77,17 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
   verify, config dirs `0750 root:isp-platform`, **nothing enabled** (a shipped preset; `%systemd_post` alone
   enabled four services in the test container), uninstall leaves no package file and keeps configs, secrets,
   data, logs and accounts.
-- **1.12c** Ansible roles and `deploy.sh` stages 0 to 5 and 7 (`docs/spec/DEPLOYMENT_AUTOMATION_SPEC.md`):
-  preflight, backup, pinned dependencies (including `policycoreutils-python-utils`), configure, start in order,
-  health and self-test, report; `--dry-run`, idempotent. CPU caps as drop-ins once the cores are known (D-18).
+- **1.12c1 ✅** `deploy/deploy.sh` (builds the bundle, copies it over SSH, runs it on the server with Rocky's own
+  `ansible-core`; the owner chose this on 29 Nov) and `deploy/ansible/` (roles preflight, backup, report).
+  `make test-deploy`: 9 of 9 cases; preflight blocks SELinux permissive, a missing mount, a port in use, data on
+  the archive's filesystem, a bad config, a bad checksum and a stale archive, and lists every problem in one run.
+  The example config's secret files moved to `/etc/isp-log-platform/secrets/` to match the RPMs and SELinux.
+- **1.12c2** Stage 2 (pinned dependencies: Java 21, chrony, `policycoreutils-python-utils`, PostgreSQL 18 from
+  PGDG, Kafka 4.3.2 checksum-verified, our RPMs) and Stage 3 (SELinux, firewalld, unit drop-ins with CPU caps from
+  the cores, Kafka KRaft and topics, PostgreSQL roles, migrations and inventory, configs). **Open owner question:**
+  may the 1.12c2 and 1.12c3 test containers have internet access to fetch PGDG and the Kafka tarball?
+- **1.12c3** Stage 4 (start in order, each healthy before the next) and Stage 5 (smoke test); then a re-run that
+  changes nothing.
 
 Done in 1.11 (`docs/failure-coverage.md`, `docs/acceptance/phase1.md`):
 - **1.11a1** `hostile-input`: clock-skew burst, NAT-pool storm and its alert, garbage, binary and oversized lines;

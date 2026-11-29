@@ -297,6 +297,8 @@ These versions are installed only inside throwaway test images, never on the hos
 | policycoreutils-python-utils | 3.6-9.el9 | `semanage` for the port label and file contexts (Step 1.12a2); also needed on the server |
 | rpm-build | 4.16.1.3-43.el9_9 | Builds the platform's RPMs (Step 1.12b), in the test image only |
 | systemd-rpm-macros | 252-79.el9_9.1.rocky.0.1 | The RPMs' systemd scriptlets (Step 1.12b) |
+| ansible-core | 2.14.18-5.el9 | Runs the deploy playbook on the server itself (Step 1.12c; owner's choice, 29 Nov 2026). Built-in modules only |
+| chrony | 4.8-1.el9 | Time sync, checked by preflight (Step 1.12c) |
 | rsyslog-kafka, rsyslog-relp | 8.2604.0-4.el9_9.1 | ADR 0020 comparison only |
 | librdkafka, librelp | 1.6.1-102.el9, 1.10.0-7.el9 | ADR 0020 comparison only |
 | Vector | `timberio/vector@sha256:f6c23b5a7e16fb2838d33619ef7acf4bad2289a7cf22bc90efc2371f520c4ea2` (0.61.0-debian) | ADR 0020 comparison only |
@@ -309,6 +311,15 @@ make rpm            # six RPMs into target/rpm (git-ignored), built in the Rocky
 make test-rpm       # also installs and removes them in a fresh Rocky 9 container, and checks both are clean
 # With the Docker-built binaries: E2E_BIN_DIR=target/docker-musl/x86_64-unknown-linux-musl/release
 ```
+
+## Deployment (Step 1.12c, ADR 0027)
+
+```bash
+make rpm && make test-deploy      # deploy.sh on fresh Rocky 9 containers: preflight, dry run, backup, report
+deploy/deploy.sh --target pilot --version 0.1.0 --dry-run    # against the pilot (inventories/pilot/hosts.yml)
+```
+
+The playbook runs on the server with Rocky's own `ansible-core`; nothing is installed on the dev machine.
 
 ## Pipeline end-to-end test (ADR 0021)
 
