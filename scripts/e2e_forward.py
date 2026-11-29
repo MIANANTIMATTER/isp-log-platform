@@ -43,8 +43,11 @@ PACKAGES = [
     "systemd-252-79.el9_9.1.rocky.0.1",
     "selinux-policy-targeted-38.1.86-1.el9",
     "policycoreutils-python-utils-3.6-9.el9",   # semanage, for the port label and the file contexts
+    # Step 1.12b: the RPMs are built and installed in this image.
+    "rpm-build-4.16.1.3-43.el9_9",
+    "systemd-rpm-macros-252-79.el9_9.1.rocky.0.1",
 ]
-IMAGE = "isp-e2e-forward:1.12a2"
+IMAGE = "isp-e2e-forward:1.12b"
 LABEL = "isp-e2e-forward"
 RUN_LABEL = "isp-e2e-run"
 # Containers are named and removed per run, so a run never touches what an earlier run left behind.

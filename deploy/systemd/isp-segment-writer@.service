@@ -1,5 +1,5 @@
 # One segment writer shard (ADR 0021); the instance name is the shard number, e.g.
-# isp-segment-writer@0. NOT installed by anything in this repository. See docs/runbooks/ingest-pipeline.md.
+# isp-segment-writer@0. Installed by its RPM (Step 1.12b), never enabled or started by it. See docs/runbooks/ingest-pipeline.md.
 [Unit]
 Description=ISP log platform segment writer, shard %i
 Documentation=file:/opt/isp-log-platform/docs/runbooks/ingest-pipeline.md

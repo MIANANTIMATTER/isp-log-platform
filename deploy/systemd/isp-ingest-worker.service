@@ -1,4 +1,4 @@
-# The ingest worker (ADR 0021). NOT installed by anything in this repository.
+# The ingest worker (ADR 0021). Installed by its RPM (Step 1.12b), never enabled or started by it.
 # See docs/runbooks/ingest-pipeline.md.
 [Unit]
 Description=ISP log platform ingest worker

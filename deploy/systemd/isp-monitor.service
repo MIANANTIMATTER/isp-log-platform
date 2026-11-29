@@ -1,4 +1,4 @@
-# isp-monitor (ADR 0022). NOT installed by anything in this repository.
+# isp-monitor (ADR 0022). Installed by its RPM (Step 1.12b), never enabled or started by it.
 # See docs/runbooks/metrics.md section 3.
 #
 # Users and files, made once by the operator:

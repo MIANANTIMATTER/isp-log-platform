@@ -74,7 +74,8 @@ ALLOWED_NETS6 = [ipaddress.ip_network(n) for n in (
     "::1/128", "::/128",
 )]
 # Exact strings that look like IPv4 but are not host addresses.
-NOT_IPS = {"6.18.33.2", "100.0.0.0"}  # kernel version; 100/8 network constant in the anonymizer
+NOT_IPS = {"6.18.33.2", "100.0.0.0",  # kernel version; 100/8 network constant in the anonymizer
+           "4.16.1.3"}                # the pinned rpm-build version (Step 1.12b)
 PII_SCAN = [
     FX, ROOT / "configs", ROOT / "docs", ROOT / "README.md",
     ROOT / "crates", ROOT / "scripts", ROOT / "fuzz" / "fuzz_targets",

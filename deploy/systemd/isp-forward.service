@@ -1,4 +1,4 @@
-# The forward receiver (ADR 0020). NOT installed by anything in this repository.
+# The forward receiver (ADR 0020). Installed by its RPM (Step 1.12b), never enabled or started by it.
 # See docs/runbooks/rsyslog-forward.md.
 [Unit]
 Description=ISP log platform forward receiver

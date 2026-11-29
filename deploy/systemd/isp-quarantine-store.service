@@ -1,4 +1,4 @@
-# The durable quarantine store (ADR 0023). NOT installed by anything in this repository.
+# The durable quarantine store (ADR 0023). Installed by its RPM (Step 1.12b), never enabled or started by it.
 # See docs/runbooks/ingest-pipeline.md.
 #
 # It runs as the segment writer's user, so quarantine files (mode 0600) and Parquet segments share an owner:

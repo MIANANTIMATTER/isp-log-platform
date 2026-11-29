@@ -3,7 +3,7 @@
 **State on 2026-11-29.** Steps 1.9 to 1.11 are finished, with CI green on b80c375. Step 1.12 (Rocky 9 pilot
 packaging) has five parts; 1.12a is split into 1.12a1 and 1.12a2. **1.12a1 is done:** systemd priority, caps and
 hardening (ADR 0025), checked in the Rocky 9 test image. **1.12a2 is done:** SELinux module and scripts, and the
-internal-port check (ADR 0025 addendum). Parts are pushed with `[skip ci]`; the last part,
+internal-port check (ADR 0025 addendum). **1.12b is done:** RPMs (ADR 0026). Parts are pushed with `[skip ci]`; the last part,
 1.12e, runs CI and the full-size suite once (working rules 3 and 5). The Phase 1 acceptance table is
 [`docs/acceptance/phase1.md`](acceptance/phase1.md).
 
@@ -54,7 +54,7 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.12b
+## Next: Step 1.12c
 
 - **1.12a1 ✅** every unit: `CPUWeight`/`IOWeight` 50, `Nice=5`, `OOMScoreAdjust=300` (rsyslog keeps the defaults,
   so it wins), `MemoryHigh` below `MemoryMax`, `CPUQuota` caps (placeholders until the cores are known, D-18;
@@ -71,8 +71,15 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
   every internal listener is on loopback; the test proves it finds both. The server also needs
   `policycoreutils-python-utils` (semanage): Ansible's dependency stage, 1.12c. Not yet on a running SELinux
   kernel: 1.12e.
-- **1.12b** RPMs for `isp-forward`, `isp-ingest-worker`, `isp-segment-writer` and the CLIs; install and uninstall
-  cleanly on a Rocky 9 container.
+- **1.12b ✅** `packaging/rpm/isp-log-platform.spec`: `isp-log-platform-common`, `isp-forward`, `isp-ingest-worker`,
+  `isp-segment-writer`, `isp-monitor`, `isp-log-platform-cli`, from the tested static binaries (no stripping).
+  `make test-rpm`: all install in a fresh Rocky 9 container, accounts in `isp-platform`, binaries answer, units
+  verify, config dirs `0750 root:isp-platform`, **nothing enabled** (a shipped preset; `%systemd_post` alone
+  enabled four services in the test container), uninstall leaves no package file and keeps configs, secrets,
+  data, logs and accounts.
+- **1.12c** Ansible roles and `deploy.sh` stages 0 to 5 and 7 (`docs/spec/DEPLOYMENT_AUTOMATION_SPEC.md`):
+  preflight, backup, pinned dependencies (including `policycoreutils-python-utils`), configure, start in order,
+  health and self-test, report; `--dry-run`, idempotent. CPU caps as drop-ins once the cores are known (D-18).
 
 Done in 1.11 (`docs/failure-coverage.md`, `docs/acceptance/phase1.md`):
 - **1.11a1** `hostile-input`: clock-skew burst, NAT-pool storm and its alert, garbage, binary and oversized lines;
