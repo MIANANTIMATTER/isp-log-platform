@@ -1,9 +1,10 @@
-# Handoff: end of Phase 1, Step 1.11
+# Handoff: Phase 1, Step 1.12 in progress
 
-**State on 2026-11-29.** Steps 1.9 to 1.11 are finished. Step 1.11 was done in parts 1.11a1, 1.11a2 and 1.11b.
-The last commit of Step 1.11 runs CI, which must be green before the owner's "go" for Step 1.12 (working rule 5).
-**Next is Step 1.12** (Rocky 9 pilot packaging, 5 parts), whose last part, 1.12e, also runs the full-size suite
-once (working rule 3). The Phase 1 acceptance table is [`docs/acceptance/phase1.md`](acceptance/phase1.md).
+**State on 2026-11-29.** Steps 1.9 to 1.11 are finished, with CI green on b80c375. Step 1.12 (Rocky 9 pilot
+packaging) has five parts; 1.12a is split into 1.12a1 and 1.12a2. **1.12a1 is done:** systemd priority, caps and
+hardening (ADR 0025), checked in the Rocky 9 test image. Parts are pushed with `[skip ci]`; the last part,
+1.12e, runs CI and the full-size suite once (working rules 3 and 5). The Phase 1 acceptance table is
+[`docs/acceptance/phase1.md`](acceptance/phase1.md).
 
 **Tests per part (working rule 3, owner, 29 Nov 2026; also in `CLAUDE.md`).** A part that changes only tests,
 scripts or docs runs `make check` and only its new or changed scenarios; a part that changes product code runs
@@ -52,25 +53,25 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.12
+## Next: Step 1.12a2
 
-- **1.11a1 ✅** e2e scenario `hostile-input` in enforce mode: a clock-skew burst (CLOCK_SKEW), a NAT-pool storm
-  (NAT_POOL_MISMATCH, with the `NatPoolMismatch` email), garbage, binary and oversized lines from known routers.
-  Every line has one output, the range reconciles, nothing partial is searchable, raw retrieval is exact.
-  **Found and fixed:** migration 8 refused reason names with digits, so the first `INVALID_UTF8` record stopped
-  the quarantine store for good (migration 11, ADR 0023 note, unit and integration tests).
-- **1.11a2 ✅** `long-outage`: the receiver is unreachable for 2 minutes while lines keep arriving; rsyslog's
-  forward queue spills to disk (peak 36,736 lines) and replays: 50,000 of 50,000 exactly once, 0 discards,
-  `PipelineDown` emailed and resolved, the range reconciles. Spec §11.3 coverage: `docs/failure-coverage.md`;
-  every row is covered except Restore, which needs backups and an RPO and RTO agreed with the ISP (spec §11.4;
-  the archive's backup is D-08).
-- **1.11b ✅** end-to-end acceptance: e2e scenario `fixtures` (the 58 golden fixture lines through the whole
-  pipeline, one output per archive line, every row byte for byte); the real sample, 920,806 lines, in monitor
-  and enforce mode (0 unexplained, 20,000 of 20,000 sampled rows byte for byte); the Phase 1 acceptance table,
-  every row a pass with evidence, and the open items listed there (throughput, restore, full-size suite at
-  1.12e). Step 1.11 ended with the whole pipeline quick profile and the forward quick suite, once.
+- **1.12a1 ✅** every unit: `CPUWeight`/`IOWeight` 50, `Nice=5`, `OOMScoreAdjust=300` (rsyslog keeps the defaults,
+  so it wins), `MemoryHigh` below `MemoryMax`, `CPUQuota` caps (placeholders until the cores are known, D-18;
+  Ansible overrides them in 1.12c), `SystemCallFilter=@system-service`, `UMask=0077`, `ProtectProc=invisible`.
+  `systemd-analyze verify` is clean and the exposure score went from 3.1 to 1.4 on every unit; the forward
+  suite's `config` scenario fails above 2.0. Not run under systemd yet: proven in 1.12e (ADR 0025).
+  The deployment specs `SINGLE_SERVER_DEPLOYMENT.md`, `DEPLOYMENT_AUTOMATION_SPEC.md` and
+  `PRODUCTION_DEPLOYMENT_PLAN.md` are now in `docs/spec`, leak-scanned, with `<log-archive>`.
+- **1.12a2** SELinux module `isp_platform` (file contexts and types for binaries, config, secrets, data and logs;
+  the 5514 port type), install and remove scripts, checked against the targeted policy offline; a firewalld check
+  that no internal port is open and every internal listener is on loopback.
 
-Read Step 1.12 in `docs/spec/PHASE1_PROMPT.md` and state its scope, files, risks and acceptance tests first.
+Done in 1.11 (`docs/failure-coverage.md`, `docs/acceptance/phase1.md`):
+- **1.11a1** `hostile-input`: clock-skew burst, NAT-pool storm and its alert, garbage, binary and oversized lines;
+  found and fixed the quarantine store stopping on reasons with digits (migration 11).
+- **1.11a2** `long-outage`: replay from rsyslog's disk queue, 0 discards, `PipelineDown` fired and resolved.
+- **1.11b** `fixtures` end to end, and the real sample in both modes: 0 unexplained, 20,000 of 20,000 rows byte
+  for byte; the Phase 1 acceptance table.
 
 Done in 1.10e (ADR 0024):
 - **1.10e1** migration 10: each segment's receive-time bounds from the Parquet footer (NULL = always read), and

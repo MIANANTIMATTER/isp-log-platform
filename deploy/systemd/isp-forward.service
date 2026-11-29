@@ -17,6 +17,17 @@ RestartSec=2
 
 # Bounded resources.
 MemoryMax=2G
+# Reclaim starts below the hard cap, so the cap is rarely reached.
+MemoryHigh=1700M
+# Step 1.12a1, spec: rsyslog > ingestion > search. rsyslog keeps systemd's default weights (100) and wins under
+# contention; this service gets half, and under memory pressure the kernel ends it before rsyslog.
+CPUWeight=50
+IOWeight=50
+Nice=5
+OOMScoreAdjust=300
+# A cap, so it can never take the whole host. The server's core count is not confirmed yet (D-18): Ansible sets
+# the real value with a drop-in (Step 1.12c).
+CPUQuota=400%
 TasksMax=128
 LimitNOFILE=4096
 
@@ -40,6 +51,13 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# Step 1.12a1: only the system calls of an ordinary service, never privileged ones; new files are private to
+# the service account; other users' processes are invisible.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
+ProtectProc=invisible
 IPAddressDeny=any
 IPAddressAllow=localhost
 

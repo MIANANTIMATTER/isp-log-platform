@@ -292,6 +292,8 @@ These versions are installed only inside throwaway test images, never on the hos
 | procps-ng | 3.3.17-15.el9 | Process checks |
 | checkpolicy | 3.6-1.el9 | SELinux module build |
 | policycoreutils | 3.6-9.el9 | SELinux module build |
+| systemd | 252-79.el9_9.1.rocky.0.1 | `systemd-analyze verify` and `security --offline` of the units (Step 1.12a) |
+| selinux-policy-targeted | 38.1.86-1.el9 | SELinux module checked against the targeted policy (Step 1.12a) |
 | rsyslog-kafka, rsyslog-relp | 8.2604.0-4.el9_9.1 | ADR 0020 comparison only |
 | librdkafka, librelp | 1.6.1-102.el9, 1.10.0-7.el9 | ADR 0020 comparison only |
 | Vector | `timberio/vector@sha256:f6c23b5a7e16fb2838d33619ef7acf4bad2289a7cf22bc90efc2371f520c4ea2` (0.61.0-debian) | ADR 0020 comparison only |

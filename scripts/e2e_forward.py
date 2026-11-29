@@ -39,8 +39,11 @@ PACKAGES = [
     "procps-ng-3.3.17-15.el9",
     "checkpolicy-3.6-1.el9",
     "policycoreutils-3.6-9.el9",
+    # Step 1.12a: the units are checked with systemd-analyze, and the SELinux module against the targeted policy.
+    "systemd-252-79.el9_9.1.rocky.0.1",
+    "selinux-policy-targeted-38.1.86-1.el9",
 ]
-IMAGE = "isp-e2e-forward:1.8"
+IMAGE = "isp-e2e-forward:1.12"
 LABEL = "isp-e2e-forward"
 RUN_LABEL = "isp-e2e-run"
 # Containers are named and removed per run, so a run never touches what an earlier run left behind.
@@ -662,6 +665,28 @@ def lossless(stack, sent, report):
             and report["extra_lines"] == 0 and report["invalid_envelope"] == 0)
 
 
+# Step 1.12a1: every unit loads in systemd 252 with no warning, and stays hardened.
+MAX_EXPOSURE = 2.0
+
+
+def check_units(checker):
+    """systemd-analyze verify and security --offline, in the Rocky 9 image. The binaries are stand-ins, because
+    verify checks that each ExecStart path is executable."""
+    shell(checker, "mkdir -p /opt/isp-log-platform/bin && for b in isp-forward isp-ingest-worker isp-segment-writer "
+                   "isp-monitor; do printf '#!/bin/sh\\n' > /opt/isp-log-platform/bin/$b; chmod 755 /opt/isp-log-platform/bin/$b; "
+                   "done; cp /cfg/systemd/*.service /etc/systemd/system/ && cd /etc/systemd/system && "
+                   "cp isp-segment-writer@.service isp-segment-writer@0.service")
+    units = sorted(p.name.replace("@.service", "@0.service") for p in (ROOT / "deploy/systemd").glob("*.service"))
+    code, text = shell(checker, f"cd /etc/systemd/system && systemd-analyze verify {' '.join(units)} 2>&1", check=False)
+    exposure = {}
+    for unit in units:
+        _, out = shell(checker, f"systemd-analyze security --offline=yes /etc/systemd/system/{unit} 2>&1", check=False)
+        found = re.search(r"Overall exposure level for \S+: ([0-9.]+)", out)
+        exposure[unit] = float(found.group(1)) if found else None
+    hardened = all(score is not None and score <= MAX_EXPOSURE for score in exposure.values())
+    return {"systemd_units_verify": code == 0 and not text.strip(), "systemd_units_hardened": hardened}, exposure
+
+
 def scenario_config(workspace):
     """Every generated and deployable config is accepted by the pinned tools."""
     workspace.write_rsyslog(reduction=True)
@@ -678,6 +703,7 @@ def scenario_config(workspace):
     shutil.copytree(workspace.generated / "firewalld", workspace.cfg / "firewalld")
     shutil.copy(ROOT / "deploy/selinux/isp_forward.te", workspace.cfg / "isp_forward.te")
     shutil.copy(ROOT / "deploy/rsyslog/90-forward-isp-platform.conf", workspace.cfg / "production-forward.conf")
+    shutil.copytree(ROOT / "deploy/systemd", workspace.cfg / "systemd")
     for path in workspace.cfg.rglob("*"):
         os.chmod(path, 0o755 if path.is_dir() else 0o644)
     checker = create("isp-e2e-config", {
@@ -698,6 +724,8 @@ def scenario_config(workspace):
         checks["rsyslog_enforce_allowlist"] = shell(checker, "rsyslogd -N1 -f /tmp/enforce.conf", check=False)[0] == 0
         checks["nftables_rule"] = shell(checker, "nft -c -f /cfg/isp-forward-5514.nft", check=False)[0] == 0
         checks["preflight_script_syntax"] = shell(checker, "bash -n /cfg/preflight-forward.sh", check=False)[0] == 0
+        unit_checks, exposure = check_units(checker)
+        checks.update(unit_checks)
         checks["selinux_module"] = shell(
             checker, "cd /tmp && checkmodule -M -m -o isp_forward.mod /cfg/isp_forward.te && semodule_package -o isp_forward.pp -m isp_forward.mod",
             check=False)[0] == 0
@@ -722,7 +750,7 @@ chmod +x /tmp/shim/firewall-cmd; cp -r /cfg/firewalld /tmp/fw; chmod +x /tmp/fw/
     shutil.rmtree(workspace.cfg / "firewalld")
     os.unlink(workspace.cfg / "isp_forward.te")
     os.unlink(workspace.cfg / "production-forward.conf")
-    return result("config", all(checks.values()), **checks)
+    return result("config", all(checks.values()), **checks, unit_exposure=exposure)
 
 
 def scenario_exact(workspace, lines):
