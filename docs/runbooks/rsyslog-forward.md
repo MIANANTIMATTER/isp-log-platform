@@ -71,11 +71,9 @@ systemctl daemon-reload
 systemctl enable --now isp-forward
 systemctl status isp-forward --no-pager
 
-# SELinux: let rsyslog connect to the port.
-checkmodule -M -m -o isp_forward.mod deploy/selinux/isp_forward.te
-semodule_package -o isp_forward.pp -m isp_forward.mod
-semodule -i isp_forward.pp
-semanage port -a -t isp_forward_port_t -p tcp 5514
+# SELinux (enforcing, never disabled): rsyslog may connect to 5514, and the platform's files get their types
+# (Step 1.12a2, ADR 0025). Needs policycoreutils-python-utils for semanage. Try --dry-run first.
+bash deploy/selinux/install.sh
 
 # Firewall: only rsyslog's account may reach 5514. Rocky runs rsyslog as root (uid 0).
 nft -c -f deploy/firewall/isp-forward-5514.nft
@@ -173,8 +171,7 @@ rsyslogd -N1 && systemctl restart rsyslog
 systemctl disable --now isp-forward
 nft delete table inet isp_forward
 sed -i '\#/etc/nftables/isp-forward-5514.nft#d' /etc/sysconfig/nftables.conf
-semanage port -d -t isp_forward_port_t -p tcp 5514
-semodule -r isp_forward
+bash deploy/selinux/remove.sh
 ```
 
 Confirm the archive is still growing. The saved queue stays in `/var/lib/rsyslog/isp-forward` until you

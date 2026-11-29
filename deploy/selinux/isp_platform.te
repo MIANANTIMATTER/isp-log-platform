@@ -1,0 +1,23 @@
+# File types for the ISP log platform under SELinux enforcing (Step 1.12a2, ADR 0025). SELinux is never disabled.
+#
+# Applied by deploy/selinux/install.sh, removed by deploy/selinux/remove.sh. NOT applied by anything else.
+# The port rule for rsyslog stays in its own module, isp_forward.te.
+#
+# The services run from bin_t binaries started by systemd, so they run in the targeted policy's
+# unconfined_service_t domain, which may use these types. Their own types keep the data and the secrets away
+# from every confined domain (a web server, rsyslog, a compromised daemon): none of them is allowed to read them.
+
+module isp_platform 1.0;
+
+require {
+    attribute file_type;
+    attribute non_security_file_type;
+}
+
+# Parquet segments and the durable quarantine store: /data/parquet, /data/quarantine.
+type isp_data_t;
+typeattribute isp_data_t file_type, non_security_file_type;
+
+# Password files: /etc/isp-log-platform/secrets.
+type isp_secret_t;
+typeattribute isp_secret_t file_type, non_security_file_type;

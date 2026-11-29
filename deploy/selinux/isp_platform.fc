@@ -1,0 +1,6 @@
+/opt/isp-log-platform/bin(/.*)?		system_u:object_r:bin_t:s0
+/etc/isp-log-platform(/.*)?		system_u:object_r:etc_t:s0
+/etc/isp-log-platform/secrets(/.*)?	system_u:object_r:isp_secret_t:s0
+/data/parquet(/.*)?			system_u:object_r:isp_data_t:s0
+/data/quarantine(/.*)?			system_u:object_r:isp_data_t:s0
+/var/log/isp-forward(/.*)?		system_u:object_r:var_log_t:s0

@@ -42,8 +42,9 @@ PACKAGES = [
     # Step 1.12a: the units are checked with systemd-analyze, and the SELinux module against the targeted policy.
     "systemd-252-79.el9_9.1.rocky.0.1",
     "selinux-policy-targeted-38.1.86-1.el9",
+    "policycoreutils-python-utils-3.6-9.el9",   # semanage, for the port label and the file contexts
 ]
-IMAGE = "isp-e2e-forward:1.12"
+IMAGE = "isp-e2e-forward:1.12a2"
 LABEL = "isp-e2e-forward"
 RUN_LABEL = "isp-e2e-run"
 # Containers are named and removed per run, so a run never touches what an earlier run left behind.
@@ -687,6 +688,41 @@ def check_units(checker):
     return {"systemd_units_verify": code == 0 and not text.strip(), "systemd_units_hardened": hardened}, exposure
 
 
+def check_selinux(checker):
+    """Step 1.12a2: both modules install into Rocky 9's targeted policy store (which validates every type and
+    context against the full policy), the port and the file contexts appear, and remove.sh takes them away.
+    The test container has no SELinux kernel, so install.sh must refuse to run without --offline."""
+    refused = shell(checker, "bash /cfg/selinux/install.sh", check=False)[0] == 3
+    installed = shell(checker, "bash /cfg/selinux/install.sh --offline", check=False)[0] == 0
+    _, listed = shell(checker, "semodule -l; semanage port -l; semanage fcontext -l", check=False)
+    present = all(item in listed for item in ("isp_forward", "isp_platform", "isp_data_t", "isp_secret_t")) \
+        and re.search(r"isp_forward_port_t\s+tcp\s+5514", listed) is not None
+    removed = shell(checker, "bash /cfg/selinux/remove.sh --offline", check=False)[0] == 0
+    _, after = shell(checker, "semodule -l; semanage port -l", check=False)
+    gone = "isp_platform" not in after and "isp_forward" not in after
+    return {"selinux_refuses_when_disabled": refused, "selinux_modules_install": installed and present,
+            "selinux_modules_remove": removed and gone}
+
+
+def check_internal_ports(checker):
+    """Step 1.12a2: the internal-port check passes on a clean host, and finds an opened port and a listener that
+    is not on loopback. firewall-cmd is the offline shim; ss is replaced to show an exposed listener."""
+    check = "export PATH=/tmp/shim:$PATH; bash /cfg/check-internal-ports.sh"
+    clean = shell(checker, check, check=False)[0] == 0
+    shell(checker, "firewall-offline-cmd --zone=public --add-port=9092/tcp >/dev/null")
+    opened = shell(checker, check, check=False)
+    shell(checker, "firewall-offline-cmd --zone=public --remove-port=9092/tcp >/dev/null")
+    fake_ss = ("mkdir -p /tmp/ss-shim && printf '%s\\n' '#!/bin/bash' "
+               "'[ \"$1\" = -Hltn ] && echo \"LISTEN 0 128 0.0.0.0:9599 0.0.0.0:*\"; exit 0' > /tmp/ss-shim/ss "
+               "&& chmod +x /tmp/ss-shim/ss")
+    shell(checker, fake_ss)
+    exposed = shell(checker, "export PATH=/tmp/ss-shim:/tmp/shim:$PATH; bash /cfg/check-internal-ports.sh",
+                    check=False)
+    return {"internal_ports_clean": clean,
+            "internal_ports_finds_opened_port": opened[0] == 1 and "9092" in opened[1],
+            "internal_ports_finds_exposed_listener": exposed[0] == 1 and "0.0.0.0" in exposed[1]}
+
+
 def scenario_config(workspace):
     """Every generated and deployable config is accepted by the pinned tools."""
     workspace.write_rsyslog(reduction=True)
@@ -704,6 +740,8 @@ def scenario_config(workspace):
     shutil.copy(ROOT / "deploy/selinux/isp_forward.te", workspace.cfg / "isp_forward.te")
     shutil.copy(ROOT / "deploy/rsyslog/90-forward-isp-platform.conf", workspace.cfg / "production-forward.conf")
     shutil.copytree(ROOT / "deploy/systemd", workspace.cfg / "systemd")
+    shutil.copytree(ROOT / "deploy/selinux", workspace.cfg / "selinux")
+    shutil.copy(ROOT / "deploy/firewall/check-internal-ports.sh", workspace.cfg / "check-internal-ports.sh")
     for path in workspace.cfg.rglob("*"):
         os.chmod(path, 0o755 if path.is_dir() else 0o644)
     checker = create("isp-e2e-config", {
@@ -726,6 +764,7 @@ def scenario_config(workspace):
         checks["preflight_script_syntax"] = shell(checker, "bash -n /cfg/preflight-forward.sh", check=False)[0] == 0
         unit_checks, exposure = check_units(checker)
         checks.update(unit_checks)
+        checks.update(check_selinux(checker))
         checks["selinux_module"] = shell(
             checker, "cd /tmp && checkmodule -M -m -o isp_forward.mod /cfg/isp_forward.te && semodule_package -o isp_forward.pp -m isp_forward.mod",
             check=False)[0] == 0
@@ -744,12 +783,16 @@ chmod +x /tmp/shim/firewall-cmd; cp -r /cfg/firewalld /tmp/fw; chmod +x /tmp/fw/
         checks["firewalld_apply_valid"] = applied[0] == 0 and applied[1].strip() == "4"
         rolled = shell(checker, f"export PATH=/tmp/shim:$PATH; bash /tmp/fw/l1-rollback.sh public >/dev/null 2>&1; firewall-offline-cmd --check-config >/dev/null 2>&1 && {rules}", check=False)
         checks["firewalld_rollback_clean"] = rolled[0] == 0 and rolled[1].strip() == "0"
+        checks.update(check_internal_ports(checker))
     finally:
         api("DELETE", f"/containers/{checker}?force=1&v=1", allow=(404,))
     shutil.rmtree(workspace.cfg / "enforce")
     shutil.rmtree(workspace.cfg / "firewalld")
     os.unlink(workspace.cfg / "isp_forward.te")
     os.unlink(workspace.cfg / "production-forward.conf")
+    shutil.rmtree(workspace.cfg / "systemd")
+    shutil.rmtree(workspace.cfg / "selinux")
+    os.unlink(workspace.cfg / "check-internal-ports.sh")
     return result("config", all(checks.values()), **checks, unit_exposure=exposure)
 
 

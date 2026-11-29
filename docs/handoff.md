@@ -2,7 +2,8 @@
 
 **State on 2026-11-29.** Steps 1.9 to 1.11 are finished, with CI green on b80c375. Step 1.12 (Rocky 9 pilot
 packaging) has five parts; 1.12a is split into 1.12a1 and 1.12a2. **1.12a1 is done:** systemd priority, caps and
-hardening (ADR 0025), checked in the Rocky 9 test image. Parts are pushed with `[skip ci]`; the last part,
+hardening (ADR 0025), checked in the Rocky 9 test image. **1.12a2 is done:** SELinux module and scripts, and the
+internal-port check (ADR 0025 addendum). Parts are pushed with `[skip ci]`; the last part,
 1.12e, runs CI and the full-size suite once (working rules 3 and 5). The Phase 1 acceptance table is
 [`docs/acceptance/phase1.md`](acceptance/phase1.md).
 
@@ -53,7 +54,7 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.12a2
+## Next: Step 1.12b
 
 - **1.12a1 ✅** every unit: `CPUWeight`/`IOWeight` 50, `Nice=5`, `OOMScoreAdjust=300` (rsyslog keeps the defaults,
   so it wins), `MemoryHigh` below `MemoryMax`, `CPUQuota` caps (placeholders until the cores are known, D-18;
@@ -62,9 +63,16 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
   suite's `config` scenario fails above 2.0. Not run under systemd yet: proven in 1.12e (ADR 0025).
   The deployment specs `SINGLE_SERVER_DEPLOYMENT.md`, `DEPLOYMENT_AUTOMATION_SPEC.md` and
   `PRODUCTION_DEPLOYMENT_PLAN.md` are now in `docs/spec`, leak-scanned, with `<log-archive>`.
-- **1.12a2** SELinux module `isp_platform` (file contexts and types for binaries, config, secrets, data and logs;
-  the 5514 port type), install and remove scripts, checked against the targeted policy offline; a firewalld check
-  that no internal port is open and every internal listener is on loopback.
+- **1.12a2 ✅** `deploy/selinux/install.sh` and `remove.sh`: modules `isp_forward` (rsyslog may connect to 5514) and
+  `isp_platform` (`isp_data_t` for `/data/parquet` and `/data/quarantine`, `isp_secret_t` for the secrets, default
+  types for binaries, config and logs), port 5514 labelled. They refuse to run with SELinux disabled and never
+  disable it. Checked: both modules install into Rocky 9's targeted policy store offline, the port and contexts
+  appear, removal leaves nothing. `deploy/firewall/check-internal-ports.sh`: no zone opens an internal port and
+  every internal listener is on loopback; the test proves it finds both. The server also needs
+  `policycoreutils-python-utils` (semanage): Ansible's dependency stage, 1.12c. Not yet on a running SELinux
+  kernel: 1.12e.
+- **1.12b** RPMs for `isp-forward`, `isp-ingest-worker`, `isp-segment-writer` and the CLIs; install and uninstall
+  cleanly on a Rocky 9 container.
 
 Done in 1.11 (`docs/failure-coverage.md`, `docs/acceptance/phase1.md`):
 - **1.11a1** `hostile-input`: clock-skew burst, NAT-pool storm and its alert, garbage, binary and oversized lines;

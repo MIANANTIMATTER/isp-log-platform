@@ -3,7 +3,8 @@
 - **Status:** Proposed (Phase 1 Step 1.12a1; not applied to production)
 - **Date:** 2026-11-29
 - **Decided by:** `docs/spec/SINGLE_SERVER_DEPLOYMENT.md` (owner), `docs/spec/PHASE1_PROMPT.md` Step 1.12a
-- **Changes:** the five systemd units under `deploy/systemd/`
+- **Changes:** the five systemd units under `deploy/systemd/`; `deploy/selinux/` and
+  `deploy/firewall/check-internal-ports.sh` (Step 1.12a2)
 
 ## Context
 
@@ -46,6 +47,25 @@ These units have been checked statically, not run. WSL does not run them under s
 `ProtectProc`, the weights and the caps are proven at run time when the services run under systemd in a Rocky 9
 VM or container (Step 1.12e, Molecule). A system call our binaries need and the filter refuses would show there
 as `EPERM`, and is fixed by allowing that call, never by dropping the filter.
+
+## Addendum: SELinux and firewall (Step 1.12a2)
+
+1. **SELinux stays enforcing.** `deploy/selinux/install.sh` refuses to run when SELinux is disabled and warns when
+   it is permissive. It installs two modules and labels port 5514; `remove.sh` takes them away again.
+   - `isp_forward` (unchanged): rsyslog (`syslogd_t`) may connect to `isp_forward_port_t`, which labels 5514.
+   - `isp_platform` (new): `isp_data_t` for `/data/parquet` and `/data/quarantine`, `isp_secret_t` for
+     `/etc/isp-log-platform/secrets`, and the default types for the binaries, the config and the forward's
+     log directory. The services run unconfined (`unconfined_service_t`, as systemd starts `bin_t` binaries),
+     so the new types change nothing for them; they keep every confined domain away from the data and the
+     secrets.
+   - **Checked:** both modules install into Rocky 9's targeted policy store offline, which validates every type
+     and context against the full policy; the port and file contexts appear; removal leaves nothing. Not yet
+     proven on a running SELinux kernel: Step 1.12e.
+   - **A confined domain per service** would restrict the services themselves. It is not part of Phase 1.
+2. **Internal ports stay internal.** Every platform service already binds to loopback, and its configuration
+   loader refuses anything else. Kafka and PostgreSQL are bound to loopback by the deployment (Step 1.12c). `deploy/firewall/check-internal-ports.sh` checks it on the host: no firewalld zone opens an
+   internal port (Kafka, PostgreSQL, 5514, the metrics ports), and every listener on one is on loopback. The 514
+   allowlist from the inventory (monitor mode first, then enforce) is unchanged.
 
 ## Rollback
 
