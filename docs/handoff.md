@@ -83,8 +83,14 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
   Stand-ins only for `systemctl`, `firewall-cmd`, `getenforce`, `chronyc`. **Pilot only:** systemd, SELinux
   enforcement, a live firewalld. Before the first deploy, check for runtime-only firewall rules: the reload drops
   them.
-- **Next: 1.12c2b2,** with the labelled stand-in: Kafka KRaft format (once) and topics, PostgreSQL initdb (once),
-  loopback only, roles, migrations 1 to 11 and the inventory, and a second run that changes nothing.
+- **1.12c2b2 done:** Kafka formatted once and its topics; PostgreSQL 18 initialised once, loopback only; a
+  non-superuser migration role, the service login roles, migrations 1 to 11 and the inventory (ADR 0027, third
+  addendum). Preflight now refuses a firewall whose running and saved rules differ, and recognises the platform's
+  own listeners by socket owner. `make test-deploy` 14 of 14. The `systemctl` stand-in starts only Kafka and
+  PostgreSQL, without their units. **Pilot only:** both under systemd, a live firewalld, SELinux on running services.
+- **Next: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
+  The platform's services cannot run under the stand-in as they would under systemd; how much of Stage 4 a
+  container can show needs deciding first.
 
 ## Step 1.12c2, as planned on 29 Nov
 

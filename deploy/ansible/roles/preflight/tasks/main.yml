@@ -34,6 +34,18 @@
     isp_failures: "{{ isp_failures + ['firewalld is ' ~ (isp_firewalld.stdout | default('unknown')) ~ ', not active'] }}"
   when: isp_firewalld.stdout | default('') != 'active'
 
+- name: firewalld's running and saved rules
+  ansible.builtin.command: bash {{ role_path }}/files/firewall-runtime-check.sh
+  register: isp_firewall_runtime
+  changed_when: false
+  failed_when: false
+  when: isp_firewalld.stdout | default('') == 'active'
+
+- name: Stage 3 reloads firewalld, so running and saved rules must agree
+  ansible.builtin.set_fact:
+    isp_failures: "{{ isp_failures + ['firewalld cannot be reloaded safely: ' ~ (isp_firewall_runtime.stdout_lines + isp_firewall_runtime.stderr_lines) | join('; ')] }}"
+  when: isp_firewall_runtime.rc | default(0) != 0
+
 - name: chronyd synchronisation
   ansible.builtin.command: chronyc tracking
   register: isp_chrony
@@ -76,9 +88,16 @@
   changed_when: false
   failed_when: false
 
-- name: Listening sockets on the required ports
+# Each listener with the account that owns its socket (ss -e shows a non-root owner's uid). A process name would
+# need ptrace rights over the process, which root lacks in a container (found in Step 1.12c2b2).
+- name: Listening sockets on the required ports, and their owners
   ansible.builtin.shell: |
-    ss -Hltnup 2>/dev/null | awk '{print $5, $7}'
+    ss -Hltnue 2>/dev/null | while read -r _ _ _ _ local _ rest; do
+      uid=$(grep -o 'uid:[0-9]*' <<<"$rest" | cut -d: -f2)
+      owner=root
+      if [ -n "$uid" ]; then owner=$(getent passwd "$uid" | cut -d: -f1); owner=${owner:-uid-$uid}; fi
+      echo "$local $owner"
+    done
   register: isp_listeners
   changed_when: false
   failed_when: false
@@ -91,7 +110,7 @@
     label: "{{ item.0 }}"
   when:
     - (item.1.split(' ')[0].split(':') | last) == (item.0 | string)
-    - not (isp_installed.rc == 0 and (isp_own_listeners | select('in', item.1) | list | length) > 0)
+    - not (isp_installed.rc == 0 and item.1.split(' ')[1] in isp_own_listeners)
 
 - name: rsyslog is running and its configuration is valid
   ansible.builtin.shell: |
@@ -183,7 +202,8 @@
       - "Stage 1 backs up /etc/rsyslog.conf, /etc/rsyslog.d and {{ isp_config_dir }} to {{ isp_backup_root }}/<time>"
       - "Stage 2 installs the pinned dependencies and the release's packages, each verified first"
       - "Stage 3 configures the host: accounts, directories, permissions, SELinux, firewalld (monitor mode), units"
-      - "Kafka and PostgreSQL setup (Step 1.12c2b2) and Stages 4 and 5, start and smoke test (Step 1.12c3): not yet"
+      - "Stage 3 also sets up Kafka (format once, topics) and PostgreSQL (init once, roles, migrations, inventory) and leaves both running"
+      - "Stages 4 and 5, start and smoke test (Step 1.12c3): not yet"
       - "Stage 7 writes the report to {{ isp_report_dir }}/deploy-<time>.txt"
       - "rsyslog is not touched (Stage 6, --connect-logs, is separate)"
       - "Preflight failures: {{ isp_failures | length }}"

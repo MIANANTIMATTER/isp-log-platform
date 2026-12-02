@@ -44,7 +44,8 @@ while read -r _ _ _ local _; do
     address="${address#[}"; address="${address%]}"; address="${address%%%*}"
     is_internal "$port" || continue
     case "$address" in
-        127.*|::1) ;;
+        # A Java listener on 127.0.0.1 shows as the IPv4-mapped ::ffff:127.0.0.1 (Kafka, found in Step 1.12c2b2).
+        127.*|::1|::ffff:127.*) ;;
         *) finding "port $port listens on $address, not on loopback" ;;
     esac
 done < <(ss -Hltn; ss -Hlun)

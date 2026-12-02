@@ -15,7 +15,10 @@ not exercised here.
 1.12c2b1 adds the first half of Stage 3 (host configuration; no service is started). STAND-INS, not the real
 thing: systemctl (answers is-active, accepts daemon-reload and list-units, refuses everything else), getenforce,
 chronyc, and firewall-cmd (passed to firewall-offline-cmd; --reload does nothing). SELinux goes into the policy
-store offline. So systemd running the units, SELinux enforcement and a live firewall are NOT tested: they are
+store offline.
+
+1.12c2b2 sets up Kafka and PostgreSQL. The systemctl STAND-IN starts exactly those two, with Kafka's own start
+script and pg_ctl, without their units: none of the units' limits or hardening applies. So systemd running the units, SELinux enforcement and a live firewall are NOT tested: they are
 proven only on the pilot machine. Fictional data only.
 """
 
@@ -49,20 +52,45 @@ printf 'Reference ID    : C0000201 (time.example)\nLeap status     : Normal\n'
 EOF
 cat > /shim/systemctl <<'EOF'
 #!/bin/bash
-# STAND-IN, NOT systemd: no unit is ever loaded, enabled or started by this.
+# STAND-IN, NOT systemd: no unit file is ever loaded or enabled. Only kafka and postgresql-18 can be started,
+# directly, without their units' users, limits or hardening beyond the account.
 echo "$*" >> /etc/isp-test/systemctl-stand-in.log
-case "$1" in
-  is-active) if [ -e "/etc/isp-test/active-$2" ]; then echo active; exit 0; fi; echo inactive; exit 3 ;;
-  daemon-reload|list-units) exit 0 ;;
+pg() { (cd /tmp && runuser -u postgres -- /usr/pgsql-18/bin/pg_ctl -D /var/lib/pgsql/18/data -w "$@") >/dev/null; }
+kafka_running() { pgrep -u kafka java >/dev/null 2>&1; }
+kafka_start() {
+  (cd /tmp && setsid runuser -u kafka -- env LOG_DIR=/var/log/kafka KAFKA_HEAP_OPTS="-Xms512m -Xmx1g" \
+    /opt/kafka/bin/kafka-server-start.sh -daemon /etc/kafka/server.properties </dev/null >/dev/null 2>&1)
+}
+kafka_stop() { pkill -u kafka java; for i in $(seq 60); do kafka_running || return 0; sleep 1; done; return 1; }
+case "$1 $2" in
+  "is-active kafka") if kafka_running; then echo active; exit 0; fi; echo inactive; exit 3 ;;
+  "is-active postgresql-18")
+    if pg status 2>/dev/null; then echo active; exit 0; fi; echo inactive; exit 3 ;;
+  "is-active "*) if [ -e "/etc/isp-test/active-$2" ]; then echo active; exit 0; fi; echo inactive; exit 3 ;;
+  "start kafka") kafka_start ;;
+  "restart kafka") kafka_stop && kafka_start ;;
+  "start postgresql-18") pg start -l /tmp/postgresql-stand-in.log ;;
+  "restart postgresql-18") pg restart -l /tmp/postgresql-stand-in.log ;;
+  "daemon-reload "|"list-units "*) exit 0 ;;
   *) echo "STAND-IN systemctl: '$*' is not supported" >&2; exit 64 ;;
 esac
 EOF
 cat > /shim/firewall-cmd <<'EOF'
 #!/bin/bash
-# STAND-IN for a running firewalld: the permanent configuration only, through firewall-offline-cmd.
-args=()
-for a in "$@"; do case "$a" in --permanent) ;; --reload) exit 0 ;; *) args+=("$a") ;; esac; done
-exec firewall-offline-cmd "${args[@]}"
+# STAND-IN for a running firewalld: the saved configuration through firewall-offline-cmd. The "running" one is
+# the same, plus any ports a test puts in /etc/isp-test/runtime-ports.
+args=() permanent=false
+for a in "$@"; do case "$a" in --permanent) permanent=true ;; --reload) exit 0 ;; *) args+=("$a") ;; esac; done
+code=0
+if command -v firewall-offline-cmd >/dev/null; then
+  firewall-offline-cmd "${args[@]}"; code=$?
+else   # before Stage 2 installs firewalld: an empty configuration
+  case "${args[*]}" in *--get-zones*) echo public ;; esac
+fi
+case "$permanent ${args[*]}" in
+  "false --zone=public --list-ports") cat /etc/isp-test/runtime-ports 2>/dev/null ;;
+esac
+exit $code
 EOF
 chmod +x /shim/*
 '''
@@ -194,10 +222,40 @@ def configured(cid):
                                     "/etc/systemd/system/isp-quarantine-store.service.d/50-isp-host.conf",
         "units_verify": "systemd-analyze verify --man=no isp-forward.service isp-ingest-worker.service "
                         "isp-segment-writer@0.service isp-quarantine-store.service isp-monitor.service kafka.service",
-        "nothing_started": "! grep -Eq '^(start|enable|restart)' /etc/isp-test/systemctl-stand-in.log",
+        "nothing_enabled_no_platform_service_started":
+            "! grep -Eq '^enable|^(start|restart) isp' /etc/isp-test/systemctl-stand-in.log",
     }
     return {name: e.shell(cid, f"export PATH=/shim:$PATH; {script}", check=False)[0] == 0
             for name, script in checks.items()}
+
+
+def services(cid):
+    """What Stage 3's second half must leave: Kafka and PostgreSQL set up (started by the stand-in)."""
+    kafka = "/opt/isp-log-platform/bin/isp-kafka topics --config /etc/isp-log-platform/platform.yaml"
+    query = lambda sql: f"cd /tmp && runuser -u postgres -- psql -XAt -d isp_log_catalog -c \"{sql}\""
+    login = lambda role, secret: (f"PGPASSWORD=$(cat /etc/isp-log-platform/secrets/{secret}) psql -XAtw -h 127.0.0.1 "
+                                  f"-U {role} -d isp_log_catalog -c 'SELECT 1'")
+    checks = {
+        "topics_match_the_config": kafka,
+        "loopback_only": "[ $(ss -Hltn | awk '$4 ~ /:(9092|9093|5432)$/' | wc -l) -ge 3 ] && "
+                         "! ss -Hltn | awk '$4 ~ /:(9092|9093|5432)$/ {print $4}' | grep -Evq '127\\.0\\.0\\.1'",
+        "schema_version_11": query("SELECT max(version) FROM isp_catalog.schema_migrations") + " | grep -qx 11",
+        "migrator_not_superuser":
+            query("SELECT rolsuper FROM pg_roles WHERE rolname = 'isp_log_migrator'") + " | grep -qx f",
+        "service_roles_log_in": login("isp_log_writer", "catalog-password") + " && "
+                                + login("isp_log_monitor", "monitor-password"),
+        "service_roles_least_privilege":
+            query("SELECT count(*) FROM pg_roles WHERE rolname IN ('isp_log_writer','isp_log_monitor') AND NOT "
+                  "(rolsuper OR rolcreaterole OR rolcreatedb)") + " | grep -qx 2 && " +
+            query("SELECT pg_has_role('isp_log_writer','catalog_writer','member') AND NOT "
+                  "pg_has_role('isp_log_writer','monitor_writer','member')") + " | grep -qx t",
+        "inventory_loaded": query("SELECT count(*) > 0 FROM isp_catalog.devices") + " | grep -qx t",
+    }
+    return {name: e.shell(cid, script, check=False)[0] == 0 for name, script in checks.items()}
+
+
+def cluster_id(cid):
+    return e.shell(cid, "grep cluster.id /var/lib/kafka/data/meta.properties", check=False)[1].strip()
 
 
 def healthy_runs(bundle):
@@ -219,18 +277,30 @@ def healthy_runs(bundle):
         report = e.shell(cid, "ls /var/log/isp-log/deploy-*.txt | wc -l; grep -c 'rsyslog:  not touched' "
                               "/var/log/isp-log/deploy-*.txt", check=False)[1].split()
         run_log = e.shell(cid, "ls /var/log/isp-log/deploy-run-*.log | wc -l", check=False)[1].strip()
+        if code != 0:
+            return {"case": "healthy host", "passed": False, "dry_run": dry, "full_run": {"exit": code},
+                    "output": text[-3500:]}
         stage2 = installed(cid)
         stage3 = configured(cid)
+        stage3_services = services(cid)
+        formatted = cluster_id(cid)
         first_changes = len(changed_tasks(text, "dependencies"))
         # A second run backs up and reports again (every run does) and changes nothing else.
         again, second = deploy_again(cid)
+        if again != 0:
+            return {"case": "healthy host", "passed": False, "second_run_exit": again, "output": second[-3500:]}
         second_changes = changed_tasks(second, "dependencies")
-        second_configure = changed_tasks(second, "configure_host")
+        second_configure = changed_tasks(second, "configure_host") + changed_tasks(second, "configure_services")
+        same_cluster = formatted != "" and cluster_id(cid) == formatted
+        dumped = e.shell(cid, "ls /var/backups/isp-log/*/isp_log_catalog.dump", check=False)[0] == 0
         # A changed inventory is applied to the firewall again; an opened internal port stops the run.
-        e.shell(cid, "sed -i 's/192\\.0\\.2\\.12\\b/192.0.2.99/' /etc/isp-log-platform/devices.yaml")
+        e.shell(cid, "sed -i 's/192\\.0\\.2\\.12\\b/192.0.2.99/' /etc/isp-log-platform/devices.yaml && "
+                     "sed -i 's/^config_version: 1$/config_version: 2/' /etc/isp-log-platform/devices.yaml")
         changed_exit, third = deploy_again(cid)
         reapplied = changed_exit == 0 and any("firewalld" in t for t in changed_tasks(third, "configure_host")) and \
-            e.shell(cid, "firewall-offline-cmd --info-ipset=isp-log-routers-v4 | grep -q 192.0.2.99", check=False)[0] == 0
+            e.shell(cid, "firewall-offline-cmd --info-ipset=isp-log-routers-v4 | grep -q 192.0.2.99", check=False)[0] == 0 \
+            and "TASK [configure_services : The device inventory]" in third \
+            and any("inventory" in t for t in changed_tasks(third, "configure_services"))
         e.shell(cid, "firewall-offline-cmd --zone=public --add-port=9092/tcp")
         exposed_exit, fourth = deploy_again(cid)
         exposed_blocked = exposed_exit != 0 and "opens port 9092" in fourth
@@ -238,10 +308,13 @@ def healthy_runs(bundle):
                 "run_logs": run_log, "stage2": stage2, "stage2_changes_first_run": first_changes,
                 "second_run_exit": again, "stage2_changes_second_run": second_changes,
                 "stage3": stage3, "stage3_changes_second_run": second_configure,
+                "stage3_services": stage3_services, "kafka_not_reformatted": same_cluster,
+                "catalog_dumped_on_second_run": dumped,
                 "changed_inventory_reapplied": reapplied, "opened_internal_port_blocked": exposed_blocked}
         passed = syntax and dry["exit"] == 0 and dry["plan"] and dry["unchanged"] and code == 0 and full["backed_up"] \
             and full["report"] and all(stage2.values()) and first_changes > 0 and again == 0 and not second_changes \
-            and all(stage3.values()) and not second_configure and reapplied and exposed_blocked
+            and all(stage3.values()) and not second_configure and all(stage3_services.values()) \
+            and same_cluster and dumped and reapplied and exposed_blocked
         return {"case": "healthy host", "syntax_check": syntax, "dry_run": dry, "full_run": full, "passed": passed,
                 **({} if passed else {"output": text[-1500:]})}
     finally:
@@ -280,6 +353,8 @@ def main():
                                       "conv=notrunc status=none", "not signed by RPM-GPG-KEY-Rocky-9, or damaged"))
             rows.append(case(bundle, "SELinux permissive", "echo Permissive > /etc/isp-test/selinux",
                              ["SELinux is Permissive"]))
+            rows.append(case(bundle, "a firewall rule only at runtime", "echo 8443/tcp > /etc/isp-test/runtime-ports",
+                             ["cannot be reloaded safely", "runtime only (a reload drops it): zone public ports: 8443/tcp"]))
             rows.append(case(bundle, "missing mount", "", ["/data/quarantine is not a mount point"],
                              mounts=[m for m in MOUNTS if m != "/data/quarantine"]))
             rows.append(case(bundle, "port in use",

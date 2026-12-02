@@ -1,0 +1,170 @@
+---
+# Stage 3, second half: Kafka and PostgreSQL (DEPLOYMENT_AUTOMATION_SPEC section 3, Step 1.12c2b2). Both are
+# started, because topics, roles, migrations and the inventory need them. Nothing is enabled: enabling and
+# starting the platform in order is Stage 4. Data is initialised once and never formatted again.
+
+- name: Kafka storage, formatted once
+  ansible.builtin.shell: |
+    set -eu
+    cd {{ isp_kafka_root }}/kafka
+    id=$(bin/kafka-storage.sh random-uuid)
+    runuser -u kafka -- env LOG_DIR=/var/log/kafka bin/kafka-storage.sh format -t "$id" -c /etc/kafka/server.properties
+  args:
+    creates: /var/lib/kafka/data/meta.properties
+
+- name: Is Kafka running?
+  ansible.builtin.command: systemctl is-active kafka
+  register: isp_kafka_active
+  changed_when: false
+  failed_when: false
+
+- name: Start Kafka, or restart it after its configuration changed
+  ansible.builtin.command: "systemctl {{ 'restart' if isp_kafka_active.rc == 0 else 'start' }} kafka"
+  when: isp_kafka_active.rc != 0 or isp_kafka_config is changed or isp_kafka_unit is changed
+  changed_when: true
+
+- name: Wait until Kafka answers
+  ansible.builtin.command: >-
+    {{ isp_kafka_root }}/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092
+  register: isp_kafka_answers
+  until: isp_kafka_answers.rc == 0
+  retries: 30
+  delay: 4
+  changed_when: false
+
+# Only missing topics are created; an existing topic is never changed or deleted. Exit 3 means they differ.
+- name: Topics, with their retention
+  ansible.builtin.shell: |
+    set -u
+    kafka={{ isp_prefix }}/bin/isp-kafka
+    $kafka topics --config {{ isp_config_dir }}/platform.yaml; code=$?
+    if [ $code -eq 0 ]; then echo unchanged; exit 0; fi
+    [ $code -eq 3 ] || exit $code
+    $kafka topics --config {{ isp_config_dir }}/platform.yaml --apply
+    $kafka topics --config {{ isp_config_dir }}/platform.yaml && echo applied
+  register: isp_topics
+  changed_when: "'applied' in isp_topics.stdout_lines"
+
+- name: PostgreSQL's directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /var/lib/pgsql, mode: "0700" }
+    - { path: /var/lib/pgsql/18, mode: "0700" }
+    - { path: "{{ isp_pg_data }}", mode: "0700" }
+    - { path: /run/postgresql, mode: "0755" }
+
+- name: PostgreSQL's data, initialised once
+  ansible.builtin.command: >-
+    runuser -u postgres -- {{ isp_pg_bin }}/initdb -D {{ isp_pg_data }} --encoding=UTF8 --auth-local=peer
+    --auth-host=scram-sha-256
+  args:
+    creates: "{{ isp_pg_data }}/PG_VERSION"
+
+- name: PostgreSQL listens on loopback only
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ isp_pg_data }}/{{ item }}"
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  loop: [isp.conf, pg_hba.conf]
+  register: isp_pg_files
+
+- name: PostgreSQL reads the platform's settings
+  ansible.builtin.lineinfile:
+    path: "{{ isp_pg_data }}/postgresql.conf"
+    line: "include = 'isp.conf'"
+  register: isp_pg_include
+
+- name: Is PostgreSQL running?
+  ansible.builtin.command: systemctl is-active postgresql-18
+  register: isp_pg_active
+  changed_when: false
+  failed_when: false
+
+- name: Start PostgreSQL, or restart it after its configuration changed
+  ansible.builtin.command: "systemctl {{ 'restart' if isp_pg_active.rc == 0 else 'start' }} postgresql-18"
+  when: isp_pg_active.rc != 0 or isp_pg_files is changed or isp_pg_include is changed
+  changed_when: true
+
+- name: Wait until PostgreSQL answers
+  ansible.builtin.command: "{{ isp_pg_bin }}/pg_isready -h 127.0.0.1 -p 5432"
+  register: isp_pg_answers
+  until: isp_pg_answers.rc == 0
+  retries: 30
+  delay: 2
+  changed_when: false
+
+# The migration role owns the database and may create roles; it is not a superuser. Its password is made here,
+# stays on the server and is readable by root only.
+- name: The migration role's password, made once
+  ansible.builtin.shell: |
+    set -eu
+    umask 077
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > {{ isp_config_dir }}/secrets/migrator-password
+    chmod 0400 {{ isp_config_dir }}/secrets/migrator-password
+  args:
+    creates: "{{ isp_config_dir }}/secrets/migrator-password"
+
+- name: The migration role
+  ansible.builtin.command: >-
+    bash {{ role_path }}/files/ensure-login-role.sh isp_log_migrator {{ isp_config_dir }}/secrets/migrator-password
+    CREATEROLE postgres
+  register: isp_migrator
+  changed_when: "'applied' in isp_migrator.stdout_lines"
+
+- name: Does the catalog database exist?
+  ansible.builtin.command: runuser -u postgres -- psql -XAtc "SELECT 1 FROM pg_database WHERE datname = 'isp_log_catalog'"
+  args:
+    chdir: /tmp
+  register: isp_database
+  changed_when: false
+
+- name: The catalog database, owned by the migration role
+  ansible.builtin.command: runuser -u postgres -- psql -XAtc "CREATE DATABASE isp_log_catalog OWNER isp_log_migrator"
+  args:
+    chdir: /tmp
+  when: isp_database.stdout != '1'
+  changed_when: true
+
+- name: Migrations
+  ansible.builtin.command: >-
+    {{ isp_prefix }}/bin/isp-catalog migrate --config {{ isp_config_dir }}/platform.yaml
+    --user isp_log_migrator --password-file {{ isp_config_dir }}/secrets/migrator-password
+  register: isp_migrate
+  changed_when: "'applied=0' not in isp_migrate.stdout"
+
+- name: The services' login roles, each with only its group's rights
+  ansible.builtin.command: >-
+    bash {{ role_path }}/files/ensure-login-role.sh {{ item.name }} {{ isp_config_dir }}/secrets/{{ item.secret }}
+    "NOSUPERUSER NOCREATEDB NOCREATEROLE" isp_log_catalog {{ item.group }}
+  loop: "{{ isp_db_roles }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: isp_roles
+  changed_when: "'applied' in isp_roles.stdout_lines"
+
+# A changed devices.yaml needs a higher config_version, or this refuses it.
+- name: The device inventory
+  ansible.builtin.command: >-
+    {{ isp_prefix }}/bin/isp-catalog load-inventory --config {{ isp_config_dir }}/platform.yaml
+    --inventory {{ isp_config_dir }}/devices.yaml --actor deploy
+    --user isp_log_migrator --password-file {{ isp_config_dir }}/secrets/migrator-password
+  register: isp_inventory_load
+  changed_when: "'status=applied' in isp_inventory_load.stdout"
+
+- name: No internal port is open or listening beyond loopback, with Kafka and PostgreSQL running
+  ansible.builtin.command: bash {{ isp_prefix }}/share/firewall/check-internal-ports.sh
+  register: isp_ports_running
+  changed_when: false
+  failed_when: false
+
+- name: An exposed internal port stops the deployment
+  ansible.builtin.fail:
+    msg: "{{ isp_ports_running.stdout_lines + isp_ports_running.stderr_lines }}"
+  when: isp_ports_running.rc != 0

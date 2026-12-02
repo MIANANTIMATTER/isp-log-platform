@@ -18,5 +18,7 @@
       tags: [dependencies, stage2]
     - role: configure_host
       tags: [configure, stage3]
+    - role: configure_services
+      tags: [configure, stage3]
     - role: report
       tags: [report, stage7]

@@ -162,6 +162,55 @@ exists only at runtime. Check for such rules before the first deploy.
 | A changed `devices.yaml`: the allowlist is applied again | Pass |
 | An opened internal port (9092): the run stops and names it | Pass |
 
+## Addendum: Stage 3, second half: Kafka and PostgreSQL (Step 1.12c2b2, 2026-12-02)
+
+Role `configure_services`. Both services are started, because topics, roles, migrations and the inventory need
+them. Nothing is enabled: enabling and starting in order is Stage 4 (Step 1.12c3).
+
+1. **Kafka:** storage formatted once (`meta.properties` present means never again), started, restarted only when
+   its config or unit changed; topics created only if missing (`isp-kafka topics`, which never changes or deletes
+   one).
+2. **PostgreSQL 18:** `initdb` once, `listen_addresses = '127.0.0.1'`, `pg_hba.conf` with peer on the local socket
+   and `scram-sha-256` on loopback TCP only.
+3. **Roles:** `isp_log_migrator` owns the catalog database and may create roles, **but is not a superuser**; its
+   password is generated on the server into a root-only file. `isp_log_writer` (`catalog_writer`) and
+   `isp_log_monitor` (`monitor_writer`) log in with the passwords in their secret files and nothing more.
+   Passwords reach `psql` on its input, never on a command line or in Ansible's output, and are set again only if
+   the role cannot log in with its file (`files/ensure-login-role.sh`).
+4. **Migrations 1 to 11** as the migration role, then the device inventory (`isp-catalog load-inventory`, which
+   refuses a changed file without a higher `config_version`).
+5. **The internal-port check runs again** with both services listening.
+
+**Preflight additions (owner, 2 Dec 2026):**
+- **firewalld's running and saved rules must agree**, because Stage 3 ends with `firewall-cmd --reload`. Every
+  difference is named: a runtime-only rule (a reload would drop it) or a saved-only one (a reload would activate it).
+- **A port held on a re-run** is accepted only if a platform account owns the socket (`ss -e`). It had been matched
+  by process name, which `ss -p` cannot show without ptrace rights, so a second run in a container refused Kafka
+  and PostgreSQL as strangers.
+
+**Found by the test:** `check-internal-ports.sh` counted Kafka's loopback listener, which Java shows as the
+IPv4-mapped `::ffff:127.0.0.1`, as exposed. It now accepts that form.
+
+**Test stand-in.** The `systemctl` stand-in starts exactly `kafka` (its own start script, as the `kafka` account)
+and `postgresql-18` (`pg_ctl`, as `postgres`), and refuses everything else. **Not tested:** both services under
+their systemd units (`kafka.service`'s hardening, PGDG's `postgresql-18.service`), a live firewalld, and SELinux
+labels on the running services. These are proven only on the pilot machine.
+
+### Evidence (`make test-deploy`, 14 of 14, 2 Dec 2026)
+
+| Check on the healthy host | Result |
+|---|---|
+| Topics match the configuration; Kafka and PostgreSQL listen on loopback only | Pass |
+| Schema version 11; the migration role is not a superuser | Pass |
+| The service roles log in, with no superuser, create-role or create-database right, and the writer is not a monitor writer | Pass |
+| Device inventory loaded | Pass |
+| Second run: no Stage 3 task changes; Kafka's cluster id unchanged (not formatted again); the catalog is dumped before it (an upgrade) | Pass |
+| A changed `devices.yaml` with a higher `config_version`: the firewall allowlist and the catalog inventory are both applied again | Pass |
+| An opened internal port stops the run | Pass |
+| **New case:** a firewall rule only at runtime: preflight blocks and names it, nothing changes | Pass |
+
+The other 12 cases still pass.
+
 ## Rollback
 
 Delete the bundle on the server (`/var/tmp/isp-deploy`). Stages 0, 1 and 7 change nothing but the backup and

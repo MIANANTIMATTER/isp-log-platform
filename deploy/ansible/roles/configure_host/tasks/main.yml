@@ -116,6 +116,7 @@
     owner: root
     group: kafka
     mode: "0640"
+  register: isp_kafka_config
 
 - name: Kafka's unit
   ansible.builtin.template:

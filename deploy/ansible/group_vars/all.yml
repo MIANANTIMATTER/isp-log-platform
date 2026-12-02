@@ -24,7 +24,8 @@ isp_min_ram_mb: 7000
 # Ports that must be free on a first install. On an upgrade they may already be held by the platform's own
 # services, which is fine.
 isp_required_free_ports: [5514, 9092, 9093, 5432, 8080, 443, 9598, 9599, 9610, 9611, 9612, 9613, 9620, 9630]
-isp_own_listeners: [isp-forward, isp-ingest-work, isp-segment-wri, isp-monitor, postgres, java]
+# The platform's own accounts: on an upgrade, a port held by one of them is fine.
+isp_own_listeners: [isp-forward, isp-worker, isp-writer, isp-monitor, kafka, postgres]
 
 # Set by deploy.sh.
 isp_version: "0.0.0"
@@ -55,6 +56,13 @@ isp_secret_owners:
 isp_firewall_zone: public
 # Tests only (deploy.sh --offline-test-host): SELinux is configured into the policy store without loading it.
 isp_offline_test_host: false
+
+isp_pg_bin: /usr/pgsql-18/bin
+isp_pg_data: /var/lib/pgsql/18/data
+# The services' login roles; each secret file holds its password.
+isp_db_roles:
+  - { name: isp_log_writer, group: catalog_writer, secret: catalog-password }
+  - { name: isp_log_monitor, group: monitor_writer, secret: monitor-password }
 
 # Backups and reports.
 isp_backup_root: /var/backups/isp-log
