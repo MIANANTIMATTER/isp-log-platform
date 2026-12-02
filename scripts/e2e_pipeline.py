@@ -17,6 +17,7 @@ import re
 import secrets
 import signal
 import sys
+import threading
 import time
 import zoneinfo
 from pathlib import Path
@@ -101,6 +102,13 @@ def diagnose():
         "log_tails": lambda: {name: e.shell(p.collector, f"tail -n 4 {LOG_DIR}/{name}.log 2>/dev/null | cut -c1-200",
                                             check=False, timeout=20)[1].strip().splitlines()
                               for name in ("worker", "writer0", "writer1")},
+        # Step 1.12c (the kafka-restart stall): each thread's current Kafka call and how long it has run.
+        "worker_calls": lambda: [line for line in p.http(WORKER_PORT, "/metrics")[1].splitlines()
+                                 if line.startswith("isp_worker_call_seconds{")],
+        # Every worker line written since the marked moment, such as Kafka answering again after a restart.
+        "worker_log_since_mark": lambda: e.shell(
+            p.collector, f"tail -n +{LAST.get('worker_log_mark', 0) + 1} {LOG_DIR}/worker.log 2>/dev/null | "
+                         "tail -n 40 | cut -c1-220", check=False, timeout=20)[1].strip().splitlines(),
     }
     for key, step in steps.items():
         try:
@@ -218,6 +226,7 @@ class Pipeline:
         write_configs(workspace, config_changes)
         self.cfg = workspace.cfg
         LAST["pipeline"] = None
+        LAST["worker_log_mark"] = 0
         self.stack = e.Stack(workspace, extra_tmpfs={"/data": f"size={data_size}"}, **stack_options)
         LAST["pipeline"] = self
         self.collector = self.stack.collector
@@ -841,6 +850,30 @@ def check_receiver(p, _report, _extra):
                   "retries_suppressed": e.counter(text, "isp_forward_retries_suppressed_total")}
 
 
+# Step 1.12c: a broker that answers is not yet a broker whose coordinators have loaded. The worker needs both the
+# group coordinator (its committed offsets) and the transaction coordinator (init_transactions).
+COORDINATOR_PROBES = {
+    "group": ["/opt/kafka/bin/kafka-consumer-groups.sh", "--bootstrap-server", e.KAFKA_LOCAL, "--describe",
+              "--group", "parser-workers"],
+    "transaction": ["/opt/kafka/bin/kafka-transactions.sh", "--bootstrap-server", e.KAFKA_LOCAL, "describe",
+                    "--transactional-id", "isp-worker-worker-1"],
+}
+
+
+def wait_for_coordinators(p, timeout=300):
+    """Seconds until each coordinator answered after the broker did, or None if it did not within `timeout`."""
+    started, answered = time.time(), {}
+    while time.time() - started < timeout and len(answered) < len(COORDINATOR_PROBES):
+        for name, command in COORDINATOR_PROBES.items():
+            if name in answered:
+                continue
+            code, out = e.execute(p.stack.kafka, command, check=False, timeout=90)
+            if code == 0 and "Error" not in out and "Exception" not in out:
+                answered[name] = round(time.time() - started, 1)
+        time.sleep(1)
+    return {f"{name}_coordinator_seconds": answered.get(name) for name in COORDINATOR_PROBES}
+
+
 def kafka_restart(p):
     e.kill(p.stack.kafka)
     progress("Kafka restart: broker killed")
@@ -849,17 +882,52 @@ def kafka_restart(p):
     time.sleep(2)
     e.start(p.stack.kafka)
     p.stack.wait_for_kafka()
+    LAST["worker_log_mark"] = int(e.shell(p.collector, f"wc -l < {LOG_DIR}/worker.log", check=False)[1].strip() or 0)
     progress("Kafka restart: broker answering again")
+    # Step 1.12c: for two minutes, the longest time each worker thread spent in one Kafka call, and when each of
+    # its session failures happened, in seconds after the broker answered.
+    samples = LAST["worker_call_samples"] = {}
+    failures = LAST["worker_failure_times"] = []
+    answered_at = time.time()
+
+    def sample():
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            try:
+                text = p.http(WORKER_PORT, "/metrics")[1]
+            except Exception:  # noqa: BLE001 - the worker may be restarting
+                text = ""
+            for m in re.finditer(r'isp_worker_call_seconds\{thread="([^"]*)",call="([^"]*)"\} ([0-9.]+)', text):
+                key = f"{m.group(1)}:{m.group(2)}"
+                samples[key] = max(samples.get(key, 0.0), float(m.group(3)))
+            count = re.search(r"^isp_worker_session_failures_total (\d+)", text, re.M)
+            if count and (not failures or failures[-1][1] != int(count.group(1))):
+                failures.append((round(time.time() - answered_at, 1), int(count.group(1))))
+            time.sleep(2)
+
+    threading.Thread(target=sample, daemon=True).start()
+    coordinators = wait_for_coordinators(p)
+    progress(f"Kafka restart: coordinators {coordinators}")
     after = 200 if p.wait_status(FORWARD_PORT, "/ready", 200) else 0
     progress("Kafka restart: forward ready checked")
-    return {"forward_ready_while_kafka_down": down, "forward_ready_after": after}
+    return {"forward_ready_while_kafka_down": down, "forward_ready_after": after, **coordinators}
 
 
 def check_kafka(p, _report, extra):
-    good = extra["forward_ready_while_kafka_down"] == 503 and extra["forward_ready_after"] == 200
+    good = extra["forward_ready_while_kafka_down"] == 503 and extra["forward_ready_after"] == 200 \
+        and extra["group_coordinator_seconds"] is not None and extra["transaction_coordinator_seconds"] is not None
+    since = LAST.get("worker_log_mark", 0) + 1
+    after = e.shell(p.collector, f"tail -n +{since} {LOG_DIR}/worker.log | cut -c1-220 | tail -n 30",
+                    check=False)[1].strip().splitlines()
     return good, {"worker_sessions_replayed": p.worker_counter("session_failures"),
                   "writer_sessions_resumed": p.writer_counter("session_failures"),
-                  "worker_watchdog_restarts": p.restarts("worker")}
+                  "worker_watchdog_restarts": p.restarts("worker"),
+                  # Step 1.12c: what the worker did after Kafka came back (the watchdog names a hung call).
+                  "worker_log_after_restart": after,
+                  "worker_longest_calls": dict(LAST.get("worker_call_samples") or {}),
+                  "worker_failures_after_broker_answered": list(LAST.get("worker_failure_times") or []),
+                  "group_coordinator_seconds": extra["group_coordinator_seconds"],
+                  "transaction_coordinator_seconds": extra["transaction_coordinator_seconds"]}
 
 
 def postgres_down(p):

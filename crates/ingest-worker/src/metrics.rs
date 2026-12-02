@@ -152,6 +152,18 @@ impl Metrics {
         );
         let _ = writeln!(
             out,
+            "# HELP isp_worker_call_seconds How long each thread's current Kafka call has run (Step 1.12c)\n\
+             # TYPE isp_worker_call_seconds gauge"
+        );
+        for (thread, call, running) in crate::watch::WATCH.snapshot(std::time::Instant::now()) {
+            let _ = writeln!(
+                out,
+                "isp_worker_call_seconds{{thread=\"{thread}\",call=\"{call}\"}} {:.1}",
+                running.as_secs_f64()
+            );
+        }
+        let _ = writeln!(
+            out,
             "# HELP isp_worker_quarantine_reason_total Quarantined records by reason"
         );
         let _ = writeln!(out, "# TYPE isp_worker_quarantine_reason_total counter");

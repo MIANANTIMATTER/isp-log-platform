@@ -62,6 +62,9 @@ const _: () = assert!(
     OPEN_TRANSACTION_LIMIT.as_secs() + WATCHDOG_EVERY.as_secs() < MAX_POLL_INTERVAL.as_secs()
         && OPEN_TRANSACTION_LIMIT.as_secs() > COMMIT_TIMEOUT.as_secs() + KAFKA_TIMEOUT.as_secs()
 );
+/// Closing a session's Kafka clients (Step 1.12c fix). Dropping a consumer polls until it has left its group,
+/// with no limit of its own; the watchdog ends the process if that takes longer than this.
+const CLOSE_LIMIT: Duration = Duration::from_secs(KAFKA_TIMEOUT.as_secs() + GRACE.as_secs());
 /// Reading back accepted ids at start can be long on a full topic.
 const SEED_LIMIT: Duration = Duration::from_secs(600);
 const SESSION_BACKOFF: Duration = Duration::from_secs(2);
@@ -111,6 +114,13 @@ impl Drop for Closing<'_> {
     }
 }
 
+/// Drops a session's Kafka client under the watchdog. A consumer's close and a producer's final flush have no
+/// limit of their own, and a hang there would otherwise leave the worker silent (Step 1.12c).
+fn close_bounded<T>(call: &'static str, client: T) {
+    let _call = watch::enter(call, CLOSE_LIMIT);
+    drop(client);
+}
+
 struct WorkerContext {
     rebalanced: Arc<AtomicBool>,
     lag: Arc<AtomicI64>,
@@ -132,7 +142,8 @@ impl ConsumerContext for WorkerContext {
     /// failed. Otherwise another worker could start them from the offsets before it.
     fn pre_rebalance(&self, _consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
         if matches!(rebalance, Rebalance::Revoke(_)) {
-            let _call = watch::enter("wait_for_open_transaction", OPEN_TRANSACTION_LIMIT);
+            // Its own name, so a stall shows whether it was this wait or the join (ADR 0021, open question).
+            let _call = watch::enter("revocation_wait", OPEN_TRANSACTION_LIMIT);
             self.open.wait_closed();
         }
     }
@@ -573,10 +584,16 @@ fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
         lag: shared.lag.clone(),
         open: open.clone(),
     };
-    let consumer = create_consumer(settings, context)?;
+    let consumer = match create_consumer(settings, context) {
+        Ok(consumer) => consumer,
+        Err(error) => {
+            close_bounded("close_producer", producer);
+            return Err(error);
+        }
+    };
     let mut seen = SeenIds::new(settings.recent_ids);
 
-    std::thread::scope(|scope| {
+    let outcome = std::thread::scope(|scope| {
         let mut pending: Option<Pending<'_>> = None;
         let outcome = pipeline(
             shared,
@@ -596,10 +613,15 @@ fn session(shared: &Shared<'_>) -> Result<(), WorkerError> {
             }
         }
         outcome
-    })?;
-    let _call = watch::enter("unsubscribe", KAFKA_TIMEOUT + GRACE);
-    consumer.unsubscribe();
-    Ok(())
+    });
+    if outcome.is_ok() {
+        let _call = watch::enter("unsubscribe", KAFKA_TIMEOUT + GRACE);
+        consumer.unsubscribe();
+    }
+    // However the session ended, its clients close under the watchdog.
+    close_bounded("close_consumer", consumer);
+    close_bounded("close_producer", producer);
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,17 +677,27 @@ fn pipeline<'scope>(
             .group_metadata()
             .ok_or_else(|| WorkerError::Io("the consumer has no group metadata".to_owned()))?;
         open.set_open();
-        *pending = Some(scope.spawn(move || {
-            let _closing = Closing(open);
-            let committed = write_transaction(producer, &group, settings, &next, &processed, &keep);
-            let batch = InFlight {
-                records,
-                parse,
-                processed,
-                keep,
-            };
-            (batch, committed)
-        }));
+        *pending = Some(
+            std::thread::Builder::new()
+                .name("commit".to_owned())
+                .spawn_scoped(scope, move || {
+                    let _closing = Closing(open);
+                    let committed =
+                        write_transaction(producer, &group, settings, &next, &processed, &keep);
+                    let batch = InFlight {
+                        records,
+                        parse,
+                        processed,
+                        keep,
+                    };
+                    (batch, committed)
+                })
+                .map_err(|e| {
+                    // No thread holds the transaction, so nothing must wait for it.
+                    open.close();
+                    WorkerError::Io(format!("cannot start the commit thread: {e}"))
+                })?,
+        );
     }
     Ok(())
 }
@@ -827,6 +859,36 @@ mod tests {
         });
         assert!(joined.is_err());
         open.wait_closed();
+    }
+
+    #[test]
+    fn a_session_client_closes_under_the_watchdog() {
+        // Step 1.12c: the drop of a Kafka client runs while a mark is on the watch, so a close that hangs ends
+        // the process instead of leaving the worker silent.
+        type Seen = Arc<Mutex<Vec<(String, &'static str, Duration)>>>;
+        struct Client(Seen);
+        impl Drop for Client {
+            fn drop(&mut self) {
+                *self.0.lock().expect("lock") = watch::WATCH.snapshot(Instant::now());
+            }
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        close_bounded("close_consumer", Client(seen.clone()));
+        let marks = seen.lock().expect("lock").clone();
+        assert!(
+            marks.iter().any(|(_, call, _)| *call == "close_consumer"),
+            "{marks:?}"
+        );
+        let me = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        assert!(
+            !watch::WATCH
+                .snapshot(Instant::now())
+                .iter()
+                .any(|(thread, call, _)| *thread == me && *call == "close_consumer")
+        );
     }
 
     #[test]

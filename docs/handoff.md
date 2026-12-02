@@ -3,16 +3,20 @@
 **State on 2026-11-29.** Steps 1.9 to 1.11 are finished, with CI green on b80c375. Step 1.12 (Rocky 9 pilot
 packaging) has five parts; 1.12a is split into 1.12a1 and 1.12a2. **1.12a1 is done:** systemd priority, caps and
 hardening (ADR 0025), checked in the Rocky 9 test image. **1.12a2 is done:** SELinux module and scripts, and the
-internal-port check (ADR 0025 addendum). **1.12b is done:** RPMs (ADR 0026). **1.12c1 is done:** `deploy.sh`, preflight, backup and report (ADR 0027). Parts are pushed with `[skip ci]`; the last part,
-1.12e, runs CI and the full-size suite once (working rules 3 and 5). The Phase 1 acceptance table is
-[`docs/acceptance/phase1.md`](acceptance/phase1.md).
+internal-port check (ADR 0025 addendum). **1.12b is done:** RPMs (ADR 0026). **1.12c1 is done:** `deploy.sh`, preflight, backup and report (ADR 0027). Every commit now runs CI (owner, 29 Nov 2026), and 1.12e also runs the full-size suite once (working rule 3).
+The Phase 1 acceptance table is [`docs/acceptance/phase1.md`](acceptance/phase1.md).
 
-**Tests per part (working rule 3, owner, 29 Nov 2026; also in `CLAUDE.md`).** A part that changes only tests,
-scripts or docs runs `make check` and only its new or changed scenarios; a part that changes product code runs
-the whole quick profile. 1.11a2 changed no product code: it ran `make check` (301 passed) and `long-outage` and
-`hostile-input` (2 of 2). **The whole pipeline quick profile and the forward quick suite are deferred to 1.11b**
-by this rule, where they run once before CI. A whole-profile run that had been chained after 1.11a2's `make
-check` was stopped at its 10th scenario.
+**Before 1.12c2 (CI failure, 29 Nov 2026):** `kafka-restart` stalled in CI: the worker made no progress for six
+minutes after Kafka came back. Locally the watchdog fired in 2 of 30 runs, both on `send_offsets_to_transaction`
+(D-39); no run stalled. Changed: a session's Kafka clients now close under the watchdog, and the worker shows each
+thread's current call; the test waits for Kafka's group and transaction coordinators and records how long they
+took. Not changed (owner's decision B): the revocation wait; a possible deadlock there is recorded as an open
+question. ADR 0021 decision 16 has the details.
+
+**Tests (working rule 3, owner, updated 30 Nov 2026; also in `CLAUDE.md`).** CI runs the whole pipeline quick
+profile and the forward quick suite on every push. Locally only `make check`, the leak scan and the scenarios a
+change can affect run, each named with the reason. The next part may be built while CI runs, but is pushed only
+after that CI is green. The full-size suite runs once, at 1.12e.
 
 **Full-size suite deferred to 1.12e (owner's rule, 28 Nov 2026, working rule 3).** It runs only once in Phase 1,
 at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.10 ended with the quick profile
@@ -129,13 +133,13 @@ Done in 1.10c (ADR 0023):
 ## Working rules
 
 - One step at a time. Stop for the owner's "go" after each step.
-- Parts are pushed with `[skip ci]` after local tests pass; CI runs on the last commit of a whole step (rule 5).
+- Every commit runs CI (owner, 29 Nov 2026: never `[skip ci]`, and never quote that token in a message). Wait
+  for each push's CI and report it before going on.
 - Show any `sudo` or host install command and wait for approval. Pin every tool version.
 - Real logs are read-only and never enter the repo or a report. Use memory-only containers.
 - The leak scan must be empty before every push.
-- Use the quick test profile (`make test-e2e`, `make test-pipeline`) in every part and at the end of every
-  step. The full-size suite runs only once in Phase 1, at 1.12e (working rule 3, owner, 28 Nov 2026); earlier
-  only if a change could affect behaviour at large sizes, with the reason stated.
+- Locally: `make check`, the leak scan and the scenarios a change can affect (working rule 3, 30 Nov 2026). CI
+  runs the whole quick profile and the forward suite on every push. The full-size suite runs once, at 1.12e.
 - Do not delete anything, run `cargo clean` or prune Docker unless the owner says so.
 
 ## Commands

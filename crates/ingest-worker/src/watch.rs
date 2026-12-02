@@ -13,8 +13,10 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 /// A call, its deadline and its limit.
-type Mark = (&'static str, Instant, Duration);
-type Marks = HashMap<ThreadId, Vec<Mark>>;
+/// A call, its deadline, its limit and when it started.
+type Mark = (&'static str, Instant, Duration, Instant);
+/// Per thread: its name and its marks, innermost last.
+type Marks = HashMap<ThreadId, (String, Vec<Mark>)>;
 
 /// The calls in progress, per thread, and when each must have returned (Step 1.10d: the worker's commit
 /// runs on its own thread while the main thread polls, so each thread keeps its own marks). A thread's marks
@@ -42,9 +44,9 @@ impl Drop for Guard<'_> {
             .current
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(stack) = marks.get_mut(&self.thread) {
+        if let Some((_, stack)) = marks.get_mut(&self.thread) {
             stack.pop();
-            if let Some((_, deadline, limit)) = stack.last_mut() {
+            if let Some((_, deadline, limit, _)) = stack.last_mut() {
                 *deadline = (*deadline).max(Instant::now() + *limit);
             } else {
                 marks.remove(&self.thread);
@@ -71,13 +73,16 @@ impl Watch {
     /// Marks the start of `call` on this thread, which must return within `limit`.
     #[must_use]
     pub fn enter(&self, call: &'static str, limit: Duration) -> Guard<'_> {
-        let thread = std::thread::current().id();
+        let current = std::thread::current();
+        let thread = current.id();
+        let now = Instant::now();
         self.current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(thread)
-            .or_default()
-            .push((call, Instant::now() + limit, limit));
+            .or_insert_with(|| (current.name().unwrap_or("unnamed").to_owned(), Vec::new()))
+            .1
+            .push((call, now + limit, limit, now));
         Guard {
             watch: self,
             thread,
@@ -92,10 +97,27 @@ impl Watch {
         let marks = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         marks
             .values()
-            .filter_map(|stack| stack.last())
-            .filter(|(_, deadline, _)| now > *deadline)
-            .map(|(call, deadline, _)| (*call, now - *deadline))
+            .filter_map(|(_, stack)| stack.last())
+            .filter(|(_, deadline, _, _)| now > *deadline)
+            .map(|(call, deadline, _, _)| (*call, now - *deadline))
             .max_by_key(|(_, late)| *late)
+    }
+
+    /// Each thread's innermost call in progress and how long it has run at `now`, by thread name. For
+    /// diagnostics (Step 1.12c: the kafka-restart stall).
+    #[must_use]
+    pub fn snapshot(&self, now: Instant) -> Vec<(String, &'static str, Duration)> {
+        let marks = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<(String, &'static str, Duration)> = marks
+            .values()
+            .filter_map(|(name, stack)| {
+                stack.last().map(|(call, _, _, started)| {
+                    (name.clone(), *call, now.saturating_duration_since(*started))
+                })
+            })
+            .collect();
+        out.sort();
+        out
     }
 }
 

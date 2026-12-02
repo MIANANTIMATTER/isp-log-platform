@@ -192,6 +192,28 @@ rules that keep decision 1 and the id check exact:
   commit's own retries (300 + 30 seconds). With the watchdog's 5-second check it stays below
   `max.poll.interval.ms` (600 seconds), so the group never removes a worker for waiting. A compile-time check
   keeps these numbers in order. If the limit is passed, the watchdog ends the process (decision 15).
+- **A session's Kafka clients close under the watchdog (added 2026-11-29, Step 1.12c).** Dropping a consumer polls
+  until it has left its group, with no limit of its own, so a hang there would leave the worker silent. The close
+  now has a 60-second limit; past it the process ends and resumes from the committed offsets. The worker's
+  `/metrics` shows each thread's current Kafka call and how long it has run (`isp_worker_call_seconds`).
+- **Open question: a possible deadlock at revocation (owner's decision 29 Nov 2026: recorded, not changed).** The
+  revocation wait runs inside `poll`, so the rebalance cannot finish while it waits. If the open transaction's
+  `send_offsets_to_transaction` waited for that same rebalance, neither would move until the watchdog ended the
+  process (a safe restart). **It has not been observed.** The revocation wait has its own watchdog name
+  (`revocation_wait`) so that a stall shows which wait it was. In 38 local `kafka-restart` runs the watchdog ended
+  the worker 6 times, each on `send_offsets_to_transaction` hanging by itself after the broker restart (the known
+  librdkafka hang, D-39). Each time the worker resumed from the committed offsets and the run passed. In the 3
+  hangs where the two waits could be told apart, the main thread was in the ordinary join, not the revocation wait.
+  Kafka's KIP-447 would cover a moved partition without the wait; removing it is a change to this design and needs
+  its own evidence.
+- **The CI stall of 29 Nov 2026 is not explained.** There the worker made no progress for six minutes after the
+  broker answered, without a watchdog exit. Locally Kafka's coordinators answered 2.7 to 3.7 seconds (group) and
+  5.3 to 6.9 seconds (transaction) after the broker did, so slow coordinators do not explain it here. The test now
+  waits for both coordinators and records the times and the worker's failure timeline, so a recurrence in CI shows
+  where the time went.
+- **Still open:** `seed` (reading accepted ids back at start) keeps its 600-second limit, because a full topic can
+  take minutes. Its reads fail after 30 seconds without data, but its temporary reader's close is inside that
+  limit.
 - The watchdog keeps its marks per thread, so the main thread's `poll` neither hides nor clears the commit
   thread's mark. A nested wait gives the outer call its full limit again when it returns.
 - Memory: two batches can be held at once (each at most `max_batch_records` and `max_batch_bytes` of input,
