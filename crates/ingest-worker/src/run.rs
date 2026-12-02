@@ -229,6 +229,16 @@ fn create_consumer(
     Ok(consumer)
 }
 
+/// Names the `seed` call that failed: rust-rdkafka reports a timeout of either as `Meta data fetch error`.
+fn seed_error(call: &str, error: &KafkaError) -> WorkerError {
+    WorkerError::Io(format!("seed: {call}: kafka: {error}"))
+}
+
+/// The log line of a failed session, with its UTC time, so that a stall shows when each failure happened.
+fn session_failure_line(at: jiff::Timestamp, error: &WorkerError) -> String {
+    format!("isp-ingest-worker: {at:.3} replaying from committed offsets after: {error}")
+}
+
 /// Restores accepted ids from the records before the committed offsets.
 fn seed(
     consumer: &Worker,
@@ -245,11 +255,15 @@ fn seed(
         all.add_partition(topic, partition);
     }
     let _call = watch::enter("seed", SEED_LIMIT);
-    let committed = consumer.committed_offsets(all, KAFKA_TIMEOUT)?;
+    let committed = consumer
+        .committed_offsets(all, KAFKA_TIMEOUT)
+        .map_err(|e| seed_error("committed_offsets", &e))?;
     let mut ranges = Vec::new();
     for element in committed.elements() {
         if let Offset::Offset(end) = element.offset() {
-            let (low, _) = consumer.fetch_watermarks(topic, element.partition(), KAFKA_TIMEOUT)?;
+            let (low, _) = consumer
+                .fetch_watermarks(topic, element.partition(), KAFKA_TIMEOUT)
+                .map_err(|e| seed_error("fetch_watermarks", &e))?;
             let start = low.max(end.saturating_sub(settings.seed_records_per_partition));
             ranges.push((element.partition(), start, end));
         }
@@ -809,7 +823,7 @@ pub fn run(config: &Path, inventory: &Path, stop: &Arc<AtomicBool>) -> Result<()
             Err(error) => {
                 status.set_not_ready("Kafka session failed; replaying from the committed offsets");
                 metrics.session_failures.fetch_add(1, Ordering::Relaxed);
-                eprintln!("isp-ingest-worker: replaying from committed offsets after: {error}");
+                eprintln!("{}", session_failure_line(jiff::Timestamp::now(), &error));
                 std::thread::sleep(SESSION_BACKOFF);
             }
         }
@@ -889,6 +903,21 @@ mod tests {
                 .iter()
                 .any(|(thread, call, _)| *thread == me && *call == "close_consumer")
         );
+    }
+
+    #[test]
+    fn a_failed_session_logs_its_time_and_the_failed_seed_call() {
+        let timeout = KafkaError::MetadataFetch(RDKafkaErrorCode::OperationTimedOut);
+        let at: jiff::Timestamp = "2026-12-02T13:00:00.5Z".parse().expect("timestamp");
+        for call in ["committed_offsets", "fetch_watermarks"] {
+            assert_eq!(
+                session_failure_line(at, &seed_error(call, &timeout)),
+                format!(
+                    "isp-ingest-worker: 2026-12-02T13:00:00.500Z replaying from committed offsets after: \
+                     seed: {call}: kafka: Meta data fetch error: OperationTimedOut (Local: Timed out)"
+                )
+            );
+        }
     }
 
     #[test]
