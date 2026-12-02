@@ -65,12 +65,28 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
 
 Stage 2, dependencies (ADR 0027 addendum): pins in `deploy/ansible/artifacts.json`, one verifier, and the role
 `dependencies`. `scripts/deploy_image.py` builds the deploy test image, the only place anything is downloaded, under
-the owner's conditions (listed in the addendum). `make test-deploy` 13 of 13. A real target's download path is
-**not tested**. Open: sign our own RPMs? The Kafka signer fingerprint was not confirmed through a second channel.
+the owner's conditions (listed in the addendum). `make test-deploy` 13 of 13; CI green on 6d7d956.
 
-**Next: 1.12c2b**, Stage 3 (configure), with a `systemctl` stand-in that starts PostgreSQL and Kafka directly,
-offline checks for SELinux and firewalld, and a second run that changes nothing. Systemd and SELinux are proven
-only on the pilot machine.
+**Open decisions (owner, 2 Dec 2026):**
+- **Signing our own RPMs:** deferred to the Phase 3 release pipeline. Until then Stage 2 installs them unsigned,
+  after the bundle's SHA-256 check, with every repository disabled.
+- **Stage 2's download path on a real target is untested:** only installation from a prepared directory is tested.
+
+**Next: 1.12c2b**, Stage 3 (configure). The owner's go (2 Dec 2026) sets: a strictly labelled `systemctl`
+stand-in, `systemd-analyze verify` on the units, nothing claimed as tested that was not, stop and tell if a step
+needs more. Systemd and SELinux are proven only on the pilot machine.
+
+**Proposed split (longer than one step, working rule 2; awaiting the owner):**
+- **1.12c2b1, host configuration, no service started:** data directories and ownership, config and secret
+  permissions, alert rules, SELinux modules (offline in the test), firewalld 514 allowlist in monitor mode and the
+  internal-port check, unit drop-ins with CPU caps from the core count, a `kafka` account, unit and
+  `server.properties`, `systemd-analyze verify`, and a second run that changes nothing.
+- **1.12c2b2, stateful services, with the stand-in:** Kafka KRaft format (once) and topics, PostgreSQL initdb
+  (once), loopback only, roles, migrations 1 to 11 and the inventory, and a second run that changes nothing.
+
+**Found while reading for it:** no RPM or task creates the group `isp-monitor-ops` that `isp-monitor.service`
+runs with, and the repository has no Kafka unit or account. Both belong to 1.12c2b1. The offline SELinux check
+also needs `selinux-policy-targeted` in the deploy test image (a server has it).
 
 ## Step 1.12c2, as planned on 29 Nov
 

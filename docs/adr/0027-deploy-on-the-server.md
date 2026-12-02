@@ -76,15 +76,17 @@ that was not. If a download or checksum fails, or a step needs more than this, w
    mirror lists, which can send a download to any mirror, are removed. A real target uses its own Rocky
    repositories.
 3. **Kafka's signature** must be made by key `062C22C0F467AF9A02D512B5504473FAF80CBBCB`. The fingerprint was taken
-   from the first verification against Apache's `KEYS` file on 2 Dec 2026; it was not confirmed through a second
-   channel.
+   from the first verification against Apache's `KEYS` file on `archive.apache.org`. Compared on 2 Dec 2026: the
+   `KEYS` file linked by Apache's Kafka downloads page (`downloads.apache.org/kafka/KEYS`) lists the same
+   fingerprint, for Jiunn Yang Huang's apache.org key created 2026-09-16. The page itself prints no fingerprint,
+   both files are published by Apache, and `KEYS` does not say which release a key signed.
 4. **One verifier** (`roles/dependencies/files/verify_artifacts.py`) runs in the image build and on every Stage 2
    run, before anything is installed.
 5. **Only the listed packages are pinned.** Their dependencies come from Rocky's repositories, checked by Rocky's
    signature.
-6. **Our own RPMs are not signed.** They are installed in a transaction of their own with every repository
+6. **Our own RPMs are not signed** (deferred to the Phase 3 release pipeline, owner, 2 Dec 2026). They are installed in a transaction of their own with every repository
    disabled and the signature check skipped; preflight has already checked them against the bundle's
-   `SHA256SUMS`. Signing them needs a key and a decision.
+   `SHA256SUMS`.
 7. **`deploy.sh --artifacts DIR`** installs from a directory already on the target and downloads nothing. Without
    it, Stage 2 downloads from the pinned URLs.
 
