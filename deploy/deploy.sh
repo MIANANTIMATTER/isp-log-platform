@@ -18,11 +18,13 @@ TARGET="" VERSION="" DRY_RUN=false LOCAL=false BUILD_ONLY=""
 BUNDLE="/var/tmp/isp-deploy"
 BIN_DIR="${ISP_BIN_DIR:-$ROOT/target/x86_64-unknown-linux-musl/release}"
 INVENTORY=""
+ARTIFACTS=""
 
 usage() {
     sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
     echo "options: --target pilot|production --version X.Y.Z [--dry-run] [--local] [--bundle DIR] [--inventory FILE]" >&2
     echo "         [--build-bundle DIR]: only build the release bundle into DIR" >&2
+    echo "         [--artifacts DIR]: install dependencies from DIR on the target instead of downloading them" >&2
     exit 2
 }
 
@@ -35,6 +37,7 @@ while [ $# -gt 0 ]; do
         --bundle) BUNDLE="${2:-}"; shift 2 ;;
         --inventory) INVENTORY="${2:-}"; shift 2 ;;
         --build-bundle) BUILD_ONLY="${2:-}"; shift 2 ;;
+        --artifacts) ARTIFACTS="${2:-}"; shift 2 ;;
         --connect-logs) echo "--connect-logs (Stage 6) arrives in Step 1.12d" >&2; exit 2 ;;
         -h|--help) usage ;;
         *) echo "unknown option $1" >&2; usage ;;
@@ -57,6 +60,7 @@ run_local() {
     set +e
     ANSIBLE_CONFIG="$BUNDLE/ansible/ansible.cfg" ansible-playbook "${inventory[@]}" -c local \
         "$BUNDLE/ansible/site.yml" \
+        -e "isp_artifacts_dir=$ARTIFACTS" \
         -e "isp_target=$TARGET" -e "isp_version=$VERSION" -e "isp_dry_run=$DRY_RUN" -e "isp_bundle=$BUNDLE" \
         2>&1 | tee "$log"
     local code="${PIPESTATUS[0]}"
@@ -102,4 +106,6 @@ tar -C "$work" -czf "$work/isp-deploy.tar.gz" isp-deploy
 scp -q "$work/isp-deploy.tar.gz" "$account@$host:/var/tmp/isp-deploy.tar.gz"
 args=(--target "$TARGET" --version "$VERSION" --local --bundle /var/tmp/isp-deploy --inventory /var/tmp/isp-deploy/inventory.yml)
 if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+# A directory on the server holding artifacts already downloaded there (nothing is copied from this machine).
+if [ -n "$ARTIFACTS" ]; then args+=(--artifacts "$ARTIFACTS"); fi
 ssh -t "$account@$host" "sudo bash -c 'rm -rf /var/tmp/isp-deploy && tar -C /var/tmp -xzf /var/tmp/isp-deploy.tar.gz && bash /var/tmp/isp-deploy/deploy.sh ${args[*]}'"

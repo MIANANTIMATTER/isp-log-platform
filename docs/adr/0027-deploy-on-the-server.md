@@ -57,6 +57,59 @@ firewalld's and chronyd's state are stand-ins, because a container cannot run th
 - The secret files moved to `/etc/isp-log-platform/secrets/` in the example config, to match the RPMs, the SELinux
   `isp_secret_t` context and the units (they had been `/etc/isp-log/secrets/`).
 
+## Addendum: Stage 2, dependencies (Step 1.12c2a, 2026-12-02)
+
+### Conditions for downloads (owner, 29 Nov and 2 Dec 2026)
+
+The 1.12c2 and 1.12c3 test containers may go online only so far: downloads happen only while the test image is
+built, from the named hosts, with checksums from the vendors' own files; the Kafka SHA-512 is pinned in the
+repository and Apache's `.asc` signature verified; the Rocky mirror hosts are named and `gpgcheck` stays on;
+runtime containers have no route out; no privileged container and no Docker socket; nothing is claimed as tested
+that was not. If a download or checksum fails, or a step needs more than this, work stops and the owner is told.
+
+### Decisions
+
+1. **All pins are in `deploy/ansible/artifacts.json`:** URLs, SHA-512 and SHA-256 sums, signing key fingerprints
+   and the pinned Rocky package versions.
+2. **Hosts:** `archive.apache.org` (Kafka tarball, `.asc`, `KEYS`), `download.postgresql.org` (PostgreSQL 18.7
+   RPMs and the PGDG key) and, for the test image's Rocky packages, `dl.rockylinux.org` only. The base image's
+   mirror lists, which can send a download to any mirror, are removed. A real target uses its own Rocky
+   repositories.
+3. **Kafka's signature** must be made by key `062C22C0F467AF9A02D512B5504473FAF80CBBCB`. The fingerprint was taken
+   from the first verification against Apache's `KEYS` file on 2 Dec 2026; it was not confirmed through a second
+   channel.
+4. **One verifier** (`roles/dependencies/files/verify_artifacts.py`) runs in the image build and on every Stage 2
+   run, before anything is installed.
+5. **Only the listed packages are pinned.** Their dependencies come from Rocky's repositories, checked by Rocky's
+   signature.
+6. **Our own RPMs are not signed.** They are installed in a transaction of their own with every repository
+   disabled and the signature check skipped; preflight has already checked them against the bundle's
+   `SHA256SUMS`. Signing them needs a key and a decision.
+7. **`deploy.sh --artifacts DIR`** installs from a directory already on the target and downloads nothing. Without
+   it, Stage 2 downloads from the pinned URLs.
+
+### Evidence (`make test-deploy`)
+
+13 of 13 cases on 2 Dec 2026, in containers without a network. The 9 cases of 1.12c1 still pass, now in the new
+image.
+
+| Case | Result |
+|---|---|
+| Healthy host: Stage 2 installs the pinned Rocky packages, PostgreSQL 18.7, Kafka 4.3.2 (its tool runs on the installed Java) and the 6 platform packages; no platform or PostgreSQL unit is enabled | Pass |
+| The same host again: no Stage 2 task reports a change | Pass |
+| A damaged Kafka tarball, Kafka signature, PGDG package or Rocky package | Each blocked and named; nothing installed |
+
+The image build verified Kafka, 3 PGDG and 50 Rocky packages.
+
+**Found by the test:** the Rocky container base image lacks `rocky-release`'s systemd preset files, so installing
+`postgresql18-server` enabled `postgresql-18.service` there. The image build now restores them, as a server has
+them. Stage 2 relies on the server's presets for packages that are not ours.
+
+### Not tested
+
+The download path of a real target (the containers have no network), systemd running the services, and SELinux on
+a running kernel. The last two are proven only on the pilot machine.
+
 ## Rollback
 
 Delete the bundle on the server (`/var/tmp/isp-deploy`). Stages 0, 1 and 7 change nothing but the backup and

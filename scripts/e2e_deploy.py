@@ -7,7 +7,10 @@ stand-in on PATH: getenforce (no SELinux kernel), firewalld's state and chronyd'
 state the case asks for. The bundle is built by `deploy.sh --build-bundle`, exactly as for a real target.
 
 1.12c1 covers Stage 0 (preflight, read-only, collecting every failure), --dry-run, Stage 1 (backup) and
-Stage 7 (report). Fictional data only.
+Stage 7 (report). 1.12c2a adds Stage 2 (dependencies): the image (deploy_image.py, the only place anything is
+downloaded) holds the pinned artifacts in /srv/isp-artifacts, the containers have no network, a damaged artifact
+stops the run before anything is installed, and a second run changes nothing. A real target's download path is
+not exercised here. Fictional data only.
 """
 
 import argparse
@@ -18,11 +21,15 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deploy_image  # noqa: E402
 import e2e_forward as e  # noqa: E402
 
 VERSION = "0.1.0"
 MOUNTS = ["/data/parquet", "/data/quarantine", "/var/lib/kafka", "/var/lib/pgsql", "/srv/log-archive"]
-DEPLOY = "PATH=/shim:$PATH bash /var/tmp/isp-deploy/deploy.sh --target pilot --version 0.1.0 --local"
+DEPLOY = ("PATH=/shim:$PATH bash /var/tmp/isp-deploy/deploy.sh --target pilot --version 0.1.0 --local "
+          f"--artifacts {deploy_image.STORE}")
+# True while Stage 2 has installed nothing.
+NOTHING_INSTALLED = "! rpm -qa | grep -Eq '^(isp-|postgresql18|java-21)' && [ ! -e /opt/kafka ]"
 
 STAND_INS = r'''mkdir -p /shim /etc/isp-test
 cat > /shim/getenforce <<'EOF'
@@ -66,7 +73,7 @@ mkdir -p /srv/log-archive/2026/11/29/12 && touch /srv/log-archive/2026/11/29/12/
 def container(bundle, mounts=MOUNTS):
     tmpfs = {m: "size=64g" for m in mounts}
     cid = e.create("isp-e2e-deploy", {
-        "Image": e.IMAGE, "Cmd": ["sleep", "infinity"],
+        "Image": deploy_image.ensure_image(), "Cmd": ["sleep", "infinity"],
         "HostConfig": {"NetworkMode": "none", "Tmpfs": tmpfs, "Binds": [f"{bundle}:/bundle-src:ro"]},
     })
     e.start(cid)
@@ -75,7 +82,7 @@ def container(bundle, mounts=MOUNTS):
 
 
 def deploy(cid, extra=""):
-    return e.shell(cid, f"{DEPLOY} {extra} 2>&1", check=False, timeout=600)
+    return e.shell(cid, f"{DEPLOY} {extra} 2>&1", check=False, timeout=900)
 
 
 def case(bundle, name, breakage, expect, mounts=MOUNTS):
@@ -86,7 +93,7 @@ def case(bundle, name, breakage, expect, mounts=MOUNTS):
         if breakage:
             e.shell(cid, breakage)
         code, text = deploy(cid)
-        unchanged = e.shell(cid, "[ ! -e /var/backups/isp-log ] && ! rpm -qa | grep -q '^isp-'", check=False)[0] == 0
+        unchanged = e.shell(cid, f"[ ! -e /var/backups/isp-log ] && {NOTHING_INSTALLED}", check=False)[0] == 0
         found = [want for want in expect if want in text]
         return {"case": name, "blocked": code != 0, "named": len(found) == len(expect), "unchanged": unchanged,
                 "passed": code != 0 and len(found) == len(expect) and unchanged,
@@ -95,8 +102,49 @@ def case(bundle, name, breakage, expect, mounts=MOUNTS):
         e.clean_up()
 
 
+def artifact_case(bundle, name, damage, expect):
+    """A healthy host with one damaged artifact: Stage 2 must stop, name it and install nothing."""
+    cid = container(bundle)
+    try:
+        e.shell(cid, HEALTHY)
+        e.shell(cid, f"cd {deploy_image.STORE}\n{damage}")
+        code, text = deploy(cid)
+        nothing = e.shell(cid, NOTHING_INSTALLED, check=False)[0] == 0
+        named = "Artifact verification failed" in text and expect in text
+        passed = code != 0 and named and nothing
+        return {"case": name, "blocked": code != 0, "named": named, "nothing_installed": nothing, "passed": passed,
+                **({} if passed else {"output": text[-1500:]})}
+    finally:
+        e.clean_up()
+
+
+def changed_tasks(text, role):
+    """The tasks of `role` that Ansible reported as changed."""
+    changed, task = [], None
+    for line in text.splitlines():
+        if line.startswith("TASK ["):
+            task = line[6:line.index("]")]
+        elif line.startswith("changed:") and task and task.startswith(role + " : "):
+            changed.append(task)
+    return sorted(set(changed))
+
+
+def installed(cid):
+    """What Stage 2 must leave: the pinned packages and Kafka, our packages, nothing enabled."""
+    checks = {
+        "pinned_rocky_packages": "rpm -q java-21-openjdk-headless-21.0.13.1.2-1.2.el9 chrony-4.8-1.el9 tar-1.34-13.el9_8 "
+                                 "zstd-1.5.5-1.el9 smartmontools-7.2-11.el9 firewalld-1.3.4-20.el9_8",
+        "postgresql_18_7": "/usr/pgsql-18/bin/postgres --version | grep -q ' 18\\.7'",
+        "kafka_4_3_2": "/opt/kafka/bin/kafka-topics.sh --version | grep -q '^4\\.3\\.2'",
+        "platform_packages": "[ $(rpm -qa | grep -c '^isp-') -eq 6 ]",
+        "nothing_enabled": "! ls /etc/systemd/system/*.wants/ 2>/dev/null | grep -Eq '^(isp-|postgresql)'",
+    }
+    return {name: e.shell(cid, script, check=False)[0] == 0 for name, script in checks.items()}
+
+
 def healthy_runs(bundle):
-    """Dry run: the plan and no change. Full run (stages 0, 1 and 7): a backup and a report."""
+    """Dry run: the plan and no change. Full run (stages 0, 1, 2 and 7): a backup, the dependencies and a report.
+    A second run changes nothing in Stage 2."""
     cid = container(bundle)
     try:
         e.shell(cid, HEALTHY)
@@ -104,7 +152,7 @@ def healthy_runs(bundle):
                          check=False)[0] == 0
         code, text = deploy(cid, "--dry-run")
         dry = {"exit": code, "plan": "Preflight failures: 0" in text and "first install" in text,
-               "unchanged": e.shell(cid, "[ ! -e /var/backups/isp-log ]", check=False)[0] == 0}
+               "unchanged": e.shell(cid, f"[ ! -e /var/backups/isp-log ] && {NOTHING_INSTALLED}", check=False)[0] == 0}
         code, text = deploy(cid)
         backups = e.shell(cid, "ls -d /var/backups/isp-log/*/ | wc -l", check=False)[1].strip()
         backed_up = e.shell(cid, "b=$(ls -d /var/backups/isp-log/*/ | head -1); "
@@ -113,12 +161,16 @@ def healthy_runs(bundle):
         report = e.shell(cid, "ls /var/log/isp-log/deploy-*.txt | wc -l; grep -c 'rsyslog:  not touched' "
                               "/var/log/isp-log/deploy-*.txt", check=False)[1].split()
         run_log = e.shell(cid, "ls /var/log/isp-log/deploy-run-*.log | wc -l", check=False)[1].strip()
-        # A second run backs up again (every run does) and changes nothing else.
-        again, _ = deploy(cid)
+        stage2 = installed(cid)
+        first_changes = len(changed_tasks(text, "dependencies"))
+        # A second run backs up and reports again (every run does) and changes nothing else.
+        again, second = deploy(cid)
+        second_changes = changed_tasks(second, "dependencies")
         full = {"exit": code, "backed_up": backed_up and backups == "1", "report": report == ["1", "1"],
-                "run_logs": run_log, "second_run_exit": again}
+                "run_logs": run_log, "stage2": stage2, "stage2_changes_first_run": first_changes,
+                "second_run_exit": again, "stage2_changes_second_run": second_changes}
         passed = syntax and dry["exit"] == 0 and dry["plan"] and dry["unchanged"] and code == 0 and full["backed_up"] \
-            and full["report"] and again == 0
+            and full["report"] and all(stage2.values()) and first_changes > 0 and again == 0 and not second_changes
         return {"case": "healthy host", "syntax_check": syntax, "dry_run": dry, "full_run": full, "passed": passed,
                 **({} if passed else {"output": text[-1500:]})}
     finally:
@@ -143,8 +195,18 @@ def main():
         for path in bundle.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.suffix in ("", ".sh") else 0o644)
         try:
-            e.ensure_image()
+            deploy_image.ensure_image()
             rows.append(healthy_runs(bundle))
+            kafka = "kafka/kafka_2.13-4.3.2.tgz"
+            rows.append(artifact_case(bundle, "damaged Kafka tarball", f"echo x >> {kafka}",
+                                      "SHA512 does not match the pin"))
+            rows.append(artifact_case(bundle, "damaged Kafka signature",
+                                      f"printf 'not a signature\\n' > {kafka}.asc", ".asc signature does not verify"))
+            rows.append(artifact_case(bundle, "damaged PGDG package",
+                                      "echo x >> $(ls pgdg/postgresql18-server-*.rpm)", "SHA256 does not match the pin"))
+            rows.append(artifact_case(bundle, "damaged Rocky package",
+                                      "f=$(ls rocky/zstd-*.rpm); printf 'XXXX' | dd of=$f bs=1 seek=$(( $(stat -c %s $f) / 2 )) "
+                                      "conv=notrunc status=none", "not signed by RPM-GPG-KEY-Rocky-9, or damaged"))
             rows.append(case(bundle, "SELinux permissive", "echo Permissive > /etc/isp-test/selinux",
                              ["SELinux is Permissive"]))
             rows.append(case(bundle, "missing mount", "", ["/data/quarantine is not a mount point"],

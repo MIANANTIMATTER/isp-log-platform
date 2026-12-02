@@ -1,0 +1,140 @@
+---
+# Stage 2: dependencies (DEPLOYMENT_AUTOMATION_SPEC section 3, Step 1.12c2a). Pinned versions only
+# (artifacts.json). Everything is verified before anything is installed from it, on every run.
+#
+# isp_artifacts_dir empty (a real target): the artifacts are downloaded from the pinned URLs, and the Rocky
+# packages come from the server's own Rocky repositories, with their signature check on.
+# isp_artifacts_dir set: nothing is downloaded; every artifact, with the Rocky packages and their dependencies,
+# is already in that directory. The test containers, which have no network, run this way.
+
+- name: The pinned artifacts
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/artifacts.json"
+
+- name: Where the artifacts are
+  ansible.builtin.set_fact:
+    isp_artifacts: "{{ isp_artifacts_dir if isp_artifacts_dir | length > 0 else isp_download_dir }}"
+
+- name: Download the artifacts from the pinned URLs
+  when: isp_artifacts_dir | length == 0
+  block:
+    - name: Download directories
+      ansible.builtin.file:
+        path: "{{ isp_download_dir }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [kafka, pgdg]
+
+    - name: Download the Kafka tarball, checked against the pinned SHA-512
+      ansible.builtin.get_url:
+        url: "{{ isp_kafka.url }}"
+        dest: "{{ isp_download_dir }}/kafka/{{ isp_kafka.file }}"
+        checksum: "sha512:{{ isp_kafka.sha512 }}"
+        mode: "0644"
+
+    - name: Download Apache's signature and KEYS file
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "{{ isp_download_dir }}/kafka/{{ item.file }}"
+        mode: "0644"
+      loop:
+        - { url: "{{ isp_kafka.signature_url }}", file: "{{ isp_kafka.file }}.asc" }
+        - { url: "{{ isp_kafka.keys_url }}", file: KEYS }
+
+    - name: Download the PGDG key and packages, checked against the pinned SHA-256 sums
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "{{ isp_download_dir }}/pgdg/{{ item.file }}"
+        checksum: "sha256:{{ item.sha256 }}"
+        mode: "0644"
+      loop: "{{ [isp_pgdg_key] + isp_pgdg_rpms }}"
+      loop_control:
+        label: "{{ item.file }}"
+
+- name: Verify every artifact before anything is installed
+  ansible.builtin.command: >-
+    python3 -I {{ role_path }}/files/verify_artifacts.py {{ playbook_dir }}/artifacts.json {{ isp_artifacts }}
+  register: isp_verified
+  changed_when: false
+  failed_when: false
+
+- name: A bad artifact stops the deployment
+  ansible.builtin.fail:
+    msg: "Artifact verification failed; nothing was installed: {{ isp_verified.stdout_lines + isp_verified.stderr_lines }}"
+  when: isp_verified.rc != 0
+
+- name: Trust the Rocky and the pinned PGDG signing keys
+  ansible.builtin.rpm_key:
+    key: "{{ item }}"
+    state: present
+  loop:
+    - /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9
+    - "{{ isp_artifacts }}/pgdg/{{ isp_pgdg_key.file }}"
+
+- name: Install the pinned Rocky and PGDG packages from the verified directory
+  when: isp_artifacts_dir | length > 0
+  block:
+    - name: The Rocky packages in the directory
+      ansible.builtin.find:
+        paths: "{{ isp_artifacts }}/rocky"
+        patterns: "*.rpm"
+      register: isp_rocky_files
+
+    - name: Install them, signatures checked, no repository used
+      ansible.builtin.dnf:
+        name: >-
+          {{ (isp_rocky_files.files | map(attribute='path') | sort)
+             + (isp_pgdg_rpms | map(attribute='file') | map('regex_replace', '^', isp_artifacts ~ '/pgdg/') | list) }}
+        state: present
+        disablerepo: "*"
+        install_weak_deps: false
+
+- name: Install the pinned Rocky and PGDG packages on a real target
+  when: isp_artifacts_dir | length == 0
+  block:
+    - name: Pinned Rocky packages from the server's repositories, signatures checked
+      ansible.builtin.dnf:
+        name: "{{ isp_rocky_packages }}"
+        state: present
+        install_weak_deps: false
+
+    - name: The verified PGDG packages, signatures checked
+      ansible.builtin.dnf:
+        name: "{{ isp_pgdg_rpms | map(attribute='file') | map('regex_replace', '^', isp_artifacts ~ '/pgdg/') | list }}"
+        state: present
+        install_weak_deps: false
+
+- name: Unpack the verified Kafka tarball
+  ansible.builtin.shell: |
+    set -eu
+    rm -rf {{ isp_kafka_root }}/.kafka-unpack
+    mkdir -p {{ isp_kafka_root }}/.kafka-unpack
+    tar -xzf {{ isp_artifacts }}/kafka/{{ isp_kafka.file }} -C {{ isp_kafka_root }}/.kafka-unpack --no-same-owner
+    mv {{ isp_kafka_root }}/.kafka-unpack/{{ isp_kafka.directory }} {{ isp_kafka_root }}/
+    rmdir {{ isp_kafka_root }}/.kafka-unpack
+  args:
+    creates: "{{ isp_kafka_root }}/{{ isp_kafka.directory }}"
+
+- name: Point kafka at the pinned version
+  ansible.builtin.file:
+    src: "{{ isp_kafka_root }}/{{ isp_kafka.directory }}"
+    dest: "{{ isp_kafka_root }}/kafka"
+    state: link
+
+- name: The release's RPMs
+  ansible.builtin.find:
+    paths: "{{ isp_bundle }}/rpms"
+    patterns: "*.rpm"
+  register: isp_release_rpms
+
+# Our RPMs are not signed. Preflight checked them against the bundle's SHA256SUMS. No repository is enabled in
+# this transaction, so the skipped signature check covers these files only.
+- name: Install the platform's packages from the release
+  ansible.builtin.dnf:
+    name: "{{ isp_release_rpms.files | map(attribute='path') | sort }}"
+    state: present
+    disablerepo: "*"
+    disable_gpg_check: true
+    install_weak_deps: false

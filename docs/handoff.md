@@ -61,7 +61,18 @@ at Step 1.12e before the pilot acceptance, not at the end of each step. Step 1.1
      once.
    - **Not replayed:** truncated originals wait for D-08.
 
-## Next: Step 1.12c2
+## 1.12c2a done (2 Dec 2026)
+
+Stage 2, dependencies (ADR 0027 addendum): pins in `deploy/ansible/artifacts.json`, one verifier, and the role
+`dependencies`. `scripts/deploy_image.py` builds the deploy test image, the only place anything is downloaded, under
+the owner's conditions (listed in the addendum). `make test-deploy` 13 of 13. A real target's download path is
+**not tested**. Open: sign our own RPMs? The Kafka signer fingerprint was not confirmed through a second channel.
+
+**Next: 1.12c2b**, Stage 3 (configure), with a `systemctl` stand-in that starts PostgreSQL and Kafka directly,
+offline checks for SELinux and firewalld, and a second run that changes nothing. Systemd and SELinux are proven
+only on the pilot machine.
+
+## Step 1.12c2, as planned on 29 Nov
 
 - **1.12a1 ✅** every unit: `CPUWeight`/`IOWeight` 50, `Nice=5`, `OOMScoreAdjust=300` (rsyslog keeps the defaults,
   so it wins), `MemoryHigh` below `MemoryMax`, `CPUQuota` caps (placeholders until the cores are known, D-18;

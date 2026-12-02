@@ -14,5 +14,7 @@
       tags: [preflight, stage0]
     - role: backup
       tags: [backup, stage1]
+    - role: dependencies
+      tags: [dependencies, stage2]
     - role: report
       tags: [report, stage7]

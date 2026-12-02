@@ -31,6 +31,12 @@ isp_version: "0.0.0"
 isp_target: pilot
 isp_dry_run: false
 
+# Stage 2. Empty: download the pinned artifacts (artifacts.json) into isp_download_dir. Set (deploy.sh
+# --artifacts): install from that directory and download nothing.
+isp_artifacts_dir: ""
+isp_download_dir: /var/cache/isp-artifacts
+isp_kafka_root: /opt
+
 # Backups and reports.
 isp_backup_root: /var/backups/isp-log
 isp_report_dir: /var/log/isp-log
