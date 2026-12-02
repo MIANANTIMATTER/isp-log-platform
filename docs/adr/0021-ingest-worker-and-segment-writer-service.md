@@ -211,6 +211,16 @@ rules that keep decision 1 and the id check exact:
   5.3 to 6.9 seconds (transaction) after the broker did, so slow coordinators do not explain it here. The test now
   waits for both coordinators and records the times and the worker's failure timeline, so a recurrence in CI shows
   where the time went.
+- **What the CI log suggests (checked 2026-12-02).** The broker answered at 08:25:50 and the scenario reached its
+  limit 374 seconds later, with 11 worker session failures; the four log lines kept were all
+  `Meta data fetch error: OperationTimedOut`. rust-rdkafka reports a timeout of `committed_offsets` and of
+  `fetch_watermarks` with that text, and `seed` calls both with a 30-second limit; with the 2-second backoff that
+  is 32 seconds a session. So the worker was probably retrying and failing in `seed`, not hung in one call, which
+  fits the watchdog staying quiet. **This is inferred:** the saved log has no time for each failure, does not say
+  which call failed, and does not show why Kafka did not answer. The close limits above would not change it.
+- **Local runs of the committed change (2026-12-02):** `kafka-restart` passed 10 of 10; the watchdog ended the
+  worker twice, both on `send_offsets_to_transaction`; the coordinators answered after 2.9 to 5.2 seconds (group)
+  and 5.5 to 8.0 seconds (transaction); the longest `seed` seen was 5.9 seconds.
 - **Still open:** `seed` (reading accepted ids back at start) keeps its 600-second limit, because a full topic can
   take minutes. Its reads fail after 30 seconds without data, but its temporary reader's close is inside that
   limit.

@@ -12,6 +12,9 @@ minutes after Kafka came back. Locally the watchdog fired in 2 of 30 runs, both 
 thread's current call; the test waits for Kafka's group and transaction coordinators and records how long they
 took. Not changed (owner's decision B): the revocation wait; a possible deadlock there is recorded as an open
 question. ADR 0021 decision 16 has the details.
+**2 Dec 2026:** the CI log suggests repeated 32-second session failures in `seed`, not one hung call (inferred,
+not proven; the change above would not fix that). Locally `make check` (302 passed), `clean`, `repeated-ids`,
+`rebalance` and `kafka-restart` 10 of 10 passed. 1.12c2a starts only after CI is green.
 
 **Tests (working rule 3, owner, updated 30 Nov 2026; also in `CLAUDE.md`).** CI runs the whole pipeline quick
 profile and the forward quick suite on every push. Locally only `make check`, the leak scan and the scenarios a
