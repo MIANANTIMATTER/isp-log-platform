@@ -223,6 +223,18 @@ rules that keep decision 1 and the id check exact:
 - **Local runs of the committed change (2026-12-02):** `kafka-restart` passed 10 of 10; the watchdog ended the
   worker twice, both on `send_offsets_to_transaction`; the coordinators answered after 2.9 to 5.2 seconds (group)
   and 5.5 to 8.0 seconds (transaction); the longest `seed` seen was 5.9 seconds.
+- **The stall explained in part (2 and 3 Dec 2026).** Reproduced on the laptop at CI's size with 2 CPUs per
+  container (3 stalls in 22 runs). Every failure is `seed: committed_offsets`; librdkafka asks a `read_committed`
+  consumer's committed offsets as stable ones and retries "unstable" until its timeout. At the stall the
+  transaction coordinator holds nothing open, and the group's committed offsets sum to the records committed
+  before the kill (4,471, the same in every stall because the scenario kills at a fixed point of a fixed input).
+  **A new worker process does not recover:** the state is in Kafka. Aborting the hanging transactions with
+  Kafka's tool let the same process recover, but 242 records then had two outputs in `normalized.events`: the
+  transaction had most likely committed its output, and only its offsets were left unstable. The segment
+  writer kept each record once in the segments. Kafka 4.3.2 runs with `transaction.version` 2 and `group.version`
+  1. **The cause is investigated on the pilot (owner, 3 Dec 2026)**, not on the laptop.
+  - **Detection:** `isp_worker_committed_offsets_failing_seconds` and the `OffsetsUnstable` alert (10 minutes).
+  - **Remedy:** none automatic. The runbook keeps the abort as a last resort, with its consequence.
 - **Still open:** `seed` (reading accepted ids back at start) keeps its 600-second limit, because a full topic can
   take minutes. Its reads fail after 30 seconds without data, but its temporary reader's close is inside that
   limit.

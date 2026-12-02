@@ -255,9 +255,22 @@ fn seed(
         all.add_partition(topic, partition);
     }
     let _call = watch::enter("seed", SEED_LIMIT);
-    let committed = consumer
-        .committed_offsets(all, KAFKA_TIMEOUT)
-        .map_err(|e| seed_error("committed_offsets", &e))?;
+    let committed = match consumer.committed_offsets(all, KAFKA_TIMEOUT) {
+        Ok(committed) => {
+            metrics.offsets_failing_since_ms.store(0, Ordering::Relaxed);
+            committed
+        }
+        Err(e) => {
+            // The first failure in a row starts the clock; later ones keep it.
+            let _ = metrics.offsets_failing_since_ms.compare_exchange(
+                0,
+                crate::metrics::unix_ms(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return Err(seed_error("committed_offsets", &e));
+        }
+    };
     let mut ranges = Vec::new();
     for element in committed.elements() {
         if let Offset::Offset(end) = element.offset() {

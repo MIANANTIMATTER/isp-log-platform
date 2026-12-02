@@ -58,6 +58,16 @@ rules:
     condition: {above_minutes: 10, window_seconds: 300, for_seconds: 300}
     severity: warning
     notify: [noc]
+  # The worker cannot read its committed offsets: a transactional offset commit left unstable in Kafka after a
+  # broker crash (ADR 0021, 2 Dec 2026). PipelineDown also fires, but does not say why. Do not abort the Kafka
+  # transaction without reading the runbook (ingest-pipeline.md section 7).
+  - id: offsets_unstable
+    description: The ingest worker has not read its committed offsets for more than 10 minutes
+    check: offsets_unstable
+    where: {service: isp-ingest-worker}
+    condition: {above_minutes: 10}
+    severity: critical
+    notify: [noc]
   - id: quarantine_spike
     description: More than 20% of the records in 5 minutes were quarantined
     check: quarantine_spike

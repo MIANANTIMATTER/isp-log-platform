@@ -35,10 +35,13 @@ pub enum Check {
     NatPoolMismatch,
     /// Lines arrived that match no device in the inventory.
     UnknownSender,
+    /// The ingest worker has failed to read its committed offsets for too long (a stuck transactional offset
+    /// commit, ADR 0021, 2 Dec 2026).
+    OffsetsUnstable,
 }
 
 /// Every built-in check.
-pub const CHECKS: [Check; 8] = [
+pub const CHECKS: [Check; 9] = [
     Check::DeviceSilent,
     Check::DeviceAllQuarantined,
     Check::ServiceNotReady,
@@ -47,6 +50,7 @@ pub const CHECKS: [Check; 8] = [
     Check::QuarantineSpike,
     Check::NatPoolMismatch,
     Check::UnknownSender,
+    Check::OffsetsUnstable,
 ];
 
 impl Check {
@@ -62,6 +66,7 @@ impl Check {
             Self::QuarantineSpike => "quarantine_spike",
             Self::NatPoolMismatch => "nat_pool_mismatch",
             Self::UnknownSender => "unknown_sender",
+            Self::OffsetsUnstable => "offsets_unstable",
         }
     }
 
@@ -75,7 +80,9 @@ impl Check {
     fn filters(self) -> (bool, bool, bool) {
         match self {
             Self::DiskUsedPercent => (true, false, false),
-            Self::ServiceNotReady | Self::ConsumerLag => (false, true, false),
+            Self::ServiceNotReady | Self::ConsumerLag | Self::OffsetsUnstable => {
+                (false, true, false)
+            }
             Self::DeviceSilent | Self::DeviceAllQuarantined | Self::NatPoolMismatch => {
                 (false, false, true)
             }
@@ -305,6 +312,9 @@ impl Rule {
             Check::ConsumerLag if c.above.is_none() && c.above_minutes.is_none() => {
                 refuse("consumer_lag needs condition.above or condition.above_minutes".to_owned())
             }
+            Check::OffsetsUnstable if c.above_minutes.is_none() => {
+                refuse("offsets_unstable needs condition.above_minutes".to_owned())
+            }
             Check::ServiceNotReady if self.filter.service.is_empty() => {
                 refuse("service_not_ready needs where.service".to_owned())
             }
@@ -314,10 +324,14 @@ impl Rule {
                     check.name()
                 ))
             }
-            _ if c.above_minutes.is_some() && check != Check::ConsumerLag => refuse(format!(
-                "condition.above_minutes is only for consumer_lag, not {}",
-                check.name()
-            )),
+            _ if c.above_minutes.is_some()
+                && !matches!(check, Check::ConsumerLag | Check::OffsetsUnstable) =>
+            {
+                refuse(format!(
+                    "condition.above_minutes is only for consumer_lag and offsets_unstable, not {}",
+                    check.name()
+                ))
+            }
             _ if c.min_records.is_some() && check != Check::QuarantineSpike => refuse(format!(
                 "condition.min_records is only for quarantine_spike, not {}",
                 check.name()
@@ -434,7 +448,7 @@ mod tests {
     fn the_shipped_rules_file_is_valid_and_uses_every_check() {
         let file = RulesFile::parse(SHIPPED, &groups()).expect("shipped rules");
         let checks: BTreeSet<Check> = file.rules.iter().map(|r| r.check).collect();
-        assert_eq!(checks.len(), 8, "{checks:?}");
+        assert_eq!(checks.len(), CHECKS.len(), "{checks:?}");
         let alerts: BTreeSet<&str> = file.rules.iter().map(|r| r.alert.as_str()).collect();
         for name in [
             "DeviceSilent",
@@ -442,6 +456,7 @@ mod tests {
             "PipelineDown",
             "NatPoolMismatch",
             "UnknownSenderSeen",
+            "OffsetsUnstable",
         ] {
             assert!(alerts.contains(name), "{name} in {alerts:?}");
         }

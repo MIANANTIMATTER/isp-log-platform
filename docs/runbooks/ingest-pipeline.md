@@ -208,6 +208,7 @@ and compares the exact bytes with `raw_message`. It reads the archive only and p
 | Worker log says a Kafka call "has not returned ... after its deadline; exiting" | The watchdog ended the worker because the Kafka client blocked (D-39). systemd starts it again, and it resumes at the committed offsets | Nothing, unless it repeats. Then check Kafka |
 | Writer crash | Uncommitted files move to `.superseded/<run>/` at the next start | Nothing. Review `.superseded/` and remove it only by an owner decision |
 | Kafka down | Both services retry. Nothing is committed | Fix Kafka |
+| **`OffsetsUnstable`**: the worker log repeats `seed: committed_offsets: ... OperationTimedOut` every ~32 s, and `isp_worker_committed_offsets_failing_seconds` keeps rising | After a hard Kafka crash, a transaction's offset commit was left unstable in Kafka. The worker reads only stable offsets, so it waits, and **restarting the worker does not help** (shown 2 Dec 2026, ADR 0021). Nothing is lost: the records wait in `raw.syslog` within its retention | See **Stuck committed offsets** below. **Do not abort the Kafka transaction except as a last resort** |
 | PostgreSQL down | The writer stops committing and retries. Nothing becomes searchable | Fix PostgreSQL |
 | Free space below `min_free_space_percent` | The writer stops reading. Kafka keeps the input | Free space before Kafka retention (24 h) runs out |
 | The writer logs an offset out of range | Kafka has already deleted input the writer has not stored. **It never skips silently** | Escalate. Backfill from the archive (Step 1.10) |
@@ -218,6 +219,27 @@ and compares the exact bytes with `raw_message`. It reads the archive only and p
 | A router sends garbage, binary bytes or a clock jump | Each line is kept and quarantined with its reason, such as `UNSUPPORTED_FORMAT`, `INVALID_UTF8` or `CLOCK_SKEW` in enforce mode. Nothing is dropped (tested by the `hostile-input` scenario) | Review `isp-catalog quarantine-list` by device. Replay after a fix |
 | A line above rsyslog's `maxMessageSize` (8 KiB) | rsyslog splits it into several messages. Each piece is archived, forwarded and quarantined (`MESSAGE_TOO_LARGE`, `TRUNCATED_MESSAGE`, `MISSING_SYSLOG_HEADER`). The whole line survives only as those pieces in the archive | Nothing is lost. Raise `maxMessageSize` only by an owner decision |
 | NAT addresses outside a router's pool (a storm) | Enforce mode quarantines each as `NAT_POOL_MISMATCH`; monitor mode flags them. The `NatPoolMismatch` alert names the device | Check the router's NAT pools in the inventory (D-30) |
+
+### Stuck committed offsets (`OffsetsUnstable`)
+
+Found on 2 Dec 2026 by killing Kafka mid-transaction in tests (ADR 0021). Its cause is not settled; it is
+investigated on the pilot (acceptance table, open items).
+
+1. **Leave the worker alone.** A restart does not clear it. Note the time the alert fired.
+2. **Escalate** with the worker log and `kafka-transactions.sh --bootstrap-server 127.0.0.1:9092 list`.
+   Watch `raw.syslog`'s retention: the records wait there, and are lost only if retention runs out first.
+3. **Last resort only, with the owner's approval:** abort the stuck transaction with Kafka's own command.
+   ```bash
+   B=--bootstrap-server; S=127.0.0.1:9092; T=/opt/kafka/bin/kafka-transactions.sh
+   $T $B $S find-hanging --broker-id 1 --max-transaction-timeout 1      # topic, partition, start offset
+   $T $B $S abort --topic <topic> --partition <p> --start-offset <offset>   # for each row
+   ```
+   **The consequence:** the transaction had most likely committed its output already, so aborting its offsets
+   makes the worker process those records again. **Some records then appear twice in `normalized.events`.**
+   In the one test (242 records), the segment writer kept each record once in the segments and catalog:
+   **no record was lost or doubled in search.** Afterwards run `isp-segment-writer reconcile` and expect
+   `with_multiple_outputs` above 0 (the copies in the topic) but `parsed_in_multiple_rows` at 0; anything else
+   is an incident.
 
 ## 8. Roll back
 
@@ -234,6 +256,7 @@ binaries to verify them, so keep those binaries.
 | Signal | Action |
 |---|---|
 | `isp_worker_session_failures_total` or `isp_writer_session_failures_total` rising | Check the service log, Kafka and PostgreSQL |
+| `isp_worker_committed_offsets_failing_seconds` above 0 for minutes | The worker cannot read its committed offsets; `OffsetsUnstable` fires after 10 minutes (section 7) |
 | `isp_worker_repeated_ids_total` rising steadily | The forward is retrying often. Check `isp-forward` |
 | `isp_worker_forgotten_ids_total` above 0 | The id memory is full. A late retry could pass unnoticed, but reconciliation still finds it |
 | `isp_writer_disk_pause_seconds_total` rising | Disk is low. Act before Kafka retention runs out |

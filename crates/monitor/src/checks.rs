@@ -570,6 +570,43 @@ fn consumer_lag(rule: &Rule, state: &mut RuleState, view: &View<'_>) -> Checked 
 }
 
 /// Share of the worker's records quarantined over the window, once the window holds `min_records`.
+/// The ingest worker's `isp_worker_committed_offsets_failing_seconds` above `above_minutes`.
+fn offsets_unstable(rule: &Rule, view: &View<'_>) -> Checked {
+    let above = rule.condition.above_minutes.unwrap_or(f64::INFINITY);
+    let workers: Vec<&String> = view
+        .targets
+        .keys()
+        .filter(|name| service_matches(&rule.filter.service, name))
+        .filter(|name| name.split_once('@').map_or(name.as_str(), |(base, _)| base) == WORKER)
+        .collect();
+    if workers.is_empty() {
+        return Err("no configured ingest worker matches where.service".to_owned());
+    }
+    let (mut findings, mut silent) = (Vec::new(), Vec::new());
+    for name in workers {
+        let Some(seconds) = view
+            .fresh(name, "isp_worker_committed_offsets_failing_seconds")
+            .first()
+            .map(|(_, r)| r.value)
+        else {
+            silent.push(name.as_str());
+            continue;
+        };
+        let minutes = seconds / 60.0;
+        if minutes > above {
+            let summary = format!(
+                "{name} has not read its committed offsets for {minutes:.0} min, threshold {above} min; \
+                 see the runbook before aborting any Kafka transaction"
+            );
+            findings.push(finding(rule, None, name, summary, minutes));
+        }
+    }
+    if findings.is_empty() && !silent.is_empty() {
+        return Err(format!("{} did not answer", silent.join(", ")));
+    }
+    Ok(findings)
+}
+
 fn quarantine_spike(rule: &Rule, state: &mut RuleState, view: &View<'_>) -> Checked {
     if !view.answered(WORKER) {
         return Err(not_answering(WORKER));
@@ -759,6 +796,7 @@ impl Evaluator {
                     Check::QuarantineSpike => quarantine_spike(rule, state, view),
                     Check::NatPoolMismatch => nat_pool_mismatch(rule, state, view),
                     Check::UnknownSender => unknown_sender(rule, state, view),
+                    Check::OffsetsUnstable => offsets_unstable(rule, view),
                 };
                 let (missing, findings) = match checked {
                     Ok(findings) => (None, findings),
@@ -1173,6 +1211,45 @@ mod tests {
             vec![sample("isp_worker_consumer_lag_records", &[], 113.0)],
         );
         assert_eq!(fake.subjects(START), [WORKER]);
+    }
+
+    #[test]
+    fn offsets_unstable_fires_only_past_its_minutes_and_needs_the_worker() {
+        let rule = "  - {id: offsets_unstable, check: offsets_unstable, where: {service: isp-ingest-worker}, condition: {above_minutes: 10}, severity: critical, notify: [noc]}\n";
+        let mut fake = Fake::new(rule);
+        let failing = |seconds| {
+            vec![sample(
+                "isp_worker_committed_offsets_failing_seconds",
+                &[],
+                seconds,
+            )]
+        };
+        fake.answer(WORKER, START, failing(0.0));
+        assert!(fake.subjects(START).is_empty());
+        fake.answer(WORKER, START + MINUTE, failing(600.0));
+        assert!(
+            fake.subjects(START + MINUTE).is_empty(),
+            "10 min is not above 10"
+        );
+        fake.answer(WORKER, START + 2 * MINUTE, failing(660.0));
+        let outcome = fake.evaluate(START + 2 * MINUTE);
+        assert_eq!(outcome.findings.len(), 1);
+        assert!(
+            outcome.findings[0]
+                .summary
+                .contains("for 11 min, threshold 10 min"),
+            "{}",
+            outcome.findings[0].summary
+        );
+        // It reads them again.
+        fake.answer(WORKER, START + 3 * MINUTE, failing(0.0));
+        assert!(fake.subjects(START + 3 * MINUTE).is_empty());
+        fake.fail(WORKER);
+        let outcome = fake.evaluate(START + 4 * MINUTE);
+        assert_eq!(
+            outcome.missing.as_deref(),
+            Some("isp-ingest-worker did not answer")
+        );
     }
 
     fn worker_totals(parsed: f64, quarantined: f64) -> Vec<Sample> {

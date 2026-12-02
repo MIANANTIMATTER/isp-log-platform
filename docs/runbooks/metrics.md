@@ -54,7 +54,7 @@ and treats a drop as a restart. Gauges are current values.
 | Consumer lag (gauge, records) | — | `isp_worker_consumer_lag_records` | `isp_writer_consumer_lag_records` |
 | Disk free (gauges) | — | — | `isp_writer_disk_free_bytes`, `isp_writer_disk_free_percent` |
 | Ready (gauge, 0 or 1) | use `/ready` | `isp_worker_ready` | `isp_writer_ready` |
-| Failures | `isp_forward_batches_failed_total`, `isp_forward_kafka_failed_total` | `isp_worker_session_failures_total` | `isp_writer_session_failures_total`, `isp_writer_disk_pause_seconds_total` |
+| Failures | `isp_forward_batches_failed_total`, `isp_forward_kafka_failed_total` | `isp_worker_session_failures_total`, `isp_worker_committed_offsets_failing_seconds` | `isp_writer_session_failures_total`, `isp_writer_disk_pause_seconds_total` |
 | Version (gauge) | `isp_forward_build_info{version}` | `isp_worker_build_info{version}` | `isp_writer_build_info{version}` |
 | Time spent (microseconds) | — | `isp_worker_parse_micros_total`, `isp_worker_commit_micros_total` (whole transaction, on the commit thread), `isp_worker_send_micros_total` (its sends), `isp_worker_wait_micros_total` (main thread waiting for the open transaction, Step 1.10d) | `isp_writer_checkpoint_micros_total` |
 
@@ -108,7 +108,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 - **The rules file** starts as a copy of `configs/alert-rules.example.yaml`. It is checked against
   `configs/schema/alert-rules.schema.json` at start. An invalid file, or one that names an unknown check, stops
   the start with a clear error.
-- **Each rule names one of eight built-in checks.** There is no expression language.
+- **Each rule names one of nine built-in checks.** There is no expression language.
 - **Device settings:** the device rules read each device's threshold, severity, groups and mute from the
   monitor's own copy of the inventory (spec section 2.1).
 
@@ -121,6 +121,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 | `consumer_lag` | Worker and writer lag gauges and reading counters | Lag, less 1 per partition read, is above `above` records, or above `above_minutes` minutes at the reader's own rate over the window |
 | `quarantine_spike` | Worker `isp_worker_quarantined_total` and `isp_worker_events_total` | More than `above` percent of the window's records were quarantined, once the window holds `min_records` |
 | `nat_pool_mismatch` | Worker `admission_quarantined_total` and `admission_would_quarantine_total` with reason `nat_pool_mismatch` | A device had more than `above` such records in the window, quarantined or flagged in monitor mode |
+| `offsets_unstable` | Worker `isp_worker_committed_offsets_failing_seconds` | The worker has failed to read its committed offsets for more than `above_minutes` (a stuck transactional offset commit; see the ingest runbook, section 7) |
 | `unknown_sender` | Forward lines from senders with `device_id="unknown"` and untracked senders; worker lines with `device_id="unknown"` | More than `above` lines in the window matched no inventory device |
 
 | Metric | Meaning |

@@ -56,4 +56,5 @@ Which test proves each failure behaviour: [failure coverage](../failure-coverage
 | Restore against an RPO and RTO | Not tested; backups and an agreed RPO and RTO are needed (spec §11.4; the archive's backup is D-08) |
 | Full-size suite | Runs once, at Step 1.12e (working rule 3) |
 | `raw_message` in every row | Kept by the owner's decision until D-08 is settled (D-20) |
+| **Kafka hard crash mid-transaction (accepted by the owner, 3 Dec 2026)** | Killing Kafka while the worker commits can leave the worker's offset commit unstable, so the worker stops until an operator acts (2 of the last 5 CI runs; 3 of 22 laptop runs at 2 CPUs per container; ADR 0021). No record was lost. Detected by `OffsetsUnstable`; runbook: ingest-pipeline.md section 7. **On the pilot, never on the production server:** kill Kafka hard under its real systemd unit during load; compare `transaction.version` 2 and 1; check recovery and exact reconcile; record the real stall rate |
 | Repeated quarantine-store session failures | Visible as failures and lag; a dedicated alert is a candidate (ADR 0023, note from 1.11a1) |

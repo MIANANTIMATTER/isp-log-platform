@@ -45,6 +45,17 @@ pub struct Metrics {
     pub wait_micros: AtomicU64,
     /// Quarantined records by reason number.
     pub reasons: [AtomicU64; REASONS],
+    /// Since when, in milliseconds since the epoch, reading the committed offsets has failed without a success
+    /// in between; 0 while it works (2 Dec 2026, ADR 0021: a stuck transactional offset commit shows here).
+    pub offsets_failing_since_ms: AtomicU64,
+}
+
+/// Milliseconds since the epoch.
+#[must_use]
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl Metrics {
@@ -149,6 +160,19 @@ impl Metrics {
             out,
             "# TYPE isp_worker_build_info gauge\nisp_worker_build_info{{version=\"{}\"}} 1",
             env!("CARGO_PKG_VERSION")
+        );
+        let since = self.offsets_failing_since_ms.load(Ordering::Relaxed);
+        let failing = if since == 0 {
+            0.0
+        } else {
+            unix_ms().saturating_sub(since) as f64 / 1000.0
+        };
+        let _ = writeln!(
+            out,
+            "# HELP isp_worker_committed_offsets_failing_seconds How long reading the committed offsets has failed \
+             without a success; 0 while it works\n\
+             # TYPE isp_worker_committed_offsets_failing_seconds gauge\n\
+             isp_worker_committed_offsets_failing_seconds {failing:.1}"
         );
         let _ = writeln!(
             out,

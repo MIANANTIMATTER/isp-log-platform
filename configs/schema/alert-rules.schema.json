@@ -92,7 +92,8 @@
               "consumer_lag",
               "quarantine_spike",
               "nat_pool_mismatch",
-              "unknown_sender"
+              "unknown_sender",
+              "offsets_unstable"
             ]
           },
           "where": {

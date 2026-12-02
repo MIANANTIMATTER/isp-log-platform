@@ -13,6 +13,7 @@ import argparse
 import base64
 import datetime
 import json
+import os
 import re
 import secrets
 import signal
@@ -50,7 +51,7 @@ REQUIRED_METRICS = {
                   "isp_worker_quarantined_total", "isp_worker_quarantine_reason_total", "isp_worker_batches_total",
                   "isp_worker_bytes_received_total", "isp_worker_bytes_produced_total",
                   "isp_worker_consumer_lag_records", "isp_worker_ready", "isp_device_lines_total",
-                  "isp_device_last_seen_timestamp_seconds"),
+                  "isp_device_last_seen_timestamp_seconds", "isp_worker_committed_offsets_failing_seconds"),
     WRITER_PORT: ("isp_writer_rows_received_total", "isp_writer_rows_committed_total",
                   "isp_writer_segments_published_total", "isp_writer_segments_committed_total",
                   "isp_writer_bytes_consumed_total", "isp_writer_bytes_committed_total",
@@ -105,6 +106,11 @@ def diagnose():
         # Step 1.12c (the kafka-restart stall): each thread's current Kafka call and how long it has run.
         "worker_calls": lambda: [line for line in p.http(WORKER_PORT, "/metrics")[1].splitlines()
                                  if line.startswith("isp_worker_call_seconds{")],
+        # The kafka-restart stall (2 Dec 2026): the worker's committed-offset fetch, which asks for stable offsets,
+        # times out while the coordinators answer. Transactions Kafka still holds open, or no longer tracks, would
+        # explain it.
+        "kafka_transactions": lambda: kafka_transactions(p),
+        "worker_group_offsets": lambda: group_offsets(p),
         # Every worker line written since the marked moment, such as Kafka answering again after a restart.
         "worker_log_since_mark": lambda: e.shell(
             p.collector, f"tail -n +{LAST.get('worker_log_mark', 0) + 1} {LOG_DIR}/worker.log 2>/dev/null | "
@@ -860,6 +866,78 @@ COORDINATOR_PROBES = {
 }
 
 
+def kafka_tool(p, tool, *args):
+    return e.execute(p.stack.kafka, [f"/opt/kafka/bin/{tool}", "--bootstrap-server", e.KAFKA_LOCAL, *args],
+                     check=False, timeout=90)[1].strip().splitlines()
+
+
+def kafka_transactions(p):
+    """The transactions Kafka holds open, the worker's own, and any it no longer tracks (hanging)."""
+    return {"list": kafka_tool(p, "kafka-transactions.sh", "list")[-12:],
+            "worker": kafka_tool(p, "kafka-transactions.sh", "describe", "--transactional-id", "isp-worker-worker-1"),
+            "hanging": kafka_tool(p, "kafka-transactions.sh", "find-hanging", "--broker-id", "1")[-12:]}
+
+
+def group_offsets(p):
+    return kafka_tool(p, "kafka-consumer-groups.sh", "--describe", "--group", "parser-workers", "--offsets")[-14:]
+
+
+# Investigation only (owner, 2 Dec 2026): with ISP_E2E_KILL_ON_STALL=1, three worker session failures after Kafka
+# answered count as the stall. Kafka's transaction state is recorded, then the worker process is killed, to tell
+# the client's state from the broker's: if the new process recovers, the state that blocked was the client's.
+KILL_ON_STALL = os.environ.get("ISP_E2E_KILL_ON_STALL") == "1"
+# Investigation only (owner, 2 Dec 2026): with ISP_E2E_STALL_ACTION=abort, the stall's transactions are recorded
+# and every hanging one is aborted with Kafka's own command. The worker is left alone, to see if it recovers.
+ABORT_ON_STALL = os.environ.get("ISP_E2E_STALL_ACTION") == "abort"
+STALL_FAILURES = 3
+TOPICS = ["raw.syslog", "normalized.events", "quarantine.events", "__consumer_offsets"]
+
+
+def offsets_partition(group, partitions=50):
+    """The __consumer_offsets partition of a group: Utils.abs(group.hashCode()) % partitions."""
+    h = 0
+    for ch in group:
+        h = (31 * h + ord(ch)) & 0xFFFFFFFF
+    h = h - (1 << 32) if h >= 1 << 31 else h
+    return (0 if h == -(1 << 31) else abs(h)) % partitions
+
+
+def hanging_rows(lines):
+    """find-hanging rows: topic, partition, producer id, epoch, coordinator epoch, start offset, ..."""
+    return [line.split() for line in lines[1:] if len(line.split()) >= 6 and line.split()[1].isdigit()]
+
+
+def abort_hanging(p, state):
+    """Records the stall's transaction state into `state`, all of it before the first abort, then aborts every
+    hanging transaction (owner, 2 and 3 Dec 2026). `state` is the shared stall record, so nothing is lost if the
+    scenario reads it early; it says "complete" when done."""
+    tx = "kafka-transactions.sh"
+    state.update({
+        "features": kafka_tool(p, "kafka-features.sh", "describe"),
+        "broker_settings": [line.strip() for line in kafka_tool(
+            p, "kafka-configs.sh", "--describe", "--entity-type", "brokers", "--entity-name", "1", "--all")
+            if any(k in line for k in ("group.coordinator", "group.version", "transaction", "offsets.topic",
+                                       "group.consumer", "unstable.offset"))][:40],
+        "find_hanging_broker": kafka_tool(p, tx, "find-hanging", "--broker-id", "1", "--max-transaction-timeout", "1"),
+        "find_hanging_by_topic": {topic: kafka_tool(p, tx, "find-hanging", "--topic", topic,
+                                                    "--max-transaction-timeout", "1") for topic in TOPICS},
+    })
+    partition = offsets_partition("parser-workers")
+    state["group_offsets_partition"] = partition
+    state["describe_producers"] = kafka_tool(p, tx, "describe-producers", "--topic", "__consumer_offsets",
+                                             "--partition", str(partition))
+    rows = {(r[0], r[1], r[5]) for r in hanging_rows(state["find_hanging_broker"])}
+    for lines in state["find_hanging_by_topic"].values():
+        rows |= {(r[0], r[1], r[5]) for r in hanging_rows(lines)}
+    state["to_abort"] = [{"topic": t, "partition": pa, "start_offset": s} for t, pa, s in sorted(rows)]
+    state["aborted"] = []
+    for topic, part, start in sorted(rows):
+        out = kafka_tool(p, tx, "abort", "--topic", topic, "--partition", part, "--start-offset", start)
+        state["aborted"].append({"topic": topic, "partition": part, "start_offset": start, "output": out[-4:]})
+    state["describe_producers_after"] = kafka_tool(p, tx, "describe-producers", "--topic", "__consumer_offsets",
+                                                   "--partition", str(partition))
+
+
 def wait_for_coordinators(p, timeout=300):
     """Seconds until each coordinator answered after the broker did, or None if it did not within `timeout`."""
     started, answered = time.time(), {}
@@ -890,8 +968,11 @@ def kafka_restart(p):
     failures = LAST["worker_failure_times"] = []
     answered_at = time.time()
 
+    stall = LAST["stall"] = {}
+
     def sample():
-        deadline = time.time() + 120
+        deadline = time.time() + (360 if KILL_ON_STALL or ABORT_ON_STALL else 120)
+        baseline = None
         while time.time() < deadline:
             try:
                 text = p.http(WORKER_PORT, "/metrics")[1]
@@ -903,6 +984,31 @@ def kafka_restart(p):
             count = re.search(r"^isp_worker_session_failures_total (\d+)", text, re.M)
             if count and (not failures or failures[-1][1] != int(count.group(1))):
                 failures.append((round(time.time() - answered_at, 1), int(count.group(1))))
+            if count and baseline is None:
+                baseline = int(count.group(1))
+            if ABORT_ON_STALL and not stall and count and baseline is not None \
+                    and int(count.group(1)) - baseline >= STALL_FAILURES:
+                stall["seconds_after_broker_answered"] = round(time.time() - answered_at, 1)
+                stall["failures"] = int(count.group(1)) - baseline
+                stall["transactions"] = kafka_transactions(p)
+                stall["group_offsets"] = group_offsets(p)
+                stall["failures_at_abort"] = int(count.group(1))
+                abort_hanging(p, stall)
+                stall["aborted_after_seconds"] = round(time.time() - answered_at, 1)
+                stall["complete"] = True
+                progress(f"Kafka restart: STALL after {stall['failures']} failures; aborted {len(stall['aborted'])}")
+            if KILL_ON_STALL and not stall and count and baseline is not None \
+                    and int(count.group(1)) - baseline >= STALL_FAILURES:
+                stall["seconds_after_broker_answered"] = round(time.time() - answered_at, 1)
+                stall["failures"] = int(count.group(1)) - baseline
+                stall["transactions"] = kafka_transactions(p)
+                stall["group_offsets"] = group_offsets(p)
+                stall["worker_log"] = e.shell(p.collector, f"tail -n 4 {LOG_DIR}/worker.log | cut -c1-220",
+                                              check=False)[1].strip().splitlines()
+                e.shell(p.collector, "kill -9 $(cat /run/worker.pid)", check=False)
+                stall["worker_killed_after_seconds"] = round(time.time() - answered_at, 1)
+                stall["complete"] = True
+                progress(f"Kafka restart: STALL after {stall['failures']} failures; worker killed")
             time.sleep(2)
 
     threading.Thread(target=sample, daemon=True).start()
@@ -914,6 +1020,10 @@ def kafka_restart(p):
 
 
 def check_kafka(p, _report, extra):
+    # A stall record still being written (investigation hooks only) is waited for, not copied half done.
+    deadline = time.time() + 180
+    while LAST.get("stall") and not LAST["stall"].get("complete") and time.time() < deadline:
+        time.sleep(1)
     good = extra["forward_ready_while_kafka_down"] == 503 and extra["forward_ready_after"] == 200 \
         and extra["group_coordinator_seconds"] is not None and extra["transaction_coordinator_seconds"] is not None
     since = LAST.get("worker_log_mark", 0) + 1
@@ -927,7 +1037,11 @@ def check_kafka(p, _report, extra):
                   "worker_longest_calls": dict(LAST.get("worker_call_samples") or {}),
                   "worker_failures_after_broker_answered": list(LAST.get("worker_failure_times") or []),
                   "group_coordinator_seconds": extra["group_coordinator_seconds"],
-                  "transaction_coordinator_seconds": extra["transaction_coordinator_seconds"]}
+                  "transaction_coordinator_seconds": extra["transaction_coordinator_seconds"],
+                  # A pass with a stall recorded means the restarted worker recovered.
+                  **({"stall": dict(LAST["stall"])} if LAST.get("stall") else {}),
+                  # With ISP_E2E_STALL_ACTION=abort: the same worker process's failures in total (no restart).
+                  "worker_watchdog_or_supervisor_restarts": p.restarts("worker")}
 
 
 def postgres_down(p):

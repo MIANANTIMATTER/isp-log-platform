@@ -152,6 +152,9 @@ def create(name, spec):
     labels = spec.setdefault("Labels", {})
     labels[LABEL] = "1"
     labels[RUN_LABEL] = RUN
+    # Investigation only (2 Dec 2026): ISP_E2E_CPUS limits every test container, like a smaller CI runner.
+    if os.environ.get("ISP_E2E_CPUS"):
+        spec.setdefault("HostConfig", {})["NanoCpus"] = int(float(os.environ["ISP_E2E_CPUS"]) * 1e9)
     return api("POST", f"/containers/create?name={name}-{RUN}", spec)["Id"]
 
 
