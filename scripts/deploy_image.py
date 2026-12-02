@@ -29,6 +29,8 @@ SERVER = [
     "iproute-6.17.0-3.el9",
     "procps-ng-3.3.17-15.el9",
     "ansible-core-2.14.18-5.el9",
+    # Step 1.12c2b1: the policy store that install.sh --offline writes into.
+    "selinux-policy-targeted-38.1.86-1.el9",
 ]
 
 

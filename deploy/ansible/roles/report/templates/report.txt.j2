@@ -4,6 +4,11 @@ Version:  {{ isp_version }}
 Time:     {{ ansible_date_time.iso8601 }}
 Host:     {{ ansible_hostname }} (Rocky Linux {{ ansible_distribution_version }}, {{ ansible_processor_vcpus }} CPUs, {{ ansible_memtotal_mb }} MB)
 
+{% if isp_offline_test_host | bool %}
+OFFLINE TEST HOST: SELinux went into the policy store without being loaded, and firewalld was configured offline.
+Neither is proven by this run.
+
+{% endif %}
 Installed packages
 {% for line in isp_report_packages.stdout_lines | default([]) %}
   {{ line }}

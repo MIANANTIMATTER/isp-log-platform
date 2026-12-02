@@ -37,6 +37,25 @@ isp_artifacts_dir: ""
 isp_download_dir: /var/cache/isp-artifacts
 isp_kafka_root: /opt
 
+# Stage 3. cpu_share: percent of each host core a unit may use (CPUQuota = cores x share, at least 100%); on 16
+# cores these equal the units' own placeholders. 0 keeps the unit's value. A proposal until D-18.
+isp_units:
+  - { unit: isp-forward.service, cpu_share: 25, postgresql: false }
+  - { unit: isp-ingest-worker.service, cpu_share: 50, postgresql: false }
+  - { unit: "isp-segment-writer@.service", cpu_share: 25, postgresql: true }
+  - { unit: isp-quarantine-store.service, cpu_share: 13, postgresql: true }
+  - { unit: isp-monitor.service, cpu_share: 0, postgresql: true }
+  - { unit: kafka.service, cpu_share: 50, postgresql: false }
+# Placeholders until the pilot (D-18); a target's inventory overrides them.
+isp_kafka_heap: "-Xms1g -Xmx1g"
+isp_kafka_memory_max: 4G
+isp_secret_owners:
+  catalog-password: isp-writer
+  monitor-password: isp-monitor
+isp_firewall_zone: public
+# Tests only (deploy.sh --offline-test-host): SELinux is configured into the policy store without loading it.
+isp_offline_test_host: false
+
 # Backups and reports.
 isp_backup_root: /var/backups/isp-log
 isp_report_dir: /var/log/isp-log

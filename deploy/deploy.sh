@@ -19,6 +19,7 @@ BUNDLE="/var/tmp/isp-deploy"
 BIN_DIR="${ISP_BIN_DIR:-$ROOT/target/x86_64-unknown-linux-musl/release}"
 INVENTORY=""
 ARTIFACTS=""
+OFFLINE_TEST=false
 
 usage() {
     sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -38,6 +39,7 @@ while [ $# -gt 0 ]; do
         --inventory) INVENTORY="${2:-}"; shift 2 ;;
         --build-bundle) BUILD_ONLY="${2:-}"; shift 2 ;;
         --artifacts) ARTIFACTS="${2:-}"; shift 2 ;;
+        --offline-test-host) OFFLINE_TEST=true; shift ;;
         --connect-logs) echo "--connect-logs (Stage 6) arrives in Step 1.12d" >&2; exit 2 ;;
         -h|--help) usage ;;
         *) echo "unknown option $1" >&2; usage ;;
@@ -61,6 +63,7 @@ run_local() {
     ANSIBLE_CONFIG="$BUNDLE/ansible/ansible.cfg" ansible-playbook "${inventory[@]}" -c local \
         "$BUNDLE/ansible/site.yml" \
         -e "isp_artifacts_dir=$ARTIFACTS" \
+        -e "isp_offline_test_host=$OFFLINE_TEST" \
         -e "isp_target=$TARGET" -e "isp_version=$VERSION" -e "isp_dry_run=$DRY_RUN" -e "isp_bundle=$BUNDLE" \
         2>&1 | tee "$log"
     local code="${PIPESTATUS[0]}"

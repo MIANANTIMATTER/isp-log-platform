@@ -112,6 +112,56 @@ them. Stage 2 relies on the server's presets for packages that are not ours.
 The download path of a real target (the containers have no network), systemd running the services, and SELinux on
 a running kernel. The last two are proven only on the pilot machine.
 
+## Addendum: Stage 3, first half: host configuration (Step 1.12c2b1, 2026-12-02)
+
+No service is enabled or started. Role `configure_host`:
+
+1. **Accounts:** the group `isp-monitor-ops`, which `isp-monitor.service` runs with and nothing created before, and
+   a `kafka` account.
+2. **Data directories** are private to their service: `/data/parquet` and `/data/quarantine` (`isp-writer`, 0700),
+   Kafka's data and log directories (`kafka`).
+3. **Configuration** is `root:isp-platform 0640`. **Each secret is owned by its one reader, 0400:** the catalog
+   password by `isp-writer`, the monitor's by `isp-monitor` (a group would be lost, because the monitor unit
+   replaces its primary group). Default alert rules are copied only if there are none.
+4. **SELinux:** `install.sh`, run again only when the modules or the script change. Never disabled.
+5. **firewalld:** the inventory's port 514 allowlist in **monitor mode** (unknown senders logged, nothing blocked,
+   no port opened), applied again when `devices.yaml` changes; then the internal-port check, which stops the run on
+   any exposed port.
+6. **Kafka:** `/etc/kafka/server.properties` (one KRaft node, loopback only, ADR 0019's flush settings) and
+   `kafka.service`, hardened like ours except `MemoryDenyWriteExecute`, which a JVM cannot run with.
+7. **Drop-ins** (`50-isp-host.conf`): CPU caps from the host's cores (a share per unit, at least one core; on 16
+   cores they equal the units' placeholders), and `After=postgresql-18.service`. The units named
+   `postgresql.service`, which PGDG does not install, so they were not ordered after PostgreSQL.
+8. **`systemd-analyze verify`** must accept all six units.
+
+Heap, memory limits and CPU shares are placeholders until the pilot (D-18).
+
+### Test stand-ins and what is not tested
+
+`systemctl` (answers `is-active`, accepts `daemon-reload` and `list-units`, refuses the rest), `getenforce`,
+`chronyc` and `firewall-cmd` (passed to `firewall-offline-cmd`; `--reload` does nothing) are stand-ins.
+`deploy.sh --offline-test-host` puts SELinux into the policy store without loading it, and the report says so.
+**Not tested:** systemd running any unit (including whether Kafka runs under its hardening), SELinux enforcement and
+relabelling, and a live firewalld.
+
+**Risk for the pilot:** applying the allowlist ends with `firewall-cmd --reload`, which drops any firewall rule that
+exists only at runtime. Check for such rules before the first deploy.
+
+### Evidence (`make test-deploy`)
+
+13 of 13 cases on 2 Dec 2026, in containers without a network. On the healthy host, after Stage 3's first half:
+
+| Check | Result |
+|---|---|
+| Accounts, private data directories, readable configs, each secret readable by its one service only, alert rules | Pass |
+| SELinux modules and port 5514 in the policy store (offline) | Pass |
+| firewalld permanent configuration (offline): four log rules, no drop rule, no port opened, valid | Pass |
+| Kafka loopback only; CPU caps match the core count; ordered after PGDG's unit; all six units verify | Pass |
+| Nothing enabled or started | Pass |
+| A second run: no `configure_host` task reports a change | Pass |
+| A changed `devices.yaml`: the allowlist is applied again | Pass |
+| An opened internal port (9092): the run stops and names it | Pass |
+
 ## Rollback
 
 Delete the bundle on the server (`/var/tmp/isp-deploy`). Stages 0, 1 and 7 change nothing but the backup and

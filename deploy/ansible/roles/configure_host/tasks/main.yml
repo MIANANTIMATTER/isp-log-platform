@@ -1,0 +1,175 @@
+---
+# Stage 3, first half: configure the host (DEPLOYMENT_AUTOMATION_SPEC section 3, Step 1.12c2b1). No service is
+# enabled or started here. Kafka's and PostgreSQL's data, topics, roles and migrations are Step 1.12c2b2.
+
+- name: The group of operators who may acknowledge and silence alerts (isp-monitor.service runs with it)
+  ansible.builtin.group:
+    name: isp-monitor-ops
+    system: true
+
+- name: Kafka's group
+  ansible.builtin.group:
+    name: kafka
+    system: true
+
+- name: Kafka's account
+  ansible.builtin.user:
+    name: kafka
+    group: kafka
+    system: true
+    home: /var/lib/kafka
+    create_home: false
+    shell: /sbin/nologin
+
+- name: Data and log directories, each private to its service
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.owner }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /data/parquet, owner: isp-writer, mode: "0700" }
+    - { path: /data/quarantine, owner: isp-writer, mode: "0700" }
+    - { path: /var/lib/kafka/data, owner: kafka, mode: "0700" }
+    - { path: /var/log/kafka, owner: kafka, mode: "0750" }
+    - { path: /var/lib/isp-log-platform, owner: root, mode: "0750" }
+
+- name: The platform's configuration, readable by its services only
+  ansible.builtin.file:
+    path: "{{ isp_config_dir }}/{{ item }}"
+    owner: root
+    group: isp-platform
+    mode: "0640"
+  loop: [platform.yaml, devices.yaml]
+
+# Owned by the user, not by a group: isp-monitor.service replaces its primary group with isp-monitor-ops.
+- name: Each secret readable by the one service that needs it
+  ansible.builtin.file:
+    path: "{{ isp_config_dir }}/secrets/{{ item.key }}"
+    owner: "{{ item.value }}"
+    group: root
+    mode: "0400"
+  loop: "{{ isp_secret_owners | dict2items }}"
+  no_log: false
+
+- name: Default alert rules, only if there are none yet
+  ansible.builtin.copy:
+    src: "{{ isp_prefix }}/share/examples/alert-rules.example.yaml"
+    dest: "{{ isp_config_dir }}/alert-rules.yaml"
+    remote_src: true
+    force: false
+    owner: root
+    group: isp-platform
+    mode: "0640"
+
+- name: SELinux modules and the port label (never disabling SELinux)
+  ansible.builtin.shell: |
+    set -eu
+    cd {{ isp_prefix | quote }}/share/selinux
+    sum=$(cat *.te *.fc install.sh | sha256sum | cut -d' ' -f1)
+    marker=/var/lib/isp-log-platform/selinux.sha256
+    if [ "$(cat $marker 2>/dev/null)" = "$sum" ] && semodule -l | grep -qx isp_platform && semodule -l | grep -qx isp_forward; then
+      echo unchanged
+    else
+      bash install.sh {{ '--offline' if isp_offline_test_host | bool else '' }}
+      echo "$sum" > $marker
+      echo applied
+    fi
+  register: isp_selinux_install
+  changed_when: "'applied' in isp_selinux_install.stdout_lines"
+
+# Monitor mode: unknown senders to port 514 are logged, nothing is blocked and no port is opened. Enforcing is a
+# separate decision with the owner's approval (ADR 0010); this task never passes --enforce.
+- name: firewalld, the port 514 router allowlist in monitor mode
+  ansible.builtin.shell: |
+    set -eu
+    state=/var/lib/isp-log-platform/firewall
+    sum=$(sha256sum {{ isp_config_dir | quote }}/devices.yaml | cut -d' ' -f1)
+    rules=$(firewall-cmd --permanent --zone={{ isp_firewall_zone | quote }} --list-rich-rules | grep -c 'isp-l1-unknown' || true)
+    if [ "$(cat $state/applied 2>/dev/null)" = "$sum {{ isp_firewall_zone }}" ] && [ "$rules" -eq 4 ]; then
+      echo unchanged
+      exit 0
+    fi
+    rm -rf $state && mkdir -p $state
+    {{ isp_prefix }}/bin/isp-inventory generate --inventory {{ isp_config_dir | quote }}/devices.yaml \
+      --config {{ isp_config_dir | quote }}/platform.yaml --out $state/generated
+    grep -q '"mode": "monitor"' $state/generated/manifest.json
+    bash $state/generated/firewalld/l1-apply.sh {{ isp_firewall_zone | quote }}
+    echo "$sum {{ isp_firewall_zone }}" > $state/applied
+    echo applied
+  register: isp_firewall_apply
+  changed_when: "'applied' in isp_firewall_apply.stdout_lines"
+
+- name: Kafka's configuration directory
+  ansible.builtin.file:
+    path: /etc/kafka
+    state: directory
+    owner: root
+    group: kafka
+    mode: "0750"
+
+- name: Kafka's configuration, loopback only
+  ansible.builtin.template:
+    src: server.properties.j2
+    dest: /etc/kafka/server.properties
+    owner: root
+    group: kafka
+    mode: "0640"
+
+- name: Kafka's unit
+  ansible.builtin.template:
+    src: kafka.service.j2
+    dest: /etc/systemd/system/kafka.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: isp_kafka_unit
+
+- name: Drop-in directories
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item.unit }}.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ isp_units }}"
+  loop_control:
+    label: "{{ item.unit }}"
+
+- name: CPU caps from this host's cores, and ordering after PGDG's PostgreSQL unit
+  ansible.builtin.template:
+    src: host.conf.j2
+    dest: "/etc/systemd/system/{{ item.unit }}.d/50-isp-host.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ isp_units }}"
+  loop_control:
+    label: "{{ item.unit }}"
+  register: isp_dropins
+
+- name: systemd reads the new units
+  ansible.builtin.command: systemctl daemon-reload
+  when: isp_kafka_unit is changed or isp_dropins is changed
+  changed_when: true
+
+- name: systemd-analyze verify accepts every unit
+  ansible.builtin.shell: |
+    out=$(systemd-analyze verify --man=no isp-forward.service isp-ingest-worker.service isp-segment-writer@0.service \
+      isp-quarantine-store.service isp-monitor.service kafka.service 2>&1); code=$?
+    echo "$out"
+    [ $code -eq 0 ] && ! echo "$out" | grep -Eq 'isp-|kafka'
+  register: isp_units_verified
+  changed_when: false
+
+- name: No internal port is open or listening beyond loopback
+  ansible.builtin.command: bash {{ isp_prefix }}/share/firewall/check-internal-ports.sh
+  register: isp_ports
+  changed_when: false
+  failed_when: false
+
+- name: An exposed internal port stops the deployment
+  ansible.builtin.fail:
+    msg: "{{ isp_ports.stdout_lines + isp_ports.stderr_lines }}"
+  when: isp_ports.rc != 0

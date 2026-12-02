@@ -10,7 +10,13 @@ state the case asks for. The bundle is built by `deploy.sh --build-bundle`, exac
 Stage 7 (report). 1.12c2a adds Stage 2 (dependencies): the image (deploy_image.py, the only place anything is
 downloaded) holds the pinned artifacts in /srv/isp-artifacts, the containers have no network, a damaged artifact
 stops the run before anything is installed, and a second run changes nothing. A real target's download path is
-not exercised here. Fictional data only.
+not exercised here.
+
+1.12c2b1 adds the first half of Stage 3 (host configuration; no service is started). STAND-INS, not the real
+thing: systemctl (answers is-active, accepts daemon-reload and list-units, refuses everything else), getenforce,
+chronyc, and firewall-cmd (passed to firewall-offline-cmd; --reload does nothing). SELinux goes into the policy
+store offline. So systemd running the units, SELinux enforcement and a live firewall are NOT tested: they are
+proven only on the pilot machine. Fictional data only.
 """
 
 import argparse
@@ -27,7 +33,7 @@ import e2e_forward as e  # noqa: E402
 VERSION = "0.1.0"
 MOUNTS = ["/data/parquet", "/data/quarantine", "/var/lib/kafka", "/var/lib/pgsql", "/srv/log-archive"]
 DEPLOY = ("PATH=/shim:$PATH bash /var/tmp/isp-deploy/deploy.sh --target pilot --version 0.1.0 --local "
-          f"--artifacts {deploy_image.STORE}")
+          f"--artifacts {deploy_image.STORE} --offline-test-host")
 # True while Stage 2 has installed nothing.
 NOTHING_INSTALLED = "! rpm -qa | grep -Eq '^(isp-|postgresql18|java-21)' && [ ! -e /opt/kafka ]"
 
@@ -43,11 +49,20 @@ printf 'Reference ID    : C0000201 (time.example)\nLeap status     : Normal\n'
 EOF
 cat > /shim/systemctl <<'EOF'
 #!/bin/bash
-if [ "$1" = is-active ]; then
-  if [ -e "/etc/isp-test/active-$2" ]; then echo active; exit 0; fi
-  echo inactive; exit 3
-fi
-exit 0
+# STAND-IN, NOT systemd: no unit is ever loaded, enabled or started by this.
+echo "$*" >> /etc/isp-test/systemctl-stand-in.log
+case "$1" in
+  is-active) if [ -e "/etc/isp-test/active-$2" ]; then echo active; exit 0; fi; echo inactive; exit 3 ;;
+  daemon-reload|list-units) exit 0 ;;
+  *) echo "STAND-IN systemctl: '$*' is not supported" >&2; exit 64 ;;
+esac
+EOF
+cat > /shim/firewall-cmd <<'EOF'
+#!/bin/bash
+# STAND-IN for a running firewalld: the permanent configuration only, through firewall-offline-cmd.
+args=()
+for a in "$@"; do case "$a" in --permanent) ;; --reload) exit 0 ;; *) args+=("$a") ;; esac; done
+exec firewall-offline-cmd "${args[@]}"
 EOF
 chmod +x /shim/*
 '''
@@ -118,6 +133,12 @@ def artifact_case(bundle, name, damage, expect):
         e.clean_up()
 
 
+def deploy_again(cid):
+    """A later run on the same host: its rsyslog stand-in has kept writing the archive."""
+    e.shell(cid, "touch /srv/log-archive/2026/11/29/12/00.log")
+    return deploy(cid)
+
+
 def changed_tasks(text, role):
     """The tasks of `role` that Ansible reported as changed."""
     changed, task = [], None
@@ -142,6 +163,43 @@ def installed(cid):
     return {name: e.shell(cid, script, check=False)[0] == 0 for name, script in checks.items()}
 
 
+def configured(cid):
+    """What Stage 3's first half must leave (offline for SELinux and firewalld; nothing started)."""
+    conf = "/etc/isp-log-platform"
+    rules = "firewall-offline-cmd --zone=public --list-rich-rules"
+    checks = {
+        "accounts": "getent group isp-monitor-ops && id -u kafka",
+        "data_private": "[ \"$(stat -c '%U %a' /data/parquet /data/quarantine /var/lib/kafka/data | tr '\\n' ,)\" = "
+                        "'isp-writer 700,isp-writer 700,kafka 700,' ]",
+        "config_readable_by_services": f"runuser -u isp-forward -- cat {conf}/platform.yaml {conf}/devices.yaml",
+        "secrets_one_reader_each":
+            f"runuser -u isp-writer -- cat {conf}/secrets/catalog-password && "
+            f"runuser -u isp-monitor -- cat {conf}/secrets/monitor-password && "
+            f"! runuser -u isp-forward -- cat {conf}/secrets/catalog-password && "
+            f"! runuser -u isp-writer -- cat {conf}/secrets/monitor-password",
+        "alert_rules": f"test -s {conf}/alert-rules.yaml",
+        "selinux_offline": "semodule -l | grep -qx isp_platform && semodule -l | grep -qx isp_forward && "
+                           "semanage port -l | grep -Eq '^isp_forward_port_t +tcp +5514'",
+        "firewalld_monitor_mode": f"[ $({rules} | grep -c isp-l1-unknown) -eq 4 ] && ! {rules} | grep -q ' drop' && "
+                                  "! firewall-offline-cmd --zone=public --list-ports | grep -Eq '514|9092|5432' && "
+                                  "firewall-offline-cmd --check-config",
+        "kafka_loopback_only": "grep -qx 'listeners=PLAINTEXT://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093' "
+                               "/etc/kafka/server.properties",
+        "cpu_caps_from_cores":
+            "n=$(nproc); q() { v=$((n * $1)); [ $v -lt 100 ] && v=100; echo $v; }; d=/etc/systemd/system; "
+            "grep -qx \"CPUQuota=$(q 50)%\" $d/isp-ingest-worker.service.d/50-isp-host.conf && "
+            "grep -qx \"CPUQuota=$(q 25)%\" $d/isp-forward.service.d/50-isp-host.conf && "
+            "! grep -q CPUQuota $d/isp-monitor.service.d/50-isp-host.conf",
+        "ordered_after_postgresql": "grep -qx After=postgresql-18.service "
+                                    "/etc/systemd/system/isp-quarantine-store.service.d/50-isp-host.conf",
+        "units_verify": "systemd-analyze verify --man=no isp-forward.service isp-ingest-worker.service "
+                        "isp-segment-writer@0.service isp-quarantine-store.service isp-monitor.service kafka.service",
+        "nothing_started": "! grep -Eq '^(start|enable|restart)' /etc/isp-test/systemctl-stand-in.log",
+    }
+    return {name: e.shell(cid, f"export PATH=/shim:$PATH; {script}", check=False)[0] == 0
+            for name, script in checks.items()}
+
+
 def healthy_runs(bundle):
     """Dry run: the plan and no change. Full run (stages 0, 1, 2 and 7): a backup, the dependencies and a report.
     A second run changes nothing in Stage 2."""
@@ -162,15 +220,28 @@ def healthy_runs(bundle):
                               "/var/log/isp-log/deploy-*.txt", check=False)[1].split()
         run_log = e.shell(cid, "ls /var/log/isp-log/deploy-run-*.log | wc -l", check=False)[1].strip()
         stage2 = installed(cid)
+        stage3 = configured(cid)
         first_changes = len(changed_tasks(text, "dependencies"))
         # A second run backs up and reports again (every run does) and changes nothing else.
-        again, second = deploy(cid)
+        again, second = deploy_again(cid)
         second_changes = changed_tasks(second, "dependencies")
+        second_configure = changed_tasks(second, "configure_host")
+        # A changed inventory is applied to the firewall again; an opened internal port stops the run.
+        e.shell(cid, "sed -i 's/192\\.0\\.2\\.12\\b/192.0.2.99/' /etc/isp-log-platform/devices.yaml")
+        changed_exit, third = deploy_again(cid)
+        reapplied = changed_exit == 0 and any("firewalld" in t for t in changed_tasks(third, "configure_host")) and \
+            e.shell(cid, "firewall-offline-cmd --info-ipset=isp-log-routers-v4 | grep -q 192.0.2.99", check=False)[0] == 0
+        e.shell(cid, "firewall-offline-cmd --zone=public --add-port=9092/tcp")
+        exposed_exit, fourth = deploy_again(cid)
+        exposed_blocked = exposed_exit != 0 and "opens port 9092" in fourth
         full = {"exit": code, "backed_up": backed_up and backups == "1", "report": report == ["1", "1"],
                 "run_logs": run_log, "stage2": stage2, "stage2_changes_first_run": first_changes,
-                "second_run_exit": again, "stage2_changes_second_run": second_changes}
+                "second_run_exit": again, "stage2_changes_second_run": second_changes,
+                "stage3": stage3, "stage3_changes_second_run": second_configure,
+                "changed_inventory_reapplied": reapplied, "opened_internal_port_blocked": exposed_blocked}
         passed = syntax and dry["exit"] == 0 and dry["plan"] and dry["unchanged"] and code == 0 and full["backed_up"] \
-            and full["report"] and all(stage2.values()) and first_changes > 0 and again == 0 and not second_changes
+            and full["report"] and all(stage2.values()) and first_changes > 0 and again == 0 and not second_changes \
+            and all(stage3.values()) and not second_configure and reapplied and exposed_blocked
         return {"case": "healthy host", "syntax_check": syntax, "dry_run": dry, "full_run": full, "passed": passed,
                 **({} if passed else {"output": text[-1500:]})}
     finally:

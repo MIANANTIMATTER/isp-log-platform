@@ -76,17 +76,15 @@ the owner's conditions (listed in the addendum). `make test-deploy` 13 of 13; CI
 stand-in, `systemd-analyze verify` on the units, nothing claimed as tested that was not, stop and tell if a step
 needs more. Systemd and SELinux are proven only on the pilot machine.
 
-**Proposed split (longer than one step, working rule 2; awaiting the owner):**
-- **1.12c2b1, host configuration, no service started:** data directories and ownership, config and secret
-  permissions, alert rules, SELinux modules (offline in the test), firewalld 514 allowlist in monitor mode and the
-  internal-port check, unit drop-ins with CPU caps from the core count, a `kafka` account, unit and
-  `server.properties`, `systemd-analyze verify`, and a second run that changes nothing.
-- **1.12c2b2, stateful services, with the stand-in:** Kafka KRaft format (once) and topics, PostgreSQL initdb
-  (once), loopback only, roles, migrations 1 to 11 and the inventory, and a second run that changes nothing.
-
-**Found while reading for it:** no RPM or task creates the group `isp-monitor-ops` that `isp-monitor.service`
-runs with, and the repository has no Kafka unit or account. Both belong to 1.12c2b1. The offline SELinux check
-also needs `selinux-policy-targeted` in the deploy test image (a server has it).
+**Split agreed (owner, 2 Dec 2026).**
+- **1.12c2b1 done:** host configuration, no service started (ADR 0027, second addendum): accounts including the
+  missing `isp-monitor-ops`, directories and permissions, SELinux (offline in the test), firewalld 514 in monitor
+  mode and the port check, CPU-cap drop-ins, `kafka.service` and `server.properties`, `systemd-analyze verify`.
+  Stand-ins only for `systemctl`, `firewall-cmd`, `getenforce`, `chronyc`. **Pilot only:** systemd, SELinux
+  enforcement, a live firewalld. Before the first deploy, check for runtime-only firewall rules: the reload drops
+  them.
+- **Next: 1.12c2b2,** with the labelled stand-in: Kafka KRaft format (once) and topics, PostgreSQL initdb (once),
+  loopback only, roles, migrations 1 to 11 and the inventory, and a second run that changes nothing.
 
 ## Step 1.12c2, as planned on 29 Nov
 

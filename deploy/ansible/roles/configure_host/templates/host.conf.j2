@@ -1,0 +1,9 @@
+# Written by deploy.sh (Stage 3) for this host: {{ ansible_processor_vcpus }} CPUs.
+{% if item.postgresql %}
+[Unit]
+After=postgresql-18.service
+{% endif %}
+{% if item.cpu_share > 0 %}
+[Service]
+CPUQuota={{ [100, (ansible_processor_vcpus | int) * item.cpu_share | int] | max }}%
+{% endif %}
