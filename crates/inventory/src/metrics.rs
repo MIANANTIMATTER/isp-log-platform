@@ -138,7 +138,13 @@ fn reason_index(name: &str) -> Option<usize> {
 
 fn build(snapshot: &Snapshot, old: Option<&State>) -> BTreeMap<(String, String), Arc<Counters>> {
     let mut series = BTreeMap::new();
-    for device in &snapshot.inventory().devices {
+    // The deployment self-test is kept out of device counts and reports (owner, 3 Dec 2026).
+    for device in snapshot
+        .inventory()
+        .devices
+        .iter()
+        .filter(|d| !d.is_selftest())
+    {
         let id = &device.context.device_id;
         let router = device
             .reported_name
@@ -180,6 +186,19 @@ fn render_reasons(
             }
         }
     }
+}
+
+/// `isp_inventory_info`: which inventory a service loaded (owner, 3 Dec 2026). Its only labels are the operator
+/// file's SHA-256 and whether the deployment self-test is loaded; it must never gain others (no names, addresses or
+/// tenants).
+#[must_use]
+pub fn inventory_info(inventory: &crate::Inventory) -> String {
+    format!(
+        "# HELP isp_inventory_info The inventory this service loaded\n# TYPE isp_inventory_info gauge\n\
+         isp_inventory_info{{sha256=\"{}\",selftest=\"{}\"}} 1\n",
+        inventory.sha256,
+        inventory.selftest_sha256.is_some()
+    )
 }
 
 impl DeviceMetrics {
@@ -228,6 +247,10 @@ impl DeviceMetrics {
 
     /// Records one line from its [`Observation`], for callers that count only after a commit.
     pub fn record(&self, observation: &Observation) {
+        // Not counted at all, so it can never look like an unknown sender either.
+        if observation.device_id == crate::SELFTEST_ID {
+            return;
+        }
         let state = self
             .state
             .read()
@@ -328,7 +351,13 @@ impl DeviceMetrics {
         );
         out.push_str("# HELP isp_device_silence_threshold_seconds Silence alert threshold.\n");
         out.push_str("# TYPE isp_device_silence_threshold_seconds gauge\n");
-        for device in &state.snapshot.inventory().devices {
+        for device in state
+            .snapshot
+            .inventory()
+            .devices
+            .iter()
+            .filter(|d| !d.is_selftest())
+        {
             let _ = writeln!(
                 out,
                 "isp_device_silence_threshold_seconds{{device_id=\"{}\"}} {}",
@@ -338,7 +367,13 @@ impl DeviceMetrics {
         }
         out.push_str("# HELP isp_device_alerting_enabled 0 while a device is disabled or muted.\n");
         out.push_str("# TYPE isp_device_alerting_enabled gauge\n");
-        for device in &state.snapshot.inventory().devices {
+        for device in state
+            .snapshot
+            .inventory()
+            .devices
+            .iter()
+            .filter(|d| !d.is_selftest())
+        {
             let muted = device
                 .monitoring
                 .muted_until
@@ -350,6 +385,7 @@ impl DeviceMetrics {
                 u8::from(device.enabled && !muted)
             );
         }
+        out.push_str(&inventory_info(state.snapshot.inventory()));
         out
     }
 }

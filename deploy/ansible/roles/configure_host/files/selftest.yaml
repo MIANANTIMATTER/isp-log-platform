@@ -1,0 +1,57 @@
+# The deployment self-test inventory (Step 1.12c3b, owner, 3 Dec 2026). Owned by the deployment: Stage 3 of
+# deploy.sh installs it next to devices.yaml, root-owned and writable by no service account. Never edit it by hand.
+#
+# Every service that loads devices.yaml also loads this file, the same way (crates/inventory). The loader accepts
+# exactly this one tenant and one device, with documentation addresses only (RFC 5737), and refuses anything else.
+# The id _selftest is reserved: an operator's devices.yaml may not use any id that starts with "_".
+#
+# The device is enabled, because the smoke test (Stage 5) must see its line parsed, written and catalogued. It is
+# kept out of the port-514 allowlists, device counts, alerts and reports, and its rows out of search and export.
+# Its address is used by no router; the smoke test sends to isp-forward on loopback, never through rsyslog.
+config_version: 1
+
+tenants:
+  - tenant_id: _selftest
+    display_name: Deployment self-test
+    enabled: true
+
+devices:
+  - device_id: _selftest
+    tenant_id: _selftest
+    hostname: ISP-SELFTEST
+    display_name: Deployment self-test (not a router)
+    vendor: mikrotik
+    model: null
+    firmware: null
+    parser:
+      parser_id: mikrotik-firewall-nat
+      parser_version: "0.2.0"
+    identity:
+      source_addresses: [198.51.100.254]
+      tls_identity: null
+      reported_name: ISP-SELFTEST
+    admission:
+      nat_pools: [198.51.100.240/29]
+      subscriber_ranges: []
+      clock_skew_tolerance_seconds: 300
+      expected_eps_max: null
+      shared_nat_pool_group: null
+    partitioning:
+      key_buckets: 1
+    transport:
+      protocol: tcp
+      port: 514
+    timestamp_policy:
+      format: rfc3164
+      timezone: UTC
+      on_missing_timezone: use_device_timezone
+      year_source: receive_time
+    monitoring:
+      silence_alert_minutes: 1440
+      severity: warning
+      notify: []
+      expected_min_eps: null
+      muted_until: null
+    expected_subscribers: 0
+    enabled: true
+    config_version: 1

@@ -248,18 +248,40 @@ pub fn sync_inventory(
         ));
     }
     let version = to_i32(inventory.config_version, "config_version")?;
-    let enabled = inventory.devices.iter().filter(|d| d.enabled).count();
+    // The deployment self-test is not one of the operator's devices: it is out of the counts (owner, 3 Dec 2026).
+    let operator: Vec<&inventory::Device> = inventory
+        .devices
+        .iter()
+        .filter(|d| !d.is_selftest())
+        .collect();
+    let enabled = operator.iter().filter(|d| d.enabled).count();
     let mut report = SyncReport {
         config_version: inventory.config_version,
         applied: false,
         dry_run,
-        devices: inventory.devices.len(),
+        devices: operator.len(),
         enabled,
         changes: Vec::new(),
     };
 
     let mut tx = client.transaction()?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SYNC_LOCK])?;
+    // The deploy-owned self-test is kept in step at every load, whatever the operator's file and version: it comes
+    // from selftest.yaml, which config_version does not cover. Its tenant comes first, for the device's key.
+    for tenant in inventory
+        .tenants
+        .iter()
+        .filter(|t| t.tenant_id == inventory::SELFTEST_ID)
+    {
+        tx.execute(
+            "INSERT INTO isp_catalog.tenants (tenant_id, status, config_version) VALUES ($1, 'active', 1)
+             ON CONFLICT (tenant_id) DO UPDATE SET status = 'active', updated_at = now()",
+            &[&tenant.tenant_id],
+        )?;
+    }
+    for device in inventory.devices.iter().filter(|d| d.is_selftest()) {
+        upsert_device(&mut tx, device)?;
+    }
     let latest = tx.query_opt(
         "SELECT config_version, sha256 FROM isp_catalog.inventory_versions
          ORDER BY config_version DESC LIMIT 1",
@@ -268,6 +290,12 @@ pub fn sync_inventory(
     if let Some(row) = latest {
         let (loaded, sha256): (i32, String) = (row.try_get(0)?, row.try_get(1)?);
         if sha256 == inventory.sha256 {
+            // Unchanged; only the self-test may have been brought in step.
+            if dry_run {
+                tx.rollback()?;
+            } else {
+                tx.commit()?;
+            }
             return Ok(report);
         }
         if version <= loaded {
@@ -296,7 +324,7 @@ pub fn sync_inventory(
     for device in &inventory.devices {
         upsert_device(&mut tx, device)?;
     }
-    let device_count = i32::try_from(inventory.devices.len())
+    let device_count = i32::try_from(operator.len())
         .map_err(|_| CatalogError::Invalid("too many devices".to_owned()))?;
     let enabled_count =
         i32::try_from(enabled).map_err(|_| CatalogError::Invalid("too many devices".to_owned()))?;

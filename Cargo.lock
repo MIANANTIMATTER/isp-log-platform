@@ -1287,6 +1287,7 @@ dependencies = [
  "jiff",
  "jsonschema",
  "kafka-io",
+ "parser-core",
  "postgres",
  "rustix",
  "serde",

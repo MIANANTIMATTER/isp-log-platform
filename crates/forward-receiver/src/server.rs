@@ -164,7 +164,13 @@ pub fn run(config: &Path, inventory_path: &Path) -> Result<(), ForwardError> {
         .map_err(|e| ForwardError::Io(format!("cannot bind {}: {e}", settings.metrics_listen)))?;
     let (shared, probe, topic) = (context.clone(), context.clone(), kafka.raw_topic.clone());
     let endpoints = Endpoints {
-        metrics: Box::new(move || shared.metrics.render(&shared.producer.counters)),
+        metrics: Box::new(move || {
+            let mut text = shared.metrics.render(&shared.producer.counters);
+            text.push_str(&inventory::metrics::inventory_info(
+                shared.inventory.snapshot().inventory(),
+            ));
+            text
+        }),
         health: Box::new(|| Ok(())),
         ready: Box::new(move || probe.producer.kafka_reachable(&topic, READY_TIMEOUT)),
         json: Vec::new(),

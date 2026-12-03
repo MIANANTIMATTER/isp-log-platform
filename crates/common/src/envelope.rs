@@ -8,7 +8,7 @@ use std::fmt;
 use prost::Message;
 
 use crate::canonical::v1::IngestEnvelope;
-use crate::validation::{is_canonical_ip, is_ident, is_valid_timestamp};
+use crate::validation::{is_canonical_ip, is_ident, is_tenant_or_device_id, is_valid_timestamp};
 
 /// The envelope format this build reads and writes.
 pub const ENVELOPE_VERSION: u32 = 1;
@@ -89,7 +89,10 @@ pub fn validate_envelope(
     }
     // An unknown sender has neither. A known sender has both.
     let unresolved = envelope.device_id.is_empty() && envelope.tenant_id.is_empty();
-    if !unresolved && !(is_ident(&envelope.device_id) && is_ident(&envelope.tenant_id)) {
+    if !unresolved
+        && !(is_tenant_or_device_id(&envelope.device_id)
+            && is_tenant_or_device_id(&envelope.tenant_id))
+    {
         return Err(EnvelopeError::InvalidField("device_id"));
     }
     if envelope.raw_payload.len() > max_message_bytes {
@@ -193,6 +196,26 @@ mod tests {
             replay_generation: 0,
             replay_of: String::new(),
         }
+    }
+
+    #[test]
+    fn the_reserved_selftest_id_is_a_valid_tenant_and_device_but_no_other_underscore_id_is() {
+        use crate::validation::{SELFTEST_ID, is_ident, is_tenant_or_device_id};
+        let mut selftest = good();
+        selftest.tenant_id = SELFTEST_ID.to_owned();
+        selftest.device_id = SELFTEST_ID.to_owned();
+        assert_eq!(validate_envelope(&selftest, LIMIT), Ok(()));
+        for bad in ["_other", "_", "_selftest2", "_SELFTEST"] {
+            assert!(!is_tenant_or_device_id(bad), "{bad}");
+            let mut other = good();
+            other.tenant_id = bad.to_owned();
+            assert!(validate_envelope(&other, LIMIT).is_err(), "{bad}");
+        }
+        // Collector ids keep the strict rule.
+        assert!(!is_ident(SELFTEST_ID));
+        let mut collector = good();
+        collector.collector_id = SELFTEST_ID.to_owned();
+        assert!(validate_envelope(&collector, LIMIT).is_err());
     }
 
     #[test]

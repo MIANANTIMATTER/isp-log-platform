@@ -6,6 +6,14 @@ and no restart of ingestion.
 **Who:** a platform administrator. `configs/devices.yaml` holds real addresses, so it is git-ignored.
 Never commit it.
 
+## 0. Reserved: the deployment self-test (ADR 0028)
+
+- **Ids starting with `_` are reserved.** The loader refuses any in `devices.yaml`.
+- **`selftest.yaml`** next to `devices.yaml` is the deployment's own, installed by deploy's Stage 3, root-owned.
+  Do not edit or copy it. It holds the one tenant and device `_selftest` at 198.51.100.254; that address and the
+  pool 198.51.100.240/29 must not be used by a router.
+- Its device never alerts and is not counted; its rows never appear in search or quarantine export.
+
 ## 1. Make a change
 
 1. Copy the file: `cp configs/devices.yaml configs/devices.yaml.bak`.

@@ -74,6 +74,10 @@ impl Metrics {
     pub fn record_sources(&self, batch: &BTreeMap<String, SourceBatch>, now: i64) {
         let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         for (address, counts) in batch {
+            // The deployment self-test is kept out of the per-source counts (owner, 3 Dec 2026).
+            if counts.device_id == inventory::SELFTEST_ID {
+                continue;
+            }
             if !sources.contains_key(address) && sources.len() >= MAX_TRACKED_SOURCES {
                 self.untracked_source_lines
                     .fetch_add(counts.lines, Ordering::Relaxed);

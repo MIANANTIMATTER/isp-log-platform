@@ -15,6 +15,21 @@ use crate::settings::PlatformSettings;
 use crate::{InventoryError, check_schema, read_bounded};
 
 const SCHEMA: &str = include_str!("../../../configs/schema/devices.schema.json");
+/// The reserved tenant and device id of the deployment self-test (owner, 3 Dec 2026). Only the deploy-owned
+/// [`SELFTEST_FILE`] may use it; an operator's inventory may not use any id that starts with `_`.
+pub const SELFTEST_ID: &str = common::validation::SELFTEST_ID;
+/// The deploy-owned self-test inventory, next to `devices.yaml`. A missing file means no self-test.
+pub const SELFTEST_FILE: &str = "selftest.yaml";
+/// The only addresses the self-test may use: documentation ranges (RFC 5737, RFC 3849).
+const DOCUMENTATION: [&str; 4] = [
+    "192.0.2.0/24",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "2001:db8::/32",
+];
+/// Stands in for [`SELFTEST_ID`] while the self-test file is checked against the inventory schema, whose id
+/// pattern does not allow `_`.
+const SCHEMA_STAND_IN: &str = "selftest-reserved";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Broader NAT pools would effectively switch the check off.
 const MIN_NAT_PREFIX_V4: u8 = 16;
@@ -175,13 +190,24 @@ pub struct Device {
     pub document: serde_json::Value,
 }
 
+impl Device {
+    /// True for the deployment self-test device: kept out of device counts, alerts, allowlists and reports.
+    #[must_use]
+    pub fn is_selftest(&self) -> bool {
+        self.context.tenant_id == SELFTEST_ID
+    }
+}
+
 /// A complete, validated inventory.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inventory {
     /// Monotonic version of the whole file.
     pub config_version: u32,
-    /// SHA-256 of the file.
+    /// SHA-256 of the operator's file. A change needs a higher `config_version`.
     pub sha256: String,
+    /// SHA-256 of the deploy-owned [`SELFTEST_FILE`], if there is one. It is versioned by the deployment, not by
+    /// `config_version`.
+    pub selftest_sha256: Option<String>,
     /// Tenants.
     pub tenants: Vec<Tenant>,
     /// Devices.
@@ -437,10 +463,152 @@ pub fn load_inventory(
     path: &Path,
     settings: &PlatformSettings,
 ) -> Result<Inventory, InventoryError> {
+    let mut inventory = read_file(path, settings, false)?;
+    let selftest_path = path.with_file_name(SELFTEST_FILE);
+    match std::fs::symlink_metadata(&selftest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(invalid(format!(
+                "cannot read {}: {e}",
+                selftest_path.display()
+            )));
+        }
+        Ok(_) => {
+            let selftest = read_file(&selftest_path, settings, true)?;
+            check_selftest(&selftest, &inventory)?;
+            inventory.selftest_sha256 = Some(selftest.sha256);
+            inventory.tenants.extend(selftest.tenants);
+            inventory.devices.extend(selftest.devices);
+        }
+    }
+    cross_check(&inventory)?;
+    Ok(inventory)
+}
+
+/// Ids starting with `_` are reserved. In the operator's file each one is refused; in the self-test file every id
+/// must be exactly [`SELFTEST_ID`] and stands in for a schema-valid id while the schema is checked.
+fn reserved_ids(
+    document: &mut serde_json::Value,
+    path: &Path,
+    selftest: bool,
+) -> Result<(), InventoryError> {
+    let check = |id: &mut serde_json::Value| -> Result<(), InventoryError> {
+        let text = id.as_str().unwrap_or_default().to_owned();
+        if selftest {
+            if text != SELFTEST_ID {
+                return Err(invalid(format!(
+                    "{}: every tenant and device id must be {SELFTEST_ID}, not {text}",
+                    path.display()
+                )));
+            }
+            *id = serde_json::Value::String(SCHEMA_STAND_IN.to_owned());
+        } else if text.starts_with('_') {
+            return Err(invalid(format!(
+                "{}: {text}: ids starting with \"_\" are reserved for the deployment self-test, which \
+                 lives in {SELFTEST_FILE}",
+                path.display()
+            )));
+        }
+        Ok(())
+    };
+    if let Some(tenants) = document
+        .get_mut("tenants")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for id in tenants.iter_mut().filter_map(|t| t.get_mut("tenant_id")) {
+            check(id)?;
+        }
+    }
+    if let Some(devices) = document
+        .get_mut("devices")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for device in devices
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            for (key, value) in device.iter_mut() {
+                if key == "device_id" || key == "tenant_id" {
+                    check(value)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True if `value`, an address or a network, lies wholly inside a documentation range.
+fn documentation(value: &str) -> bool {
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, _)) => match value.parse::<IpNetwork>() {
+            Ok(network) => (address, Some(network.prefix())),
+            Err(_) => return false,
+        },
+        None => (value, None),
+    };
+    let Ok(ip) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    DOCUMENTATION
+        .iter()
+        .filter_map(|d| d.parse::<IpNetwork>().ok())
+        .any(|d| d.contains(ip) && prefix.is_none_or(|p| p >= d.prefix()))
+}
+
+/// The self-test file holds exactly the one reserved tenant and device, with documentation addresses only, and its
+/// address is no operator device's (owner, 3 Dec 2026).
+fn check_selftest(selftest: &Inventory, operator: &Inventory) -> Result<(), InventoryError> {
+    let refuse = |why: String| Err(invalid(format!("{SELFTEST_FILE}: {why}")));
+    if selftest.tenants.len() != 1 || selftest.devices.len() != 1 {
+        return refuse(format!(
+            "it must hold exactly one tenant and one device, not {} and {}",
+            selftest.tenants.len(),
+            selftest.devices.len()
+        ));
+    }
+    let device = &selftest.devices[0];
+    if device.tls_identity.is_some() {
+        return refuse("the self-test device has no TLS identity".to_owned());
+    }
+    let admission = &device.document["admission"];
+    let mut addresses: Vec<String> = device.source_addresses.clone();
+    for field in ["nat_pools", "subscriber_ranges"] {
+        if let Some(list) = admission.get(field).and_then(serde_json::Value::as_array) {
+            addresses.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+    }
+    if let Some(bad) = addresses.iter().find(|a| !documentation(a)) {
+        return refuse(format!(
+            "{bad} is not a documentation address ({})",
+            DOCUMENTATION.join(", ")
+        ));
+    }
+    if let Some(other) = operator.devices.iter().find(|d| {
+        d.source_addresses
+            .iter()
+            .any(|a| device.source_addresses.contains(a))
+    }) {
+        return refuse(format!(
+            "its source address is also {}'s; the self-test address must be used by no router",
+            other.context.device_id
+        ));
+    }
+    Ok(())
+}
+
+/// Reads one inventory file: the schema, then the per-record rules. Cross-record rules come once both files are
+/// merged.
+fn read_file(
+    path: &Path,
+    settings: &PlatformSettings,
+    selftest: bool,
+) -> Result<Inventory, InventoryError> {
     let data = read_bounded(path, MAX_BYTES)?;
     let document: serde_json::Value = serde_yaml_ng::from_slice(&data)
         .map_err(|e| invalid(format!("invalid {}: {e}", path.display())))?;
-    check_schema(&document, SCHEMA, "device inventory")?;
+    let mut for_schema = document.clone();
+    reserved_ids(&mut for_schema, path, selftest)?;
+    check_schema(&for_schema, SCHEMA, "device inventory")?;
     let raw_devices: Vec<serde_json::Value> = document
         .get("devices")
         .and_then(serde_json::Value::as_array)
@@ -478,12 +646,11 @@ pub fn load_inventory(
     for byte in Sha256::digest(&data) {
         sha256.push_str(&format!("{byte:02x}"));
     }
-    let inventory = Inventory {
+    Ok(Inventory {
         config_version: parsed.config_version,
         sha256,
+        selftest_sha256: None,
         tenants,
         devices,
-    };
-    cross_check(&inventory)?;
-    Ok(inventory)
+    })
 }

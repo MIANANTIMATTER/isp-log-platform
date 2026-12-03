@@ -242,6 +242,8 @@ impl Listing {
     }
 }
 
+/// The deployment self-test's quarantined line (owner, 3 Dec 2026) is never listed, exported or replayed. It
+/// stays in the store and in the reconciliation counts.
 /// The admin listing: counts by reason and by device. Normal users' role cannot read the tables.
 ///
 /// # Errors
@@ -252,7 +254,7 @@ pub fn list(client: &mut impl GenericClient) -> Result<Listing, CatalogError> {
                 (SELECT count(*) FROM isp_catalog.quarantine_files),
                 to_char(min(receive_time) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
                 to_char(max(receive_time) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-         FROM isp_catalog.quarantined_records",
+         FROM isp_catalog.quarantined_records WHERE tenant_id <> '_selftest'",
         &[],
     )?;
     let named = |device: String| {
@@ -264,7 +266,8 @@ pub fn list(client: &mut impl GenericClient) -> Result<Listing, CatalogError> {
     };
     let by_reason = client
         .query(
-            "SELECT reason, count(*) FROM isp_catalog.quarantined_records GROUP BY reason ORDER BY 2 DESC, 1",
+            "SELECT reason, count(*) FROM isp_catalog.quarantined_records WHERE tenant_id <> '_selftest'
+             GROUP BY reason ORDER BY 2 DESC, 1",
             &[],
         )?
         .iter()
@@ -272,8 +275,8 @@ pub fn list(client: &mut impl GenericClient) -> Result<Listing, CatalogError> {
         .collect();
     let by_device = client
         .query(
-            "SELECT device_id, count(*) FROM isp_catalog.quarantined_records GROUP BY device_id
-             ORDER BY 2 DESC, 1",
+            "SELECT device_id, count(*) FROM isp_catalog.quarantined_records WHERE tenant_id <> '_selftest'
+             GROUP BY device_id ORDER BY 2 DESC, 1",
             &[],
         )?
         .iter()
@@ -282,7 +285,7 @@ pub fn list(client: &mut impl GenericClient) -> Result<Listing, CatalogError> {
     let by_reason_and_device = client
         .query(
             "SELECT reason, device_id, count(*) FROM isp_catalog.quarantined_records
-             GROUP BY reason, device_id ORDER BY 1, 3 DESC, 2",
+             WHERE tenant_id <> '_selftest' GROUP BY reason, device_id ORDER BY 1, 3 DESC, 2",
             &[],
         )?
         .iter()
@@ -348,7 +351,7 @@ pub fn export(
     let rows = client.query(
         "SELECT r.quarantine_id, f.relative_path, f.sha256, f.size_bytes, f.record_count, r.row_number
          FROM isp_catalog.quarantined_records r JOIN isp_catalog.quarantine_files f USING (file_id)
-         WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2)
+         WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2) AND r.tenant_id <> '_selftest'
          ORDER BY r.receive_time NULLS LAST, r.quarantine_id LIMIT $3",
         &[&reason, &device, &limit],
     )?;
@@ -540,7 +543,7 @@ pub fn claim(
     tx.execute(
         "WITH picked AS (
              SELECT r.quarantine_id, r.ingest_id FROM isp_catalog.quarantined_records r
-             WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2)
+             WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2) AND r.tenant_id <> '_selftest'
                AND NOT r.truncated AND r.ingest_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM isp_catalog.quarantine_replays c
                                WHERE c.quarantine_id = r.quarantine_id)
@@ -589,7 +592,7 @@ pub fn unreplayable(
     let row = client.query_one(
         "SELECT count(*) FILTER (WHERE truncated), count(*) FILTER (WHERE NOT truncated AND ingest_id IS NULL)
          FROM isp_catalog.quarantined_records r
-         WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2)
+         WHERE r.reason = $1 AND ($2::text IS NULL OR r.device_id = $2) AND r.tenant_id <> '_selftest'
            AND NOT EXISTS (SELECT 1 FROM isp_catalog.quarantine_replays c WHERE c.quarantine_id = r.quarantine_id)",
         &[&reason, &device],
     )?;

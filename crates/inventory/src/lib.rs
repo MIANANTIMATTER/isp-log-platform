@@ -19,7 +19,7 @@ use std::fmt;
 pub use diff::{ChangeAction, DeviceChange, diff};
 pub use directory::{ArchiveDirectory, Snapshot};
 pub use handle::{InventoryHandle, ReloadOutcome};
-pub use load::{Device, Inventory, Monitoring, Tenant, load_inventory};
+pub use load::{Device, Inventory, Monitoring, SELFTEST_FILE, SELFTEST_ID, Tenant, load_inventory};
 pub use metrics::{DeviceMetrics, Observation, Observed};
 pub use settings::PlatformSettings;
 

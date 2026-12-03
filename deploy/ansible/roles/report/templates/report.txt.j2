@@ -26,6 +26,7 @@ Disks
   {{ line }}
 {% endfor %}
 
+Smoke:    {{ isp_smoke_result | default('not run') }}
 Backup:   {{ isp_backup_dir | default('none') }}
 Logs:     journalctl -u 'isp-*'; this report: {{ isp_report_dir }}
 Routers:  the per-router table (last seen, lines per minute, parsed and quarantined) comes once the services run

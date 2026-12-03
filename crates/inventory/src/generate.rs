@@ -200,7 +200,7 @@ fn csv_field(value: &str) -> String {
 
 fn devices_csv(inventory: &Inventory) -> String {
     let mut csv = String::from("source_address,reported_name,device_id,tenant_id,key_buckets\n");
-    for device in &inventory.devices {
+    for device in inventory.devices.iter().filter(|d| !d.is_selftest()) {
         for address in &device.source_addresses {
             csv.push_str(&format!(
                 "{},{},{},{},{}\n",
@@ -223,7 +223,8 @@ pub fn generate(inventory: &Inventory, mode: &AllowlistMode) -> Result<Generated
     let mut senders = BTreeSet::new();
     let (mut v4, mut v6) = (BTreeSet::new(), BTreeSet::new());
     let mut placeholders = BTreeSet::new();
-    for device in &inventory.devices {
+    // The deployment self-test's address is never allowed on port 514: it sends only to isp-forward on loopback.
+    for device in inventory.devices.iter().filter(|d| !d.is_selftest()) {
         for address in &device.source_addresses {
             let parsed: IpAddr = address.parse().map_err(|_| {
                 InventoryError::Invalid(format!("invalid source address {address}"))

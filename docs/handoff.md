@@ -120,8 +120,15 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
 - **1.12c3a done (3 Dec 2026):** Stage 4, start in order, each `/ready` before the next (ADR 0027, Stage 4
   addendum). `make test-deploy` 14 of 14, with the labelled `systemctl` stand-in. The pilot needs a mail relay on
   `127.0.0.1:25`.
-- **Next: 1.12c3b,** Stage 5 (smoke test). Needs the owner's decisions first: where the `_selftest` tenant and
-  device come from (the worker accepts only devices in `devices.yaml`), and whether preflight checks the relay.
+- **1.12c3b done (3 Dec 2026):** the deployment self-test and Stage 5 (ADR 0028). A deploy-owned `selftest.yaml`
+  (tenant and device `_selftest`, 198.51.100.254, root-owned), loaded by every service with the shared loader;
+  ids starting with `_` refused in `devices.yaml`; migration 12; excluded from allowlists, device counts,
+  alerts, search and quarantine export; `isp_inventory_info{sha256,selftest}` on forward, worker and monitor.
+  Stage 5 sends two fixed-id lines to `isp-forward` on loopback only after a strict catalog lookup, and reloads
+  `isp-monitor` when its inventory is behind. Preflight blocks without a mail relay. `make test-deploy` 15 of 15.
+  **Found and fixed:** the shared envelope validation refused `_selftest` (both lines quarantined as
+  `INVALID_ENVELOPE`); `isp-monitor` does not reload a changed inventory by itself.
+- **Next: 1.12d** (Stage 6, `--connect-logs`): touches the archive by design; a design question to the owner first.
 - **Was: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
   The platform's services cannot run under the stand-in as they would under systemd; how much of Stage 4 a
   container can show needs deciding first.

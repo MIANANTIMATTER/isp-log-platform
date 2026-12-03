@@ -231,7 +231,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 11));
+    assert_eq!((again.applied, again.version), (0, 12));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -274,7 +274,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (11, 11));
+    assert_eq!((report.applied, report.version), (12, 12));
 }
 
 #[test]
@@ -1182,7 +1182,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=11 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=12 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);
@@ -1636,4 +1636,142 @@ fn each_shard_can_be_locked_by_only_one_writer() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+// Step 1.12c3b (owner, 3 Dec 2026): the deployment self-test.
+const SELFTEST_INVENTORY: &str =
+    include_str!("../../../deploy/ansible/roles/configure_host/files/selftest.yaml");
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_selftest_reaches_the_catalog_without_an_operator_version_and_stays_out_of_counts() {
+    let db = TestDb::new("selftest_sync");
+    let file = InventoryFile::new(&db);
+    let mut client = db.login("catalog_admin");
+    let first = sync_inventory(&mut client, &file.load(), "alice", false).expect("load");
+    assert!(first.applied);
+    // The deployment adds selftest.yaml; the operator's file and its version stay as they are.
+    fs::write(db.dir.join(inventory::SELFTEST_FILE), SELFTEST_INVENTORY).expect("write");
+    let again = sync_inventory(&mut client, &file.load(), "alice", false).expect("again");
+    assert!(!again.applied, "the operator's file is unchanged");
+    assert_eq!(
+        again.devices, first.devices,
+        "the self-test is not one of the operator's devices"
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.tenants WHERE tenant_id = '_selftest'"),
+        1
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM isp_catalog.devices WHERE device_id = '_selftest' AND enabled"
+        ),
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.inventory_versions"),
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.device_audit WHERE device_id = '_selftest'"),
+        0
+    );
+    // The catalog's own checks admit exactly _selftest, no other id starting with "_".
+    let mut admin = db.admin();
+    assert!(
+        admin
+            .execute(
+                "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('_other')",
+                &[]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn search_never_returns_selftest_segments() {
+    let db = TestDb::new("selftest_search");
+    db.add_tenant();
+    db.publish_registered();
+    let total = db.count("SELECT count(*) FROM isp_catalog.segments WHERE status = 'published'");
+    assert!(total > 1);
+    let mut admin = db.admin();
+    admin
+        .execute(
+            "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('_selftest')",
+            &[],
+        )
+        .expect("tenant");
+    admin
+        .execute(
+            "UPDATE isp_catalog.segments SET tenant_id = '_selftest'
+             WHERE segment_id = (SELECT segment_id FROM isp_catalog.segments ORDER BY relative_path LIMIT 1)",
+            &[],
+        )
+        .expect("one segment becomes the self-test's");
+    let mut reader = db.login("catalog_reader");
+    let count = |reader: &mut Client, sql: &str| -> i64 {
+        reader.query_one(sql, &[]).expect("count").get(0)
+    };
+    assert_eq!(
+        count(
+            &mut reader,
+            "SELECT count(*) FROM isp_catalog.searchable_segments"
+        ),
+        total - 1
+    );
+    assert_eq!(
+        count(
+            &mut reader,
+            "SELECT count(*) FROM isp_catalog.searchable_segments WHERE tenant_id = '_selftest'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &mut reader,
+            "SELECT count(*) FROM isp_catalog.searchable_segment_ip_ranges WHERE tenant_id = '_selftest'"
+        ),
+        0
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn quarantine_listing_export_and_replay_leave_out_the_selftest() {
+    use common::canonical::v1::QuarantineReason;
+    use segment_writer::quarantine::write_file;
+    let db = TestDb::new("selftest_quarantine");
+    let root = db.dir.join("quarantine");
+    let records: Vec<_> = (0..3)
+        .map(|n| quarantined(n, QuarantineReason::NoParser))
+        .collect();
+    let file = write_file(&root, "2027/01/15", "qs0-0-0", "qs0", &records).expect("write");
+    let mut writer = db.login("catalog_writer");
+    let mut tx = writer.transaction().expect("begin");
+    catalog::quarantine::register(&mut tx, &file, "qs0").expect("register");
+    tx.commit().expect("commit");
+    db.admin()
+        .execute(
+            "UPDATE isp_catalog.quarantined_records SET tenant_id = '_selftest' WHERE quarantine_id = $1",
+            &[&records[0].record.quarantine_id],
+        )
+        .expect("one record becomes the self-test's");
+
+    let mut admin = db.login("catalog_admin");
+    let listing = catalog::quarantine::list(&mut admin).expect("listing");
+    assert_eq!(listing.records, 2);
+    let out = db.dir.join("export.jsonl");
+    let written = catalog::quarantine::export(&mut admin, &root, "NO_PARSER", None, 10, &out)
+        .expect("export");
+    assert_eq!(written, 2);
+    assert!(
+        !fs::read_to_string(&out)
+            .expect("read")
+            .contains(&records[0].record.quarantine_id)
+    );
+    let claimed = catalog::quarantine::claim(&mut writer, "NO_PARSER", None, "run1", "e2e", 10)
+        .expect("claim");
+    assert_eq!(claimed.len(), 2);
 }

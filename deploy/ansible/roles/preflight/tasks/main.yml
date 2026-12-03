@@ -150,6 +150,29 @@
   register: isp_platform_raw
   failed_when: false
 
+# isp-monitor reports itself not ready after repeated email failures, so Stage 4 would stop at it (Step 1.12c3a).
+# The relay is a server prerequisite (owner, 3 Dec 2026; docs/runbooks/metrics.md).
+- name: The mail relay isp-monitor sends to (monitor.email.smtp)
+  ansible.builtin.set_fact:
+    isp_mail_relay: "{{ (isp_platform_raw.content | default('') | b64decode | regex_search('\\n    smtp:\\s*(\\S+)', '\\1') or [''])[0] }}"
+
+- name: A mail relay answers there
+  ansible.builtin.shell: |
+    set -u
+    relay={{ isp_mail_relay | quote }}
+    host=${relay%:*}; port=${relay##*:}
+    greeting=$(timeout 5 bash -c "exec 3<>/dev/tcp/$host/$port && head -c 3 <&3" 2>/dev/null) || greeting=""
+    [ "$greeting" = 220 ]
+  register: isp_relay
+  changed_when: false
+  failed_when: false
+  when: isp_mail_relay | length > 0
+
+- name: No relay, no deployment
+  ansible.builtin.set_fact:
+    isp_failures: "{{ isp_failures + ['no mail relay answers on ' ~ isp_mail_relay ~ ' (monitor.email.smtp): isp-monitor needs one to send alerts and would not become ready. Install and start the server mail relay first (docs/runbooks/metrics.md)'] }}"
+  when: isp_mail_relay | length > 0 and isp_relay.rc | default(0) != 0
+
 - name: Secret files named in platform.yaml
   ansible.builtin.set_fact:
     isp_secret_files: "{{ (isp_platform_raw.content | default('') | b64decode | regex_findall('password_file:\\s*(\\S+)')) | unique }}"
@@ -204,7 +227,7 @@
       - "Stage 3 configures the host: accounts, directories, permissions, SELinux, firewalld (monitor mode), units"
       - "Stage 3 also sets up Kafka (format once, topics) and PostgreSQL (init once, roles, migrations, inventory) and leaves both running"
       - "Stage 4 enables and starts PostgreSQL, Kafka, the writers, the quarantine store, the worker, isp-forward and isp-monitor, in order, each /ready before the next"
-      - "Stage 5, the smoke test (Step 1.12c3b): not yet"
+      - "Stage 5 sends the deployment self-test's lines to isp-forward on loopback (never through rsyslog) unless the catalog already has them"
       - "Stage 7 writes the report to {{ isp_report_dir }}/deploy-<time>.txt"
       - "rsyslog is not touched (Stage 6, --connect-logs, is separate)"
       - "Preflight failures: {{ isp_failures | length }}"

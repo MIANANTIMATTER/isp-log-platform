@@ -128,6 +128,18 @@ impl DeviceInfo {
     }
 }
 
+/// The devices the device checks watch: every inventory device except the deployment self-test, which never
+/// raises a silence alert and is kept out of device counts (owner, 3 Dec 2026).
+#[must_use]
+pub fn monitored_devices(inventory: &inventory::Inventory) -> Vec<DeviceInfo> {
+    inventory
+        .devices
+        .iter()
+        .filter(|d| !d.is_selftest())
+        .map(DeviceInfo::from_inventory)
+        .collect()
+}
+
 /// Everything a check may read after one poll.
 pub struct View<'a> {
     /// Time of the poll, in milliseconds since the epoch.

@@ -67,10 +67,11 @@ impl InventoryHandle {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = current.inventory();
-        if next.sha256 == active.sha256 {
+        if next.sha256 == active.sha256 && next.selftest_sha256 == active.selftest_sha256 {
             return Ok(ReloadOutcome::Unchanged);
         }
-        if next.config_version <= active.config_version {
+        // Only the operator's file is versioned; the deploy-owned self-test file may change at a deployment.
+        if next.sha256 != active.sha256 && next.config_version <= active.config_version {
             return Err(InventoryError::Refused(format!(
                 "the inventory changed but config_version {} is not above {}",
                 next.config_version, active.config_version

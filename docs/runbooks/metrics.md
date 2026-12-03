@@ -128,6 +128,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 |---|---|
 | `isp_monitor_rule_matches{rule,alert}` | Subjects (devices, services, paths or senders) that match the rule after the latest poll |
 | `isp_monitor_rule_data_missing{rule}` | 1 if a service the rule reads did not answer, so the rule could not decide |
+| `isp_inventory_info{sha256,selftest}` | Also on `isp-forward` and the worker: the inventory each loaded (the operator file's SHA-256) and whether the deployment self-test is loaded (ADR 0028). All three must agree. It never carries names, addresses or tenants |
 
 - **Matches become alerts** in the lifecycle below.
 - **Counters are read as increases.** A restart gives no increase for that interval, so it is never read as
@@ -242,6 +243,10 @@ The whole server being down is still D-38: one server cannot report its own outa
 
 `monitor.email` in `platform.yaml` turns email on. The recipients are `monitoring.notify_groups`.
 
+- **A server prerequisite (owner, 3 Dec 2026):** a mail relay must answer on `monitor.email.smtp`, usually
+  `127.0.0.1:25`, before the platform is deployed. Without one, `isp-monitor` reports itself not ready after
+  repeated send failures, so deploy's preflight blocks with "no mail relay answers on ...". Install and start the
+  server's mail relay (for example Postfix, relaying to the ISP's mail server) first.
 - **Relay:** `isp-monitor` sends plain SMTP to a relay on loopback, `monitor.email.smtp`. That is usually the
   server's own mail relay, which sends on to the ISP's mail server. TLS to a remote server waits for the owner's
   SMTP details (D-26).

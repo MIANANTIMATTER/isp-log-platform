@@ -1,0 +1,105 @@
+---
+# Stage 5: smoke test (DEPLOYMENT_AUTOMATION_SPEC section 3, Step 1.12c3b; owner's decisions of 3 Dec 2026).
+# The deployment self-test's lines go to isp-forward on loopback only, never through rsyslog or the archive. Their
+# ingest ids are fixed: a strict catalog lookup first, and only what is missing is sent, so a repeat deploy adds
+# no rows. When both rows already exist, the report says so: the path was not re-proven this run.
+
+- name: The platform's settings
+  ansible.builtin.slurp:
+    src: "{{ isp_config_dir }}/platform.yaml"
+  register: isp_smoke_platform
+
+- name: Where isp-forward listens
+  ansible.builtin.set_fact:
+    isp_smoke_forward: "{{ (isp_smoke_platform.content | b64decode | from_yaml).forward.listen }}"
+
+- name: Has the self-test run before? (strict catalog lookup)
+  ansible.builtin.shell: |
+    set -eu
+    cd /tmp
+    q() { runuser -u postgres -- psql -XAt -d isp_log_catalog -c "$1"; }
+    echo "$(q "SELECT count(*) FROM isp_catalog.segments WHERE tenant_id = '_selftest' AND status = 'published'") \
+    $(q "SELECT count(*) FROM isp_catalog.quarantined_records WHERE tenant_id = '_selftest' AND ingest_id = '{{ isp_selftest_bad_id }}'")"
+  register: isp_smoke_before
+  changed_when: false
+
+- name: What exists already
+  ansible.builtin.set_fact:
+    isp_smoke_had_row: "{{ (isp_smoke_before.stdout.split()[0] | int) > 0 }}"
+    isp_smoke_had_quarantine: "{{ (isp_smoke_before.stdout.split()[1] | int) > 0 }}"
+
+- name: Send the missing self-test lines to isp-forward on loopback
+  ansible.builtin.command: >-
+    python3 -I {{ role_path }}/files/smoke_send.py {{ isp_smoke_forward }} {{ isp_selftest_source }}
+    {{ '' if isp_smoke_had_row | bool else 'good=' ~ isp_selftest_good_id }}
+    {{ '' if isp_smoke_had_quarantine | bool else 'bad=' ~ isp_selftest_bad_id }}
+  when: not (isp_smoke_had_row | bool and isp_smoke_had_quarantine | bool)
+  changed_when: true
+
+- name: The line is parsed, written to a segment and catalogued; the malformed one is in the quarantine store
+  ansible.builtin.shell: |
+    set -eu
+    cd /tmp
+    q() { runuser -u postgres -- psql -XAt -d isp_log_catalog -c "$1"; }
+    echo "$(q "SELECT count(*) FROM isp_catalog.segments WHERE tenant_id = '_selftest' AND status = 'published'") \
+    $(q "SELECT count(*) FROM isp_catalog.quarantined_records WHERE tenant_id = '_selftest' AND ingest_id = '{{ isp_selftest_bad_id }}'")"
+  register: isp_smoke_after
+  until: (isp_smoke_after.stdout.split()[0] | int) > 0 and (isp_smoke_after.stdout.split()[1] | int) > 0
+  retries: "{{ (isp_smoke_timeout | int) // 5 }}"
+  delay: 5
+  changed_when: false
+
+- name: The inventory file the services must have loaded
+  ansible.builtin.command: sha256sum {{ isp_config_dir }}/devices.yaml
+  register: isp_smoke_inventory
+  changed_when: false
+
+- name: What isp-monitor loaded
+  ansible.builtin.shell: |
+    python3 -I -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:{{ isp_smoke_monitor_port }}/metrics', timeout=5).read().decode())" \
+      | grep '^isp_inventory_info{' || true
+  register: isp_smoke_monitor_info
+  changed_when: false
+
+# isp-forward and the worker reload the inventory by themselves (inventory_reload_seconds); isp-monitor only on
+# its controlled reload, which refuses a bad file and keeps the running one. Only when it is behind.
+- name: isp-monitor reloads a changed inventory
+  ansible.builtin.command: >-
+    {{ isp_prefix }}/bin/isp-monitor reload --config {{ isp_config_dir }}/platform.yaml
+  when: isp_smoke_inventory.stdout.split()[0] not in isp_smoke_monitor_info.stdout
+  changed_when: true
+
+- name: Every service loaded the current inventory, with the self-test
+  ansible.builtin.shell: |
+    set -eu
+    for port in {{ isp_smoke_info_ports | join(' ') }}; do
+      python3 -I -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:$port/metrics', timeout=5).read().decode())" \
+        | grep '^isp_inventory_info{'
+    done | sort -u
+  register: isp_smoke_info
+  until: >-
+    isp_smoke_info.stdout_lines | length == 1 and 'selftest="true"' in isp_smoke_info.stdout
+    and isp_smoke_inventory.stdout.split()[0] in isp_smoke_info.stdout
+  retries: 30
+  delay: 3
+  changed_when: false
+
+- name: isp-monitor reaches the mail relay
+  ansible.builtin.shell: |
+    set -eu
+    python3 -I -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:{{ isp_smoke_monitor_port }}/metrics', timeout=5).read().decode())" \
+      | grep -E '^isp_monitor_email_(sent_total|failures_in_a_row) '
+  register: isp_smoke_mail
+  changed_when: false
+  failed_when: >-
+    isp_smoke_mail.rc != 0
+    or (isp_smoke_mail.stdout | regex_search('isp_monitor_email_sent_total (\d+)', '\\1') | first | int) < 1
+    or (isp_smoke_mail.stdout | regex_search('isp_monitor_email_failures_in_a_row (\d+)', '\\1') | first | int) > 0
+
+- name: The smoke test's result, for the report
+  ansible.builtin.set_fact:
+    isp_smoke_result: >-
+      {{ 'passed: the self-test row and quarantine record already existed (catalog lookup); the path was not
+      re-proven this run' if (isp_smoke_had_row | bool and isp_smoke_had_quarantine | bool) else
+      'passed: the self-test line went isp-forward -> Kafka -> worker -> Parquet -> catalog, and the malformed
+      one to the quarantine store, this run' }}

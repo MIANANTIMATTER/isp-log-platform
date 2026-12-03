@@ -22,5 +22,7 @@
       tags: [configure, stage3]
     - role: start
       tags: [start, stage4]
+    - role: smoke
+      tags: [smoke, stage5]
     - role: report
       tags: [report, stage7]

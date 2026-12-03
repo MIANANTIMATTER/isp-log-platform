@@ -67,6 +67,14 @@ isp_db_roles:
 # Stage 4: how long each service may take to answer /ready with 200.
 isp_ready_timeout: 120
 
+# Stage 5: the deployment self-test (selftest.yaml). Fixed ingest ids, so a repeat deploy adds no rows.
+isp_selftest_source: 198.51.100.254
+isp_selftest_good_id: 5e1f7e57000000000000000000000001
+isp_selftest_bad_id: 5e1f7e57000000000000000000000002
+isp_smoke_timeout: 300
+isp_smoke_info_ports: [9598, 9599, 9620]
+isp_smoke_monitor_port: 9620
+
 # Backups and reports.
 isp_backup_root: /var/backups/isp-log
 isp_report_dir: /var/log/isp-log

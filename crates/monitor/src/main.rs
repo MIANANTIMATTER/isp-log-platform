@@ -66,6 +66,8 @@ struct Rules {
     source: Source,
     sha256: String,
     reloads: [u64; 2],
+    /// `isp_inventory_info` of the loaded inventory, empty without one.
+    inventory_info: String,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -87,21 +89,20 @@ struct Source {
 
 impl Source {
     /// Reads and fully checks the rules file and the inventory. Nothing changes if either is bad.
-    fn read(&self) -> Result<(RulesFile, Vec<DeviceInfo>, String), MonitorError> {
+    fn read(&self) -> Result<(RulesFile, Vec<DeviceInfo>, String, String), MonitorError> {
         let text = std::fs::read(&self.rules).map_err(|e| {
             MonitorError::Config(format!("cannot read {}: {e}", self.rules.display()))
         })?;
         let file = RulesFile::load(&self.rules, &self.groups)?;
+        let mut info = String::new();
         let devices = match &self.inventory {
             Some(path) => {
                 let platform = inventory::PlatformSettings::load(&self.config)
                     .map_err(|e| MonitorError::Config(e.to_string()))?;
-                inventory::load_inventory(path, &platform)
-                    .map_err(|e| MonitorError::Config(e.to_string()))?
-                    .devices
-                    .iter()
-                    .map(DeviceInfo::from_inventory)
-                    .collect()
+                let loaded = inventory::load_inventory(path, &platform)
+                    .map_err(|e| MonitorError::Config(e.to_string()))?;
+                info = inventory::metrics::inventory_info(&loaded);
+                monitor::checks::monitored_devices(&loaded)
             }
             None if file.rules.iter().any(|r| r.check.per_device()) => {
                 return Err(MonitorError::Config(
@@ -110,7 +111,7 @@ impl Source {
             }
             None => Vec::new(),
         };
-        Ok((file, devices, sha256_hex(&text)))
+        Ok((file, devices, sha256_hex(&text), info))
     }
 }
 
@@ -133,10 +134,11 @@ impl Rules {
             inventory: inventory.map(Path::to_owned),
             groups: settings.notify_groups.clone(),
         };
-        let (file, devices, sha256) = source.read()?;
+        let (file, devices, sha256, inventory_info) = source.read()?;
         Ok(Some(Self {
             source,
             sha256,
+            inventory_info,
             reloads: [0, 0],
             lifecycle: Lifecycle::new(&file),
             ids: file.rules.iter().map(|r| r.id.clone()).collect(),
@@ -153,7 +155,8 @@ impl Rules {
     /// is refused and the running rules stay. Either way it is logged and audited. Returns the answer.
     fn reload(&mut self, actor: &str, now_ms: i64) -> String {
         let (answer, reload) = match self.source.read() {
-            Ok((file, devices, sha256)) => {
+            Ok((file, devices, sha256, inventory_info)) => {
+                self.inventory_info = inventory_info;
                 let rules = file.rules.len();
                 let (kept, dropped) = self.lifecycle.replace(&file, now_ms);
                 self.ids = file.rules.iter().map(|r| r.id.clone()).collect();
@@ -209,8 +212,8 @@ impl Rules {
         format!(
             "isp_monitor_rules_reloads_total{{result=\"applied\"}} {}\n\
              isp_monitor_rules_reloads_total{{result=\"refused\"}} {}\n\
-             isp_monitor_rules_info{{sha256=\"{}\"}} 1\n",
-            self.reloads[0], self.reloads[1], self.sha256
+             isp_monitor_rules_info{{sha256=\"{}\"}} 1\n{}",
+            self.reloads[0], self.reloads[1], self.sha256, self.inventory_info
         )
     }
 

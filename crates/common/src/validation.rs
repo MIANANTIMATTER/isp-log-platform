@@ -211,7 +211,7 @@ fn check_identity(r: &mut Report, e: &CanonicalEvent) {
     if e.schema_version != SCHEMA_VERSION {
         r.add("schema_version", Rule::OutOfRange);
     }
-    check_ident(r, "tenant_id", &e.tenant_id);
+    check_tenant_or_device(r, "tenant_id", &e.tenant_id);
     if e.event_id.is_empty() {
         r.add("event_id", Rule::Required);
     }
@@ -226,7 +226,7 @@ fn check_times(r: &mut Report, e: &CanonicalEvent) {
 }
 
 fn check_source(r: &mut Report, e: &CanonicalEvent) {
-    check_ident(r, "device_id", &e.device_id);
+    check_tenant_or_device(r, "device_id", &e.device_id);
     check_required_text(r, "device_hostname", &e.device_hostname);
     required_enum(r, "vendor", e.vendor, Vendor::Unspecified);
     check_text(r, "model", &e.model);
@@ -718,7 +718,7 @@ fn check_quarantine_identity(
         }
         known_enum::<Vendor>(r, "vendor", q.vendor);
     } else {
-        check_ident(r, "tenant_id", &q.tenant_id);
+        check_tenant_or_device(r, "tenant_id", &q.tenant_id);
         required_enum(r, "vendor", q.vendor, Vendor::Unspecified);
     }
 
@@ -747,7 +747,7 @@ fn check_quarantine_identity(
         r.add("parser_id", Rule::Inconsistent);
     }
     if !q.device_id.is_empty() {
-        check_ident(r, "device_id", &q.device_id);
+        check_tenant_or_device(r, "device_id", &q.device_id);
     }
     if !q.parser_id.is_empty() {
         check_ident(r, "parser_id", &q.parser_id);
@@ -827,6 +827,25 @@ fn check_required_text(r: &mut Report, field: &'static str, value: &str) {
 fn check_text(r: &mut Report, field: &'static str, value: &str) {
     if value.len() > MAX_TEXT_BYTES {
         r.add(field, Rule::TooLong);
+    }
+}
+
+/// The reserved tenant and device id of the deployment self-test (ADR 0028). Only the inventory loader's
+/// deploy-owned `selftest.yaml` can bring it in; an operator's inventory may not use any id starting with `_`.
+pub const SELFTEST_ID: &str = "_selftest";
+
+/// True for a tenant or device id: an [`is_ident`] id, or exactly [`SELFTEST_ID`]. Collector and parser ids stay
+/// [`is_ident`] only.
+#[must_use]
+pub fn is_tenant_or_device_id(value: &str) -> bool {
+    value == SELFTEST_ID || is_ident(value)
+}
+
+fn check_tenant_or_device(r: &mut Report, field: &'static str, value: &str) {
+    if value.is_empty() {
+        r.add(field, Rule::Required);
+    } else if !is_tenant_or_device_id(value) {
+        r.add(field, Rule::InvalidFormat);
     }
 }
 

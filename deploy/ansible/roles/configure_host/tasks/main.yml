@@ -53,6 +53,16 @@
   loop: "{{ isp_secret_owners | dict2items }}"
   no_log: false
 
+# The deployment self-test (Step 1.12c3b, owner, 3 Dec 2026): deploy-owned, root-owned, writable by no service
+# account, readable by the services that load the inventory next to it.
+- name: The deployment self-test inventory
+  ansible.builtin.copy:
+    src: selftest.yaml
+    dest: "{{ isp_config_dir }}/selftest.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+
 - name: Default alert rules, only if there are none yet
   ansible.builtin.copy:
     src: "{{ isp_prefix }}/share/examples/alert-rules.example.yaml"

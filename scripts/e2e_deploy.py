@@ -240,6 +240,11 @@ def configured(cid):
             f"! runuser -u isp-forward -- cat {conf}/secrets/catalog-password && "
             f"! runuser -u isp-writer -- cat {conf}/secrets/monitor-password",
         "alert_rules": f"test -s {conf}/alert-rules.yaml",
+        # Step 1.12c3b: deploy-owned, root-owned, readable by the services, writable by none of them.
+        "selftest_file_root_owned": f"[ \"$(stat -c '%U:%G %a' {conf}/selftest.yaml)\" = 'root:root 644' ] && "
+                                    + " && ".join(f"runuser -u {a} -- cat {conf}/selftest.yaml >/dev/null && "
+                                                  f"! runuser -u {a} -- test -w {conf}/selftest.yaml"
+                                                  for a in ("isp-forward", "isp-worker", "isp-writer", "isp-monitor")),
         "selinux_offline": "semodule -l | grep -qx isp_platform && semodule -l | grep -qx isp_forward && "
                            "semanage port -l | grep -Eq '^isp_forward_port_t +tcp +5514'",
         "firewalld_monitor_mode": f"[ $({rules} | grep -c isp-l1-unknown) -eq 4 ] && ! {rules} | grep -q ' drop' && "
@@ -271,7 +276,7 @@ def services(cid):
         "topics_match_the_config": kafka,
         "loopback_only": "[ $(ss -Hltn | awk '$4 ~ /:(9092|9093|5432)$/' | wc -l) -ge 3 ] && "
                          "! ss -Hltn | awk '$4 ~ /:(9092|9093|5432)$/ {print $4}' | grep -Evq '127\\.0\\.0\\.1'",
-        "schema_version_11": query("SELECT max(version) FROM isp_catalog.schema_migrations") + " | grep -qx 11",
+        "schema_version_12": query("SELECT max(version) FROM isp_catalog.schema_migrations") + " | grep -qx 12",
         "migrator_not_superuser":
             query("SELECT rolsuper FROM pg_roles WHERE rolname = 'isp_log_migrator'") + " | grep -qx f",
         "service_roles_log_in": login("isp_log_writer", "catalog-password") + " && "
@@ -311,6 +316,34 @@ def started(cid):
                                    check=False)[0] == 0}
 
 
+SELFTEST_COUNTS = ("cd /tmp && runuser -u postgres -- psql -XAt -d isp_log_catalog -c \"SELECT "
+                   "(SELECT count(*) FROM isp_catalog.segments WHERE tenant_id = '_selftest') || ' ' || "
+                   "(SELECT count(*) FROM isp_catalog.quarantined_records WHERE tenant_id = '_selftest')\"")
+
+
+def metrics(cid, port):
+    return e.shell(cid, f"python3 -I -c \"import urllib.request as u; "
+                        f"print(u.urlopen('http://127.0.0.1:{port}/metrics', timeout=5).read().decode())\"",
+                   check=False)[1]
+
+
+def smoked(cid, run_text):
+    """Stage 5: the self-test went the whole way, by loopback only, and is kept out of everything it must be."""
+    report = e.shell(cid, "tail -n 40 $(ls -t /var/log/isp-log/deploy-*.txt | head -1)", check=False)[1]
+    worker, forward = metrics(cid, 9599), metrics(cid, 9598)
+    infos = {line for port in (9598, 9599, 9620) for line in metrics(cid, port).splitlines()
+             if line.startswith("isp_inventory_info{")}
+    return {
+        "proven_this_run": "went isp-forward -> Kafka -> worker -> Parquet -> catalog" in report,
+        "counts": e.shell(cid, SELFTEST_COUNTS, check=False)[1].strip(),
+        "not_through_rsyslog": e.shell(cid, "! grep -rq ISP-SELFTEST /srv/log-archive", check=False)[0] == 0,
+        "not_in_allowlist": e.shell(cid, "! firewall-offline-cmd --info-ipset=isp-log-routers-v4 | grep -q 198.51.100.254",
+                                    check=False)[0] == 0,
+        "not_in_device_counts": 'device_id="_selftest"' not in worker and "198.51.100.254" not in forward,
+        "services_agree": len(infos) == 1 and 'selftest="true"' in next(iter(infos), ""),
+    }
+
+
 def restarts(cid):
     return [line for line in e.shell(cid, "cat /etc/isp-test/systemctl-stand-in.log", check=False)[1].splitlines()
             if line.startswith("restart ")]
@@ -346,6 +379,7 @@ def healthy_runs(bundle):
         stage3 = configured(cid)
         stage3_services = services(cid)
         stage4 = started(cid)
+        stage5 = smoked(cid, text)
         formatted = cluster_id(cid)
         first_changes = len(changed_tasks(text, "dependencies"))
         # A second run backs up and reports again (every run does) and changes nothing else.
@@ -356,6 +390,10 @@ def healthy_runs(bundle):
         second_configure = changed_tasks(second, "configure_host") + changed_tasks(second, "configure_services") \
             + changed_tasks(second, "start")
         second_restarts = restarts(cid)
+        report2 = e.shell(cid, "tail -n 40 $(ls -t /var/log/isp-log/deploy-*.txt | head -1)", check=False)[1]
+        repeat = {"said_not_reproven": "already existed (catalog lookup); the path was not re-proven" in report2.replace("\n", " ")
+                  or "the path was not\n      re-proven" in report2 or "not re-proven" in report2,
+                  "no_extra_rows": e.shell(cid, SELFTEST_COUNTS, check=False)[1].strip() == stage5["counts"]}
         still_ready = started(cid)["all_ready"]
         same_cluster = formatted != "" and cluster_id(cid) == formatted
         dumped = e.shell(cid, "ls /var/backups/isp-log/*/isp_log_catalog.dump", check=False)[0] == 0
@@ -376,14 +414,17 @@ def healthy_runs(bundle):
                 "stage3": stage3, "stage3_changes_second_run": second_configure,
                 "stage3_services": stage3_services, "kafka_not_reformatted": same_cluster,
                 "stage4": stage4, "second_run_restarts": second_restarts, "ready_after_second_run": still_ready,
+                "stage5": stage5, "stage5_repeat": repeat,
                 "catalog_dumped_on_second_run": dumped,
-                "changed_inventory_reapplied": reapplied, "opened_internal_port_blocked": exposed_blocked}
+                "changed_inventory_reapplied": reapplied, "opened_internal_port_blocked": exposed_blocked,
+                **({} if reapplied else {"third_run": {"exit": changed_exit, "output": third[-2500:]}})}
         passed = syntax and dry["exit"] == 0 and dry["plan"] and dry["unchanged"] and code == 0 and full["backed_up"] \
             and full["report"] and all(stage2.values()) and first_changes > 0 and again == 0 and not second_changes \
             and all(stage3.values()) and not second_configure and all(stage3_services.values()) \
             and same_cluster and dumped and reapplied \
             and all(v for k, v in stage4.items() if k not in ("start_log", "ready")) \
-            and not second_restarts and still_ready and exposed_blocked
+            and not second_restarts and still_ready \
+            and all(v for k, v in stage5.items() if k != "counts") and stage5["counts"] == "1 1" and all(repeat.values()) and exposed_blocked
         return {"case": "healthy host", "syntax_check": syntax, "dry_run": dry, "full_run": full, "passed": passed,
                 **({} if passed else {"output": text[-1500:]})}
     finally:
@@ -422,6 +463,8 @@ def main():
                                       "conv=notrunc status=none", "not signed by RPM-GPG-KEY-Rocky-9, or damaged"))
             rows.append(case(bundle, "SELinux permissive", "echo Permissive > /etc/isp-test/selinux",
                              ["SELinux is Permissive"]))
+            rows.append(case(bundle, "no mail relay", "pkill -f '[s]mtp_catcher'; sleep 1",
+                             ["no mail relay answers on 127.0.0.1:25"]))
             rows.append(case(bundle, "a firewall rule only at runtime", "echo 8443/tcp > /etc/isp-test/runtime-ports",
                              ["cannot be reloaded safely", "runtime only (a reload drops it): zone public ports: 8443/tcp"]))
             rows.append(case(bundle, "missing mount", "", ["/data/quarantine is not a mount point"],
