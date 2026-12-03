@@ -35,6 +35,10 @@ E2E_SCENARIOS ?= config exact byte-identical repeat receiver-crash connection-re
 # Ingest worker and segment writer end to end (ADR 0021): quick profile by default.
 E2E_PIPELINE_LINES ?= 50000
 E2E_PIPELINE_SECONDS ?= 420
+# Not a CI gate (owner, 3 Dec 2026): they run on every push and every failure is investigated and recorded, but a
+# failure blocks nothing when no data was lost, every discard was counted, and the cause (or "unexplained") is in
+# docs/handoff.md with diagnostics in place. Their real proof is on the pilot.
+E2E_PIPELINE_NOT_GATE ?= kafka-restart kafka-crash long-outage
 
 # Development services (ADR 0015). The password is generated into a git-ignored file.
 DEV_COMPOSE := docker compose -f deploy/dev/compose.yaml
@@ -47,7 +51,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline rpm test-rpm test-deploy
+.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -117,9 +121,13 @@ test-e2e: ## Forward path end to end in throwaway containers (needs Docker and m
 	@python3 scripts/e2e_forward.py --bin-dir $(E2E_BIN_DIR) --lines $(E2E_LINES) --impact-lines $(E2E_IMPACT_LINES) \
 		--impact-rate $(E2E_IMPACT_RATE) $(foreach s,$(E2E_SCENARIOS),--only $(s))
 
-test-pipeline: ## Ingest worker and segment writer end to end in throwaway containers (needs Docker and make build-static)
+test-pipeline: ## Ingest worker and segment writer end to end, the CI gate scenarios (needs Docker and make build-static)
 	@python3 scripts/e2e_pipeline.py --bin-dir $(E2E_BIN_DIR) --lines $(E2E_PIPELINE_LINES) \
-		--scenario-seconds $(E2E_PIPELINE_SECONDS)
+		--scenario-seconds $(E2E_PIPELINE_SECONDS) $(foreach s,$(E2E_PIPELINE_NOT_GATE),--skip $(s))
+
+test-pipeline-crash: ## The crash and outage scenarios: run on every push, not a CI gate (owner, 3 Dec 2026)
+	@python3 scripts/e2e_pipeline.py --bin-dir $(E2E_BIN_DIR) --lines $(E2E_PIPELINE_LINES) \
+		--scenario-seconds $(E2E_PIPELINE_SECONDS) $(foreach s,$(E2E_PIPELINE_NOT_GATE),--only $(s))
 
 rpm: ## Build the platform's RPMs into target/rpm from the static binaries (Step 1.12b; needs Docker and make build-static)
 	@python3 scripts/e2e_rpm.py --bin-dir $(E2E_BIN_DIR) --build-only

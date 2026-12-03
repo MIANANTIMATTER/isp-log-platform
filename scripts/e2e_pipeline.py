@@ -1682,6 +1682,27 @@ SPILL_QUEUE = {"queue.size": "5000", "queue.highWatermark": "4000", "queue.lowWa
                "batch.maxsize": "128", "queue.maxDiskSpace": "500m", "queue.maxFileSize": "8m"}
 
 
+QUEUE_COUNTERS = ("size", "maxqsize", "enqueued", "full", "discarded.full", "discarded.nf")
+
+
+def forward_queue_counters(p):
+    """Each forward queue's impstats counters (CI on 7a20e8b, 3 Dec 2026: 69 forwarded lines were discarded during
+    the outage and nothing said which queue dropped them). discarded.full: the queue was full; discarded.nf: it
+    was nearly full and severity-based discarding applied."""
+    queues, _, main = p.stack.stats()
+    out = {name: {k: item.get(k) for k in QUEUE_COUNTERS} for name, item in sorted(queues.items())}
+    if main:
+        out["main Q"] = {k: main.get(k) for k in QUEUE_COUNTERS}
+    return out
+
+
+def rsyslog_queue_messages(p, limit=20):
+    """rsyslog's own messages about queues, actions and discards (its internal log; no log line content)."""
+    return e.shell(p.collector, "grep -iE 'queue|discard|enqueue|suspend|resum|disk' "
+                                f"/var/log/isp-forward/internal.log 2>/dev/null | tail -n {limit} | cut -c1-220",
+                   check=False)[1].strip().splitlines()
+
+
 def disk_queue_size(p):
     """Lines in the forward's disk-assisted queues, from rsyslog's latest statistics."""
     queues, _, _ = p.stack.stats()
@@ -1694,6 +1715,9 @@ def scenario_long_outage(workspace, lines, outage_seconds=120):
     p = Pipeline(workspace, queue=SPILL_QUEUE)
     p.start_services()
     p.stack.synth(lines, repeat_percent=0)
+    # rsyslog's statistics must cover the range's start too: the first archive minute begins only after rsyslog
+    # has written statistics (reconcile-range needs a sample at or before the range's start).
+    wait_next_minute()
     # Sending lasts longer than the outage, so lines arrive before, during and after it.
     rate = f"{max(1, lines * 250 * 60 // (outage_seconds + 30) // 1_000_000)}mb-min"
     thread, holder = e.background_send(p.stack, rate)
@@ -1713,14 +1737,21 @@ def scenario_long_outage(workspace, lines, outage_seconds=120):
     sent = holder.get("report", {}).get("lines", 0)
     p.wait_stored(report["quarantined"], timeout=90)
     files = archive_files(p)
+    # rsyslog's statistics must cover the end of the range, or reconcile-range cannot attribute a counted discard
+    # and reports it as unknown (CI on 7a20e8b). The range ends after the last archive minute, which may still be
+    # the current one; impstats writes every second here.
+    wait_next_minute()
     _, ranged = reconcile_range(p, minute_of_file(files[0]), minute_of_file(files[-1], 1))
+    queues = forward_queue_counters(p)
     delivered = report["parsed"] + report["quarantined"] == sent + p.stack.nudged
+    # Any discard fails the scenario, even one that is counted and attributed.
     good = clean(report, verify) and delivered and report["counted_discards"] == 0 and peak_disk_queue > 0 \
-        and bool(fired) and bool(resolved) and range_ok(ranged, still_queued=0)
+        and bool(fired) and bool(resolved) and range_ok(ranged, still_queued=0) and ranged.get("counted_discards") == 0
     return e.result("long forward outage", good, sent=sent, outage_seconds=outage_seconds, send_rate=rate,
                     peak_disk_queue_lines=peak_disk_queue, pipeline_down_mailed=bool(fired),
                     pipeline_down_resolved=bool(resolved), every_line_once=delivered,
-                    range={k: ranged.get(k) for k in RANGE_KEYS}, **summary(report, verify))
+                    range={k: ranged.get(k) for k in RANGE_KEYS}, forward_queues=queues,
+                    rsyslog_queue_messages=[] if good else rsyslog_queue_messages(p), **summary(report, verify))
 
 
 # Step 1.11b: the golden fixtures through the whole pipeline. Their field mapping is proven line by line by the
@@ -2009,6 +2040,8 @@ def main():
     parser.add_argument("--lines", type=int, default=50_000, help="lines per scenario (quick profile)")
     parser.add_argument("--scenario-seconds", type=int, default=600, help="time limit per scenario")
     parser.add_argument("--only", action="append", default=[], help="run only these scenarios")
+    parser.add_argument("--skip", action="append", default=[], help="leave out these scenarios (owner, 3 Dec 2026: "
+                                                                  "the crash and outage scenarios are not a CI gate)")
     parser.add_argument("--report", type=Path, help="write the results as JSON")
     parser.add_argument("--real-log", type=Path, help="real sample, sent only into memory-only containers")
     parser.add_argument("--real-inventory", type=Path, help="inventory for the real sample (never in the repo)")
@@ -2047,8 +2080,8 @@ def main():
         "write-failure": lambda w: scenario_write_failure(w, lines),
         "throughput": lambda w: scenario_throughput(w, lines),
     }
-    selected = args.only or list(runners)
-    unknown = [name for name in selected if name not in runners]
+    unknown = [name for name in args.only + args.skip if name not in runners]
+    selected = [name for name in (args.only or list(runners)) if name not in args.skip]
     if unknown:
         parser.error(f"unknown scenarios {unknown}")
 

@@ -20,8 +20,22 @@ file repeats the rules that decide how much to test and when CI runs, so they ar
   anything else and report what the local tests missed.
 - This replaces working rule 5's per-part `[skip ci]` (26 Nov 2026).
 
+## Gate and not-gate tests (owner, 3 Dec 2026)
+
+- **Gate:** every CI job except `crash and outage (not a gate)`, that is `make check`, the catalog integration
+  tests, the forward suite, the pipeline gate scenarios (`make test-pipeline`) and the fuzz smoke. A gate failure
+  blocks everything, as before.
+- **Not a gate:** `kafka-restart`, `kafka-crash` and `long-outage` (`make test-pipeline-crash`). They run on every
+  push and every failure is investigated and recorded. A failure there does **not** block the next part when
+  **all** of these hold: no data was lost; every discard was counted; the cause, or "unexplained", is written in
+  `docs/handoff.md` with diagnostics in place. Otherwise it blocks like a gate failure.
+- Their real proof is on the pilot (real disks, real systemd): see the pilot items in `docs/acceptance/phase1.md`.
+- Never re-run CI to get green, and never use a skip token.
+
 ## Always
 
 - The leak scan must be empty before every push. Real logs, names, addresses and the real archive path never
   enter the repository: the archive path is written as `<log-archive>`.
-- Stop for the owner's "go" after each part.
+- **Until Phase 1 ends (owner, 3 Dec 2026):** run the remaining parts (1.12c3b, 1.12d, 1.12e) in sequence without
+  waiting for "go". Stop and report only if a gate test fails, a decision is needed, or something touches
+  exactly-once, the archive or security. One short summary per part; each part at most about 40 minutes.

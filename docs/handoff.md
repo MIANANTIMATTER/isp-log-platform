@@ -95,6 +95,28 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
 - **`kafka-restart` split (owner, 3 Dec 2026):** `kafka-restart` kills Kafka while the worker is idle and must
   pass strictly; `kafka-crash` kills it mid-transaction and must lose and duplicate nothing, and may end in a
   stall the worker detects and reports. It never aborts a transaction.
+- **CI rule (owner, 3 Dec 2026), also in `CLAUDE.md`:** gate = every CI job except `crash and outage (not a
+  gate)`; a gate failure blocks everything. `kafka-restart`, `kafka-crash` and `long-outage` run on every push in
+  that job; a failure there is investigated and recorded, and blocks nothing only if no data was lost, every
+  discard was counted, and the cause or "unexplained" is written here with diagnostics in place. Never re-run CI
+  to get green, never a skip token. The remaining parts run without waiting for "go" between them.
+- **`long-outage` on CI 7a20e8b: unexplained, diagnostics in place, watching (3 Dec 2026).** rsyslog discarded and
+  **counted** 69 forwarded lines during the two-minute outage. The archive kept all 20,000, the platform's own
+  reconcile attributed the 69 to rsyslog's counted discards, and no data was lost silently. **Not reproduced
+  locally:** 3 runs (owner's 15-minute cap) at CI's 20,000 lines with 2 CPUs per container, 0 discards in every
+  queue; the in-memory action queue peaked at 4,413 to 4,484 of its 5,000 lines (a test setting; production has
+  500,000). Hypothesis, unproven: on a slower runner that queue reaches `queue.size`, an enqueue waits
+  `queue.timeoutEnqueue` (rsyslog's documentation: 2 s by default) and the line is then discarded and counted as
+  `discarded.full`. No production queue setting changes on this evidence. The scenario now records each queue's
+  `discarded.full` and `discarded.nf` and rsyslog's queue messages, and its range reconcile now has statistics
+  for the whole range: it reported discards as unknown before, because the range began before rsyslog's first
+  statistics sample. Any discard still fails it. Real proof: the pilot item "forwarded-copy discards during an
+  outage on real disks".
+- **`repeated-ids`: unexplained, diagnostics in place, watching (owner, 3 Dec 2026).** CI on effba0f failed it 8 s
+  into its set-up: one of its test containers had stopped, and the error gave only a container id. Not
+  reproduced; it passed on the next CI run (ab8dacf) and locally. Since ab8dacf the harness names the stopped
+  container, its image, exit code, out-of-memory kill and, for PostgreSQL and Kafka, its last log lines, so a
+  recurrence shows the cause. Not fixed.
 - **1.12c3a done (3 Dec 2026):** Stage 4, start in order, each `/ready` before the next (ADR 0027, Stage 4
   addendum). `make test-deploy` 14 of 14, with the labelled `systemctl` stand-in. The pilot needs a mail relay on
   `127.0.0.1:25`.
