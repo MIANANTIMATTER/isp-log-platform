@@ -12,6 +12,7 @@ only, never log content.
 import argparse
 import base64
 import http.client
+import io
 import json
 import os
 import re
@@ -104,10 +105,36 @@ def demux(reader):
         out += reader.read(struct.unpack(">I", head[4:])[0])
 
 
+# Images whose own log may be quoted in a failure: they never log a test record's content.
+SERVICE_IMAGES = ("postgres", "apache/kafka")
+
+
+def why_stopped(container):
+    """Which container stopped and why (CI on effba0f, 3 Dec 2026: a container stopped during a scenario's set-up
+    and the error could not say which). The log tail is quoted only for PostgreSQL and Kafka."""
+    info = api("GET", f"/containers/{container}/json", allow=(404,))
+    if not isinstance(info, dict) or "State" not in info:
+        return f"container {container[:12]} is gone"
+    state, image = info["State"], info["Config"]["Image"]
+    text = (f"{info['Name'].lstrip('/')} ({image.split('@')[0]}) stopped: exit {state.get('ExitCode')}, "
+            f"OOM-killed {state.get('OOMKilled')}, error {state.get('Error') or 'none'!r}, "
+            f"at {state.get('FinishedAt')}")
+    if image.startswith(SERVICE_IMAGES):
+        raw = api("GET", f"/containers/{container}/logs?stdout=1&stderr=1&tail=15", allow=(404,))
+        lines = demux(io.BytesIO(raw)).splitlines() if isinstance(raw, bytes) else []
+        text += "; log: " + " | ".join(line[:200] for line in lines[-15:])
+    return text
+
+
 def execute(container, command, user="root", check=True, timeout=900):
-    created = api("POST", f"/containers/{container}/exec", {
-        "AttachStdout": True, "AttachStderr": True, "Cmd": command, "User": user,
-    })
+    try:
+        created = api("POST", f"/containers/{container}/exec", {
+            "AttachStdout": True, "AttachStderr": True, "Cmd": command, "User": user,
+        })
+    except Failure as error:
+        if "is not running" in str(error):
+            raise Failure(f"{why_stopped(container)}; while running {command[0]}") from error
+        raise
     connection = UnixConnection(timeout)
     try:
         connection.request("POST", f"/v1.44/exec/{created['Id']}/start", json.dumps({"Detach": False, "Tty": False}),
