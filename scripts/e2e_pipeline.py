@@ -1044,6 +1044,136 @@ def check_kafka(p, _report, extra):
                   "worker_watchdog_or_supervisor_restarts": p.restarts("worker")}
 
 
+def offsets_totals(p):
+    """The worker group's committed offsets and the raw topic's end offsets, each summed over partitions."""
+    committed = end = 0
+    for line in group_offsets(p)[1:]:
+        fields = line.split()
+        if len(fields) >= 5 and fields[3].isdigit() and fields[4].isdigit():
+            committed += int(fields[3])
+            end += int(fields[4])
+    return committed, end
+
+
+def worker_gauge(p, name):
+    match = re.search(rf"^{name} ([0-9.]+)", p.scrape(WORKER_PORT), re.M)
+    return float(match.group(1)) if match else None
+
+
+def wait_until_idle(p, lines, quiet_seconds=6, timeout=300):
+    """Every line sent so far has an output, and the worker has committed no transaction for `quiet_seconds`."""
+    p.stack.settle(quiet_seconds=4, timeout=timeout)
+    p.drain(timeout=timeout)
+    last, since, deadline = None, time.time(), time.time() + timeout
+    while time.time() < deadline:
+        batches = p.worker_counter("batches")
+        if batches != last:
+            last, since = batches, time.time()
+        elif time.time() - since >= quiet_seconds:
+            return p.worker_counter("records")
+        time.sleep(1)
+    raise e.Failure("the worker did not become idle")
+
+
+def scenario_kafka_restart(workspace, lines):
+    """kafka-restart (owner, 3 Dec 2026): Kafka is killed hard while NO transaction is open, between two halves of
+    the input. It must pass strictly: every line exactly once, no stall."""
+    name = "Kafka restart (idle)"
+    p = Pipeline(workspace, kafka_persistent=True)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0, minutes=2)
+    files = e.shell(p.stack.sender, "find /work/synth -name '*.log' | sort")[1].split()
+    if len(files) < 2:
+        raise e.Failure("the input has fewer than two minute files")
+    first = int(e.shell(p.stack.sender, f"cat {files[0]} | wc -l")[1].strip())
+    p.stack.send(inputs=(files[0],))
+    progress(f"{name}: first half sent ({first} lines); waiting until the worker is idle")
+    records_before = wait_until_idle(p, first)
+    progress(f"{name}: idle; injecting the failure")
+    extra = kafka_restart(p)
+    sent = p.stack.send(inputs=tuple(files[1:]))
+    progress(f"{name}: second half sent ({sent['lines']} lines); waiting for the pipeline to drain")
+    report, verify = p.finish()
+    proved, more = check_kafka(p, report, extra)
+    return e.result(name, clean(report, verify) and proved, failure_proved=proved, sent=first + sent["lines"],
+                    worker_records_before_kill=records_before, **summary(report, verify), **{**extra, **more})
+
+
+STALL_SECONDS = 420
+
+
+def drained_or_stalled(p, timeout=STALL_SECONDS):
+    """'drained' once every record has an output and is in a segment; 'stalled' once the worker has failed three
+    times on its committed offsets and says so in its gauge. Never aborts anything."""
+    deadline = time.time() + timeout
+    since = LAST.get("worker_log_mark", 0) + 1
+    while time.time() < deadline:
+        report = p.reconcile()
+        if report["raw_records"] > 0 and report["without_output"] == 0 and report["parsed_not_in_segment"] == 0:
+            return "drained"
+        failures = int(e.shell(p.collector, f"tail -n +{since} {LOG_DIR}/worker.log | "
+                                            "grep -c 'seed: committed_offsets' || true", check=False)[1].strip() or 0)
+        gauge = worker_gauge(p, "isp_worker_committed_offsets_failing_seconds") or 0.0
+        if failures >= STALL_FAILURES and gauge > 0 and report["parsed_not_in_segment"] == 0:
+            return "stalled"
+        time.sleep(3)
+    raise e.Failure("the pipeline neither drained nor showed a detected stall")
+
+
+def scenario_kafka_crash(workspace, lines):
+    """kafka-crash (owner, 3 Dec 2026): Kafka is killed hard mid-stream, so a transaction is usually open. It must
+    lose nothing and duplicate nothing. It either drains exactly, or ends in a stall that the worker detects and
+    reports (ADR 0021): then every record before the committed offsets has an output, every record without one is
+    still in raw.syslog after them, and no record has two outputs. Kafka's transaction abort is never used."""
+    name = "Kafka crash mid-transaction"
+    p = Pipeline(workspace, kafka_persistent=True)
+    p.start_services()
+    p.stack.synth(lines, repeat_percent=0)
+    thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
+    time.sleep(6)
+    progress(f"{name}: injecting the failure")
+    extra = kafka_restart(p)
+    thread.join()
+    if "report" not in holder:
+        raise e.Failure("sender failed")
+    sent = holder["report"]["lines"]
+    progress(f"{name}: waiting for the forward to settle")
+    p.stack.settle(quiet_seconds=8, timeout=600)
+    outcome = drained_or_stalled(p)
+    progress(f"{name}: {outcome}")
+    if outcome == "drained":
+        report, verify = p.finish()
+        proved, more = check_kafka(p, report, extra)
+        return e.result(name, clean(report, verify) and proved, failure_proved=proved, sent=sent, stall=False,
+                        **summary(report, verify), **{**extra, **more})
+    report = p.reconcile(archive=True)
+    verify = p.verify_raw()
+    committed, end = offsets_totals(p)
+    raw = report["raw_records"]
+    with_output = report["parsed"] + report["quarantined"]
+    log = e.shell(p.collector, f"tail -n 3 {LOG_DIR}/worker.log | cut -c1-220", check=False)[1].strip().splitlines()
+    accounting = {
+        "committed_offsets": committed,
+        "raw_end_offsets": end,
+        "waiting_after_committed_offsets": raw - committed,
+        # The transaction cut by the kill: its output is visible, its offsets are not (ADR 0021).
+        "outputs_past_committed_offsets": with_output - committed,
+        "without_output": report["without_output"],
+        "committed_offsets_failing_seconds": worker_gauge(p, "isp_worker_committed_offsets_failing_seconds"),
+        "worker_log": log,
+    }
+    no_loss = (end == raw == sent == report["archive_lines"] and report["counted_discards"] == 0
+               and report["extra_lines"] == 0 and with_output >= committed
+               and report["without_output"] <= raw - committed)
+    no_copies = report["with_multiple_outputs"] == 0 and report["parsed_in_multiple_rows"] == 0 \
+        and report["parsed_not_in_segment"] == 0
+    detected = (accounting["committed_offsets_failing_seconds"] or 0) > 0 \
+        and any("seed: committed_offsets" in line for line in log)
+    passed = no_loss and no_copies and detected and verify["passed"]
+    return e.result(name, passed, failure_proved=True, sent=sent, stall=True, no_loss=no_loss, no_copies=no_copies,
+                    stall_detected=detected, **accounting, **summary(report, verify), **extra)
+
+
 def postgres_down(p):
     messages_before = gauge_sum(p.http(MONITOR_PORT, "/metrics")[1], "isp_monitor_messages_total")
     e.api("POST", f"/containers/{p.postgres}/stop?t=2", allow=(304,), timeout=30)
@@ -1910,7 +2040,8 @@ def main():
                                              config_changes=WRITER_KILL_CONFIG),
         "receiver-kill": lambda w: interrupted(w, lines, "receiver killed", receiver_kill, check_receiver),
         "rebalance": lambda w: interrupted(w, lines, "worker rebalance", rebalance, check_rebalance),
-        "kafka-restart": lambda w: interrupted(w, lines, "Kafka restart", kafka_restart, check_kafka, kafka_persistent=True),
+        "kafka-restart": lambda w: scenario_kafka_restart(w, lines),
+        "kafka-crash": lambda w: scenario_kafka_crash(w, lines),
         "postgres-down": lambda w: interrupted(w, lines, "PostgreSQL down", postgres_down, check_postgres, pg_persistent=True),
         "disk-full": lambda w: scenario_disk_full(w, lines),
         "write-failure": lambda w: scenario_write_failure(w, lines),

@@ -235,6 +235,10 @@ rules that keep decision 1 and the id check exact:
   1. **The cause is investigated on the pilot (owner, 3 Dec 2026)**, not on the laptop.
   - **Detection:** `isp_worker_committed_offsets_failing_seconds` and the `OffsetsUnstable` alert (10 minutes).
   - **Remedy:** none automatic. The runbook keeps the abort as a last resort, with its consequence.
+  - **Tests (owner, 3 Dec 2026):** `kafka-restart` kills Kafka while no transaction is open and stays strict.
+    `kafka-crash` kills it mid-transaction and passes either by draining exactly, or by a detected stall in
+    which every record before the committed offsets has an output, every record without one is still in
+    `raw.syslog`, and no record has two outputs.
 - **Still open:** `seed` (reading accepted ids back at start) keeps its 600-second limit, because a full topic can
   take minutes. Its reads fail after 30 seconds without data, but its temporary reader's close is inside that
   limit.

@@ -91,9 +91,10 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
 - **CI on 03d53cb failed:** `kafka-restart` stalled again. Investigated 2 to 3 Dec (ADR 0021): the worker's
   committed offsets stay unstable in Kafka after a hard broker kill; a worker restart does not help; Kafka's abort
   works but leaves copies in `normalized.events`. Added: the `OffsetsUnstable` alert, its metric and a runbook
-  entry. **The cause moves to the pilot** (owner, 3 Dec 2026; acceptance table open item). The split of
-  `kafka-restart` (idle restart strict; hard kill mid-transaction: no loss, a detected stall allowed) waits for
-  the owner's review.
+  entry. **The cause moves to the pilot** (owner, 3 Dec 2026; acceptance table open item). CI green on e7d3a6a.
+- **`kafka-restart` split (owner, 3 Dec 2026):** `kafka-restart` kills Kafka while the worker is idle and must
+  pass strictly; `kafka-crash` kills it mid-transaction and must lose and duplicate nothing, and may end in a
+  stall the worker detects and reports. It never aborts a transaction.
 - **Next: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
   The platform's services cannot run under the stand-in as they would under systemd; how much of Stage 4 a
   container can show needs deciding first.
