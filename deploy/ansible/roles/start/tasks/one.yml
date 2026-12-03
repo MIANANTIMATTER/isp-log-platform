@@ -1,0 +1,31 @@
+---
+# One platform service (Stage 4): enabled, started (or restarted after a change in this run), then /ready.
+
+- name: "{{ isp_service.unit }}: enabled at boot"
+  ansible.builtin.shell: systemctl is-enabled --quiet {{ isp_service.unit }} || { systemctl enable {{ isp_service.unit }}; echo applied; }
+  register: isp_enabled
+  changed_when: "'applied' in isp_enabled.stdout_lines"
+
+- name: "{{ isp_service.unit }}: running"
+  ansible.builtin.command: systemctl is-active {{ isp_service.unit }}
+  register: isp_active
+  changed_when: false
+  failed_when: false
+
+- name: "{{ isp_service.unit }}: start, or restart after new packages or a new drop-in"
+  ansible.builtin.command: >-
+    systemctl {{ 'restart' if isp_active.rc == 0 else 'start' }} {{ isp_service.unit }}
+  when: >-
+    isp_active.rc != 0 or (isp_release_install is defined and isp_release_install is changed)
+    or (isp_dropins.results | default([]) | selectattr('item.unit', 'equalto', isp_service.drop_in)
+        | selectattr('changed') | list | length > 0)
+  changed_when: true
+
+- name: "{{ isp_service.unit }}: /ready answers 200 within {{ isp_ready_timeout }} s"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ isp_service.port }}/ready"
+    status_code: 200
+  register: isp_ready
+  until: isp_ready.status == 200
+  retries: "{{ (isp_ready_timeout | int) // 3 }}"
+  delay: 3

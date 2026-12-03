@@ -95,7 +95,12 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
 - **`kafka-restart` split (owner, 3 Dec 2026):** `kafka-restart` kills Kafka while the worker is idle and must
   pass strictly; `kafka-crash` kills it mid-transaction and must lose and duplicate nothing, and may end in a
   stall the worker detects and reports. It never aborts a transaction.
-- **Next: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
+- **1.12c3a done (3 Dec 2026):** Stage 4, start in order, each `/ready` before the next (ADR 0027, Stage 4
+  addendum). `make test-deploy` 14 of 14, with the labelled `systemctl` stand-in. The pilot needs a mail relay on
+  `127.0.0.1:25`.
+- **Next: 1.12c3b,** Stage 5 (smoke test). Needs the owner's decisions first: where the `_selftest` tenant and
+  device come from (the worker accepts only devices in `devices.yaml`), and whether preflight checks the relay.
+- **Was: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
   The platform's services cannot run under the stand-in as they would under systemd; how much of Stage 4 a
   container can show needs deciding first.
 

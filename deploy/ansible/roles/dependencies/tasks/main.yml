@@ -138,3 +138,4 @@
     disablerepo: "*"
     disable_gpg_check: true
     install_weak_deps: false
+  register: isp_release_install

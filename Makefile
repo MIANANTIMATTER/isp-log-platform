@@ -127,7 +127,7 @@ rpm: ## Build the platform's RPMs into target/rpm from the static binaries (Step
 test-rpm: ## Build the RPMs, then install and remove them in a fresh Rocky 9 container (Step 1.12b)
 	@python3 scripts/e2e_rpm.py --bin-dir $(E2E_BIN_DIR)
 
-test-deploy: ## deploy.sh stages 0 to 3 and 7 on fresh Rocky 9 containers; builds the artifact image (online) once (Step 1.12c)
+test-deploy: ## deploy.sh stages 0 to 4 and 7 on fresh Rocky 9 containers; builds the artifact image (online) once (Step 1.12c)
 	@python3 scripts/e2e_deploy.py --bin-dir $(E2E_BIN_DIR)
 
 fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)

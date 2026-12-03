@@ -18,7 +18,13 @@ chronyc, and firewall-cmd (passed to firewall-offline-cmd; --reload does nothing
 store offline.
 
 1.12c2b2 sets up Kafka and PostgreSQL. The systemctl STAND-IN starts exactly those two, with Kafka's own start
-script and pg_ctl, without their units: none of the units' limits or hardening applies. So systemd running the units, SELinux enforcement and a live firewall are NOT tested: they are
+script and pg_ctl, without their units: none of the units' limits or hardening applies.
+
+1.12c3a adds Stage 4. The STAND-IN also starts the platform's own units: it runs the installed unit's ExecStart as
+its User and Group, and creates its RuntimeDirectory. Nothing else of the unit applies: no Restart=, no
+limits, no hardening, no system-call filter, no watchdog. A small SMTP catcher on 127.0.0.1:25 stands in for
+the server's mail relay. So Stage 4's order, its health checks and the services' accounts and permissions are
+tested; systemd running them is not (pilot only). So systemd running the units, SELinux enforcement and a live firewall are NOT tested: they are
 proven only on the pilot machine. Fictional data only.
 """
 
@@ -31,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deploy_image  # noqa: E402
+import e2e_pipeline  # noqa: E402
 import e2e_forward as e  # noqa: E402
 
 VERSION = "0.1.0"
@@ -62,7 +69,28 @@ kafka_start() {
     /opt/kafka/bin/kafka-server-start.sh -daemon /etc/kafka/server.properties </dev/null >/dev/null 2>&1)
 }
 kafka_stop() { pkill -u kafka java; for i in $(seq 60); do kafka_running || return 0; sleep 1; done; return 1; }
+# A platform unit: its ExecStart, run as its User and Group. Nothing else of the unit applies.
+unit_file() { local n=${1%.service}; case $n in *@*) echo "/usr/lib/systemd/system/${n%%@*}@.service" ;; *) echo "/usr/lib/systemd/system/$n.service" ;; esac; }
+unit_pid() { local p=/run/isp-test/${1%.service}.pid; [ -s $p ] && kill -0 "$(cat $p)" 2>/dev/null; }
+unit_start() {
+  local n=${1%.service} f; f=$(unit_file "$1"); local i=""; case $n in *@*) i=${n#*@} ;; esac
+  local user group exec dir
+  user=$(sed -n 's/^User=//p' "$f" | tail -1); group=$(sed -n 's/^Group=//p' "$f" | tail -1)
+  exec=$(sed -n 's/^ExecStart=//p' "$f" | tail -1 | sed "s/%i/$i/g")
+  dir=$(sed -n 's/^RuntimeDirectory=//p' "$f" | tail -1)
+  [ -n "$dir" ] && install -d -m 0750 -o "$user" -g "$group" "/run/$dir"
+  mkdir -p /run/isp-test /var/log/isp-test
+  # As systemd does for User= and Group=: that primary group, plus the user's own supplementary groups.
+  (cd / && setsid setpriv --reuid "$user" --regid "$group" --init-groups -- bash -c "exec $exec" \
+     >>"/var/log/isp-test/$n.log" 2>&1 </dev/null & echo $! >"/run/isp-test/$n.pid")
+}
+unit_stop() { unit_pid "$1" && kill "$(cat /run/isp-test/${1%.service}.pid)"; for i in $(seq 30); do unit_pid "$1" || return 0; sleep 1; done; return 1; }
 case "$1 $2" in
+  "is-active isp-"*) if unit_pid "$2"; then echo active; exit 0; fi; echo inactive; exit 3 ;;
+  "start isp-"*) unit_start "$2" ;;
+  "restart isp-"*) unit_stop "$2"; unit_start "$2" ;;
+  "enable "*) echo "${2%.service}" >> /etc/isp-test/enabled ;;
+  "is-enabled "*) [ "$2" = --quiet ] && set -- "$1" "$3"; grep -qx "${2%.service}" /etc/isp-test/enabled 2>/dev/null ;;
   "is-active kafka") if kafka_running; then echo active; exit 0; fi; echo inactive; exit 3 ;;
   "is-active postgresql-18")
     if pg status 2>/dev/null; then echo active; exit 0; fi; echo inactive; exit 3 ;;
@@ -110,7 +138,12 @@ done
 printf 'module(load="imuxsock")\n*.* /var/log/messages\n' > /etc/rsyslog.conf
 rsyslogd
 mkdir -p /srv/log-archive/2026/11/29/12 && touch /srv/log-archive/2026/11/29/12/00.log
+# STAND-IN for the server's mail relay on 127.0.0.1:25 (isp-monitor sends a start email).
+setsid nohup python3 -I /etc/isp-test/smtp_catcher.py /var/log/isp-test/mail >/dev/null 2>&1 </dev/null &
 '''
+
+
+SMTP_CATCHER = e2e_pipeline.SMTP_CATCHER.replace('("127.0.0.1", 2525)', '("127.0.0.1", 25)')
 
 
 def container(bundle, mounts=MOUNTS):
@@ -121,6 +154,7 @@ def container(bundle, mounts=MOUNTS):
     })
     e.start(cid)
     e.shell(cid, STAND_INS)
+    e.put_text(cid, "/etc/isp-test/smtp_catcher.py", SMTP_CATCHER)
     return cid
 
 
@@ -186,7 +220,7 @@ def installed(cid):
         "postgresql_18_7": "/usr/pgsql-18/bin/postgres --version | grep -q ' 18\\.7'",
         "kafka_4_3_2": "/opt/kafka/bin/kafka-topics.sh --version | grep -q '^4\\.3\\.2'",
         "platform_packages": "[ $(rpm -qa | grep -c '^isp-') -eq 6 ]",
-        "nothing_enabled": "! ls /etc/systemd/system/*.wants/ 2>/dev/null | grep -Eq '^(isp-|postgresql)'",
+        "rpm_install_enabled_nothing": "! ls /etc/systemd/system/*.wants/ 2>/dev/null | grep -Eq '^(isp-|postgresql)'",
     }
     return {name: e.shell(cid, script, check=False)[0] == 0 for name, script in checks.items()}
 
@@ -222,8 +256,6 @@ def configured(cid):
                                     "/etc/systemd/system/isp-quarantine-store.service.d/50-isp-host.conf",
         "units_verify": "systemd-analyze verify --man=no isp-forward.service isp-ingest-worker.service "
                         "isp-segment-writer@0.service isp-quarantine-store.service isp-monitor.service kafka.service",
-        "nothing_enabled_no_platform_service_started":
-            "! grep -Eq '^enable|^(start|restart) isp' /etc/isp-test/systemctl-stand-in.log",
     }
     return {name: e.shell(cid, f"export PATH=/shim:$PATH; {script}", check=False)[0] == 0
             for name, script in checks.items()}
@@ -252,6 +284,36 @@ def services(cid):
         "inventory_loaded": query("SELECT count(*) > 0 FROM isp_catalog.devices") + " | grep -qx t",
     }
     return {name: e.shell(cid, script, check=False)[0] == 0 for name, script in checks.items()}
+
+
+START_ORDER = ["postgresql-18", "kafka", "isp-segment-writer@0", "isp-segment-writer@1", "isp-segment-writer@2",
+               "isp-segment-writer@3", "isp-quarantine-store", "isp-ingest-worker", "isp-forward", "isp-monitor"]
+READY_PORTS = [9610, 9611, 9612, 9613, 9630, 9599, 9598, 9620]
+
+
+def started(cid):
+    """Stage 4: every service started once, in order, enabled, and answering /ready with 200."""
+    log = e.shell(cid, "cat /etc/isp-test/systemctl-stand-in.log", check=False)[1].splitlines()
+    starts = [line.split()[1].removesuffix(".service") for line in log if line.startswith("start ")]
+    enabled = e.shell(cid, "sort -u /etc/isp-test/enabled", check=False)[1].split()
+    ready = {port: e.shell(cid, f"python3 -I -c \"import urllib.request as u; "
+                                f"print(u.urlopen('http://127.0.0.1:{port}/ready', timeout=5).status)\"",
+                           check=False)[1].strip() for port in READY_PORTS}
+    # Stage 3 already starts Kafka and PostgreSQL (topics and migrations need them); Stage 4 needs both running
+    # before the first platform service, then the platform services in the spec's order.
+    platform = [s for s in starts if s.startswith("isp-")]
+    first = starts.index(platform[0]) if platform else len(starts)
+    in_order = platform == START_ORDER[2:] and {"postgresql-18", "kafka"} <= set(starts[:first])
+    return {"started_in_order": in_order, "start_log": starts,
+            "all_enabled": sorted(enabled) == sorted(START_ORDER),
+            "all_ready": all(v == "200" for v in ready.values()), "ready": ready,
+            "start_email": e.shell(cid, "grep -lq 'isp-monitor started' /var/log/isp-test/mail/*.eml",
+                                   check=False)[0] == 0}
+
+
+def restarts(cid):
+    return [line for line in e.shell(cid, "cat /etc/isp-test/systemctl-stand-in.log", check=False)[1].splitlines()
+            if line.startswith("restart ")]
 
 
 def cluster_id(cid):
@@ -283,6 +345,7 @@ def healthy_runs(bundle):
         stage2 = installed(cid)
         stage3 = configured(cid)
         stage3_services = services(cid)
+        stage4 = started(cid)
         formatted = cluster_id(cid)
         first_changes = len(changed_tasks(text, "dependencies"))
         # A second run backs up and reports again (every run does) and changes nothing else.
@@ -290,7 +353,10 @@ def healthy_runs(bundle):
         if again != 0:
             return {"case": "healthy host", "passed": False, "second_run_exit": again, "output": second[-3500:]}
         second_changes = changed_tasks(second, "dependencies")
-        second_configure = changed_tasks(second, "configure_host") + changed_tasks(second, "configure_services")
+        second_configure = changed_tasks(second, "configure_host") + changed_tasks(second, "configure_services") \
+            + changed_tasks(second, "start")
+        second_restarts = restarts(cid)
+        still_ready = started(cid)["all_ready"]
         same_cluster = formatted != "" and cluster_id(cid) == formatted
         dumped = e.shell(cid, "ls /var/backups/isp-log/*/isp_log_catalog.dump", check=False)[0] == 0
         # A changed inventory is applied to the firewall again; an opened internal port stops the run.
@@ -309,12 +375,15 @@ def healthy_runs(bundle):
                 "second_run_exit": again, "stage2_changes_second_run": second_changes,
                 "stage3": stage3, "stage3_changes_second_run": second_configure,
                 "stage3_services": stage3_services, "kafka_not_reformatted": same_cluster,
+                "stage4": stage4, "second_run_restarts": second_restarts, "ready_after_second_run": still_ready,
                 "catalog_dumped_on_second_run": dumped,
                 "changed_inventory_reapplied": reapplied, "opened_internal_port_blocked": exposed_blocked}
         passed = syntax and dry["exit"] == 0 and dry["plan"] and dry["unchanged"] and code == 0 and full["backed_up"] \
             and full["report"] and all(stage2.values()) and first_changes > 0 and again == 0 and not second_changes \
             and all(stage3.values()) and not second_configure and all(stage3_services.values()) \
-            and same_cluster and dumped and reapplied and exposed_blocked
+            and same_cluster and dumped and reapplied \
+            and all(v for k, v in stage4.items() if k not in ("start_log", "ready")) \
+            and not second_restarts and still_ready and exposed_blocked
         return {"case": "healthy host", "syntax_check": syntax, "dry_run": dry, "full_run": full, "passed": passed,
                 **({} if passed else {"output": text[-1500:]})}
     finally:

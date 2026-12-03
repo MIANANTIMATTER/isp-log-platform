@@ -64,6 +64,9 @@ isp_db_roles:
   - { name: isp_log_writer, group: catalog_writer, secret: catalog-password }
   - { name: isp_log_monitor, group: monitor_writer, secret: monitor-password }
 
+# Stage 4: how long each service may take to answer /ready with 200.
+isp_ready_timeout: 120
+
 # Backups and reports.
 isp_backup_root: /var/backups/isp-log
 isp_report_dir: /var/log/isp-log

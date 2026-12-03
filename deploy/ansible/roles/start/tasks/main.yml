@@ -1,0 +1,67 @@
+---
+# Stage 4: start in dependency order, each healthy before the next (DEPLOYMENT_AUTOMATION_SPEC section 3, Step
+# 1.12c3a). PostgreSQL -> Kafka -> topics check -> segment writers -> quarantine store -> ingest worker ->
+# isp-forward -> isp-monitor. (API and nginx come in Phase 2.) A running service is restarted only when this run
+# installed new platform packages or changed its drop-in; otherwise it is left alone. Any failure stops the run.
+
+- name: The platform's settings
+  ansible.builtin.slurp:
+    src: "{{ isp_config_dir }}/platform.yaml"
+  register: isp_platform_raw
+
+- name: Start order, with each service's /ready port
+  ansible.builtin.set_fact:
+    isp_start_order: >-
+      {%- set p = isp_platform_raw.content | b64decode | from_yaml -%}
+      {%- set out = [] -%}
+      {%- set base = p.writer_service.metrics_listen.split(':') | last | int -%}
+      {%- for shard in range(p.segments.writer_shards | int) -%}
+        {%- set _ = out.append({'unit': 'isp-segment-writer@' ~ shard ~ '.service', 'port': base + shard,
+                                'drop_in': 'isp-segment-writer@.service'}) -%}
+      {%- endfor -%}
+      {%- set _ = out.append({'unit': 'isp-quarantine-store.service',
+                              'port': p.quarantine_store.metrics_listen.split(':') | last | int,
+                              'drop_in': 'isp-quarantine-store.service'}) -%}
+      {%- set _ = out.append({'unit': 'isp-ingest-worker.service', 'port': p.worker.metrics_listen.split(':') | last | int,
+                              'drop_in': 'isp-ingest-worker.service'}) -%}
+      {%- set _ = out.append({'unit': 'isp-forward.service', 'port': p.forward.metrics_listen.split(':') | last | int,
+                              'drop_in': 'isp-forward.service'}) -%}
+      {%- set _ = out.append({'unit': 'isp-monitor.service', 'port': p.monitor.listen.split(':') | last | int,
+                              'drop_in': 'isp-monitor.service'}) -%}
+      {{ out }}
+
+- name: PostgreSQL and Kafka start at boot
+  ansible.builtin.shell: |
+    for unit in postgresql-18 kafka; do
+      systemctl is-enabled --quiet $unit || { systemctl enable $unit; echo applied; }
+    done
+  register: isp_enable_deps
+  changed_when: "'applied' in isp_enable_deps.stdout_lines"
+
+- name: PostgreSQL answers
+  ansible.builtin.command: "{{ isp_pg_bin }}/pg_isready -h 127.0.0.1 -p 5432"
+  register: isp_pg_ready
+  until: isp_pg_ready.rc == 0
+  retries: 30
+  delay: 2
+  changed_when: false
+
+- name: Kafka answers
+  ansible.builtin.command: >-
+    {{ isp_kafka_root }}/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092
+  register: isp_kafka_ready
+  until: isp_kafka_ready.rc == 0
+  retries: 30
+  delay: 4
+  changed_when: false
+
+- name: Topics check (they must match the configuration)
+  ansible.builtin.command: "{{ isp_prefix }}/bin/isp-kafka topics --config {{ isp_config_dir }}/platform.yaml"
+  changed_when: false
+
+- name: Each platform service, in order, healthy before the next
+  ansible.builtin.include_tasks: one.yml
+  loop: "{{ isp_start_order }}"
+  loop_control:
+    loop_var: isp_service
+    label: "{{ isp_service.unit }}"

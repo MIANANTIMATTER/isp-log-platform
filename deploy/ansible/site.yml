@@ -20,5 +20,7 @@
       tags: [configure, stage3]
     - role: configure_services
       tags: [configure, stage3]
+    - role: start
+      tags: [start, stage4]
     - role: report
       tags: [report, stage7]

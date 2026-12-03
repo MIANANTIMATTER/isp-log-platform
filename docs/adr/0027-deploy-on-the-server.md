@@ -211,6 +211,37 @@ labels on the running services. These are proven only on the pilot machine.
 
 The other 12 cases still pass.
 
+## Addendum: Stage 4, start in order (Step 1.12c3a, 2026-12-03)
+
+Role `start`. PostgreSQL and Kafka must answer (Stage 3 started them for the topics and migrations; here they are
+enabled at boot), the topics must match the configuration, then each platform service in the spec's order:
+segment writers (one per `segments.writer_shards`), quarantine store, ingest worker, `isp-forward`, `isp-monitor`.
+Each is enabled, started if it is not running, and must answer `/ready` with 200 within `isp_ready_timeout`
+(120 s) before the next one starts. A running service is restarted only when this run installed new platform
+packages or changed its drop-in. The `/ready` ports come from `platform.yaml`. API and nginx come in Phase 2.
+
+**Needed on the pilot, found while building this:** a mail relay on `127.0.0.1:25` (`monitor.email.smtp`).
+Without one, `isp-monitor` reports itself not ready after repeated send failures. Preflight does not check it
+yet; a proposal for Step 1.12c3b.
+
+**Test stand-in.** The `systemctl` stand-in starts a platform unit by running its installed `ExecStart` as its
+`User`, with its `Group` as primary group and the user's own supplementary groups (as systemd does), and
+creates its `RuntimeDirectory`. Nothing else of the unit applies: no `Restart=`, no limits, no hardening, no
+system-call filter, no watchdog. A small SMTP catcher on `127.0.0.1:25` stands in for the relay. **Not tested:**
+systemd running the units. That is proven only on the pilot.
+
+**Found by the test:** the stand-in at first dropped the supplementary groups, so the writer could not read
+`platform.yaml`; that was the stand-in's fault, not the units'.
+
+### Evidence (`make test-deploy`, 14 of 14, 3 Dec 2026)
+
+| Check on the healthy host | Result |
+|---|---|
+| PostgreSQL and Kafka running before the first platform service; the 8 platform services started in the spec's order | Pass |
+| All 10 enabled; every `/ready` (writers 9610 to 9613, store 9630, worker 9599, forward 9598, monitor 9620) 200 | Pass |
+| The monitor's start email reached the relay | Pass |
+| A second run: no `start` task changes, nothing restarted, all still ready | Pass |
+
 ## Rollback
 
 Delete the bundle on the server (`/var/tmp/isp-deploy`). Stages 0, 1 and 7 change nothing but the backup and
