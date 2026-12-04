@@ -10,6 +10,16 @@ owner accepted the stall on 3 Dec, and is asked whether that suffices. **Next:**
 the ADRs, then 2.0b (UI test harness; a Linux Node install needs the owner's approval). Phase 2 runs one part at a
 time and stops for "go" after each.
 
+**CI failure on 378bb04 (2.0a, documents only), 4 Dec 2026:** the gate job `pipeline end to end` failed in
+`range`. **Not a pipeline defect: a harness race.** The scenario's injected-defect check runs `reconcile-range
+--require-reconciled`, which prints its JSON report on stdout and then, as designed, an error line on stderr (exit 4).
+The harness read the Docker exec stream with stdout and stderr merged in arrival order. They are separate pipes, so the
+error line landed inside the JSON, and parsing it failed before any check ran. No data was involved. Fixed:
+`execute(..., streams=(1,))` keeps stdout only, used for `reconcile-range`; every other call is unchanged. **Why the
+local tests missed it:** documents-only parts run no scenario locally, and the race is timing-dependent (every earlier
+run passed). After the fix, `range` passed locally (208 s; the defect check gave exit 4 with 1 missing, 1 extra, 1
+unexplained, as expected).
+
 ## Phase 1 (closed)
 
 **State on 2026-12-04.** Pushed and CI green up to 3177ec8 (1.12c3b). **1.12d is done** (commit after ebef20c):

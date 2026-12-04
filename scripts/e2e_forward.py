@@ -96,13 +96,17 @@ def api(method, path, body=None, timeout=180, allow=()):
     return json.loads(raw) if raw[:1] in (b"{", b"[") else raw
 
 
-def demux(reader):
+def demux(reader, streams=(1, 2)):
+    """The exec stream's frames (1 stdout, 2 stderr), kept only for `streams`. stdout and stderr are separate pipes, so
+    their frames may interleave mid-line (CI on 378bb04, 4 Dec 2026: an error line landed inside a JSON report)."""
     out = bytearray()
     while True:
         head = reader.read(8)
         if len(head) < 8:
             return out.decode(errors="replace")
-        out += reader.read(struct.unpack(">I", head[4:])[0])
+        frame = reader.read(struct.unpack(">I", head[4:])[0])
+        if head[0] in streams:
+            out += frame
 
 
 # Images whose own log may be quoted in a failure: they never log a test record's content.
@@ -126,7 +130,7 @@ def why_stopped(container):
     return text
 
 
-def execute(container, command, user="root", check=True, timeout=900):
+def execute(container, command, user="root", check=True, timeout=900, streams=(1, 2)):
     try:
         created = api("POST", f"/containers/{container}/exec", {
             "AttachStdout": True, "AttachStderr": True, "Cmd": command, "User": user,
@@ -139,7 +143,7 @@ def execute(container, command, user="root", check=True, timeout=900):
     try:
         connection.request("POST", f"/v1.44/exec/{created['Id']}/start", json.dumps({"Detach": False, "Tty": False}),
                            {"Content-Type": "application/json"})
-        output = demux(connection.getresponse())
+        output = demux(connection.getresponse(), streams)
     finally:
         connection.close()
     code = api("GET", f"/exec/{created['Id']}/json")["ExitCode"]

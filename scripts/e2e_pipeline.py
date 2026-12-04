@@ -1488,7 +1488,8 @@ def reconcile_range(p, start, end, root="/archive", require=False):
                  "--archive-root", root, "--rsyslog-stats", f"{LOG_DIR}/rsyslog-stats.log"]
     if require:
         arguments.append("--require-reconciled")
-    code, text = e.execute(p.collector, arguments, check=False)
+    # stdout only: with --require-reconciled a range that does not reconcile also writes an error line to stderr.
+    code, text = e.execute(p.collector, arguments, check=False, streams=(1,))
     if "{" not in text:
         raise e.Failure(f"reconcile-range printed no report (exit {code})")
     return code, json.loads(text[text.index("{"):text.rindex("}") + 1])
