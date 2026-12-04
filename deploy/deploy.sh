@@ -9,12 +9,15 @@
 # (owner's choice, 29 Nov 2026). Nothing is installed on the dev machine.
 # On the server, or in a test container, --local runs an unpacked bundle in place.
 #
-# Stage 6, connecting the NAT logs (--connect-logs), is Step 1.12d and is refused here for now.
+#   deploy/deploy.sh --target pilot --version 0.1.0 --connect-logs  Stage 6 only, after a typed CONNECT
+#
+# Stage 6 connects the NAT logs: it installs rsyslog's forward and restarts rsyslog, with a watchdog and an
+# automatic rollback (Step 1.12d). It runs only when asked, after the platform is deployed.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-TARGET="" VERSION="" DRY_RUN=false LOCAL=false BUILD_ONLY=""
+TARGET="" VERSION="" DRY_RUN=false LOCAL=false BUILD_ONLY="" CONNECT=false DISCONNECT=false ROLLBACK=false
 BUNDLE="/var/tmp/isp-deploy"
 BIN_DIR="${ISP_BIN_DIR:-$ROOT/target/x86_64-unknown-linux-musl/release}"
 INVENTORY=""
@@ -40,7 +43,13 @@ while [ $# -gt 0 ]; do
         --build-bundle) BUILD_ONLY="${2:-}"; shift 2 ;;
         --artifacts) ARTIFACTS="${2:-}"; shift 2 ;;
         --offline-test-host) OFFLINE_TEST=true; shift ;;
-        --connect-logs) echo "--connect-logs (Stage 6) arrives in Step 1.12d" >&2; exit 2 ;;
+        --connect-logs) CONNECT=true; shift ;;
+        # Only through rollback.sh, which sets ISP_DISCONNECT.
+        --disconnect-logs) [ "${ISP_DISCONNECT:-}" = true ] || { echo "use rollback.sh --disconnect-logs" >&2; exit 2; }
+                           DISCONNECT=true; shift ;;
+        # Only through rollback.sh --to, which sets ISP_ROLLBACK: the bundle is a previous release.
+        --rollback) [ "${ISP_ROLLBACK:-}" = true ] || { echo "use rollback.sh --to" >&2; exit 2; }
+                    ROLLBACK=true; shift ;;
         -h|--help) usage ;;
         *) echo "unknown option $1" >&2; usage ;;
     esac
@@ -58,10 +67,35 @@ run_local() {
     mkdir -p "$log_dir" && chmod 0750 "$log_dir"
     local log
     log="$log_dir/deploy-run-$(date -u +%Y%m%dT%H%M%SZ).log"
+    local stage=()
+    if [ "$CONNECT" = true ]; then
+        # The typed confirmation (DEPLOYMENT_AUTOMATION_SPEC section 3, Stage 6). Nothing changes without it.
+        local answer=""
+        read -r -p "Connect the NAT logs on $(hostname): rsyslog will be restarted. Type CONNECT to continue: " answer || true
+        if [ "$answer" != CONNECT ]; then
+            echo "deploy: not confirmed; nothing was changed" >&2
+            return 3
+        fi
+        stage=(--tags stage6 -e isp_connect_logs=true)
+    fi
+    if [ "$DISCONNECT" = true ]; then
+        local answer=""
+        read -r -p "Disconnect the NAT logs on $(hostname): rsyslog will be restarted. Type DISCONNECT to continue: " answer || true
+        if [ "$answer" != DISCONNECT ]; then
+            echo "rollback: not confirmed; nothing was changed" >&2
+            return 3
+        fi
+        stage=(--tags disconnect -e isp_disconnect_logs=true -e "isp_disconnect_force=${ISP_DISCONNECT_FORCE:-false}")
+    fi
+    if [ "$ROLLBACK" = true ]; then
+        [ "$(cat "$BUNDLE/VERSION" 2>/dev/null)" = "$VERSION" ] \
+            || { echo "rollback: the bundle in $BUNDLE is not version $VERSION; nothing was changed" >&2; return 2; }
+        stage=(-e isp_allow_downgrade=true)
+    fi
     echo "deploy: target $TARGET, version $VERSION, dry run $DRY_RUN; log $log"
     set +e
     ANSIBLE_CONFIG="$BUNDLE/ansible/ansible.cfg" ansible-playbook "${inventory[@]}" -c local \
-        "$BUNDLE/ansible/site.yml" \
+        "$BUNDLE/ansible/site.yml" "${stage[@]}" \
         -e "isp_artifacts_dir=$ARTIFACTS" \
         -e "isp_offline_test_host=$OFFLINE_TEST" \
         -e "isp_target=$TARGET" -e "isp_version=$VERSION" -e "isp_dry_run=$DRY_RUN" -e "isp_bundle=$BUNDLE" \
@@ -78,11 +112,16 @@ build_bundle() {
     rm -rf "$out" && mkdir -p "$out/rpms" "$out/bin"
     cp -a "$HERE/ansible" "$out/ansible"
     install -m 0755 "$HERE/deploy.sh" "$out/deploy.sh"
+    install -m 0755 "$HERE/rollback.sh" "$out/rollback.sh"
     rm -f "$out/ansible/inventories/"*/hosts.yml
     compgen -G "$ROOT/target/rpm/*.rpm" >/dev/null || { echo "no RPMs in target/rpm: run make rpm" >&2; exit 1; }
     cp "$ROOT/target/rpm/"*.rpm "$out/rpms/"
     install -m 0755 "$BIN_DIR/isp-inventory" "$out/bin/isp-inventory"
-    (cd "$out" && find rpms bin -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+    # The release's version and its highest catalog migration: a rollback refuses to go back across a migration.
+    echo "$VERSION" > "$out/VERSION"
+    find "$ROOT/migrations" -name '[0-9]*.sql' -printf '%f\n' | sort | tail -1 | cut -c1-4 | sed 's/^0*//' \
+        > "$out/SCHEMA_VERSION"
+    (cd "$out" && find rpms bin VERSION SCHEMA_VERSION -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 }
 
 if [ -n "$BUILD_ONLY" ]; then
@@ -103,12 +142,22 @@ account="$(awk '/ansible_user:/ {print $2; exit}' "$INVENTORY")"
 [ -n "$host" ] && [ -n "$account" ] || { echo "$INVENTORY needs ansible_host and ansible_user" >&2; exit 1; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-build_bundle "$work/isp-deploy"
+if [ -n "${ISP_PREBUILT_BUNDLE:-}" ]; then
+    cp -a "$ISP_PREBUILT_BUNDLE" "$work/isp-deploy"
+else
+    build_bundle "$work/isp-deploy"
+fi
 cp "$INVENTORY" "$work/isp-deploy/inventory.yml"
 tar -C "$work" -czf "$work/isp-deploy.tar.gz" isp-deploy
 scp -q "$work/isp-deploy.tar.gz" "$account@$host:/var/tmp/isp-deploy.tar.gz"
 args=(--target "$TARGET" --version "$VERSION" --local --bundle /var/tmp/isp-deploy --inventory /var/tmp/isp-deploy/inventory.yml)
 if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+if [ "$CONNECT" = true ]; then args+=(--connect-logs); fi
+if [ "$DISCONNECT" = true ]; then args+=(--disconnect-logs); fi
+if [ "$ROLLBACK" = true ]; then args+=(--rollback); fi
 # A directory on the server holding artifacts already downloaded there (nothing is copied from this machine).
 if [ -n "$ARTIFACTS" ]; then args+=(--artifacts "$ARTIFACTS"); fi
-ssh -t "$account@$host" "sudo bash -c 'rm -rf /var/tmp/isp-deploy && tar -C /var/tmp -xzf /var/tmp/isp-deploy.tar.gz && bash /var/tmp/isp-deploy/deploy.sh ${args[*]}'"
+env_prefix=""
+if [ "$DISCONNECT" = true ]; then env_prefix="ISP_DISCONNECT=true ISP_DISCONNECT_FORCE=${ISP_DISCONNECT_FORCE:-false} "; fi
+if [ "$ROLLBACK" = true ]; then env_prefix="ISP_ROLLBACK=true "; fi
+ssh -t "$account@$host" "sudo bash -c 'rm -rf /var/tmp/isp-deploy && tar -C /var/tmp -xzf /var/tmp/isp-deploy.tar.gz && ${env_prefix}bash /var/tmp/isp-deploy/deploy.sh ${args[*]}'"

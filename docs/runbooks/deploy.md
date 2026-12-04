@@ -1,0 +1,76 @@
+# Runbook: deploy, connect the logs, roll back
+
+`deploy/deploy.sh` and `deploy/rollback.sh` (ADR 0027, ADR 0028). They run the playbook on the server itself with
+Rocky's own `ansible-core`; every run is logged in `/var/log/isp-log/deploy-run-<time>.log` and reported in
+`/var/log/isp-log/`. **Pilot first, always. Never run the tests of this repository on the production server.**
+
+## 1. Prerequisites on the server
+
+- Rocky Linux 9, SELinux enforcing, firewalld and chronyd running; the mounts of `isp_required_mounts`.
+- **A mail relay on `monitor.email.smtp`** (usually `127.0.0.1:25`, for example Postfix relaying to the ISP's
+  mail server). Preflight blocks without one.
+- `platform.yaml`, `devices.yaml` and the secret files under `/etc/isp-log-platform/`.
+
+## 2. Deploy or upgrade
+
+```bash
+deploy/deploy.sh --target pilot --version X.Y.Z --dry-run     # preflight and the plan; nothing changes
+deploy/deploy.sh --target pilot --version X.Y.Z               # stages 0 to 5 and 7
+```
+
+Stage 5 sends the deployment self-test's two lines to `isp-forward` on loopback (ADR 0028). On a repeat deploy the
+report says the self-test rows already existed and the path was not re-proven.
+
+## 3. Connect the NAT logs (Stage 6)
+
+```bash
+deploy/deploy.sh --target pilot --version X.Y.Z --connect-logs     # asks you to type CONNECT
+```
+
+It checks that `isp-forward` is ready and that the forward's queue fits its own filesystem, installs rsyslog's
+forward, validates it with `rsyslogd -N1`, **restarts rsyslog**, and watches for 120 s: the archive is still
+written and grows, rsyslog runs and its main queue does not grow, and lines from real routers reach the platform.
+**Any failed check rolls the forward back at once** (rsyslog restarted again without it) and reports it. Each
+restart can lose UDP lines before rsyslog sees them (ADR 0020); run it when traffic is lowest.
+
+## 4. Disconnect the NAT logs
+
+```bash
+deploy/rollback.sh --target pilot --disconnect-logs            # asks you to type DISCONNECT
+deploy/rollback.sh --target pilot --disconnect-logs --force    # even when pre-restart-check.sh says NOT SAFE
+```
+
+It removes the forward only. `isp-forward` keeps running and the forward's saved queue stays in
+`/var/lib/rsyslog/isp-forward`. Without `--force` it waits for in-flight batches first; with it, they may be lost
+from the forwarded copy (`isp-kafka audit` finds them; the archive is not affected).
+
+## 5. Roll back a version
+
+```bash
+deploy/deploy.sh --build-bundle /var/tmp/bundle-X.Y.Z ...      # from that release's checkout, kept with the release
+deploy/rollback.sh --target pilot --to X.Y.Z --bundle /var/tmp/bundle-X.Y.Z
+```
+
+It runs that release's deployment: preflight, a new backup (kept), that release's RPMs, and Stage 4 restarts every
+service in order, each `/ready` before the next.
+
+**Preflight refuses when the catalog has a migration that release does not know.** The catalog is forward-only
+(ADR 0017). Nothing restores a dump or rewinds committed offsets automatically (owner, 3 Dec 2026).
+
+### Going back across a migration: manual, with the owner only
+
+Prefer to roll **forward**: fix the problem and deploy a newer release. If going back is unavoidable:
+
+1. The owner approves it in writing.
+2. Stop the platform in reverse order: `isp-monitor`, `isp-forward`, `isp-ingest-worker`,
+   `isp-quarantine-store`, `isp-segment-writer@*`. rsyslog keeps writing the archive.
+3. Take a new `pg_dump -Fc isp_log_catalog`, and keep the dump the upgrade's backup took
+   (`/var/backups/isp-log/<time>/isp_log_catalog.dump`).
+4. Restoring that older dump **rewinds the writers' and the worker's committed positions**. Segments written since
+   the dump stay on disk but are no longer catalogued, and Kafka holds their input only within its retention.
+   Before restoring, list what would be lost with `isp-catalog reconcile` (report only) and `reconcile-range` over
+   the time since the upgrade.
+5. Restore, install the older release with `rollback.sh --to`, then reconcile the whole time since the upgrade
+   against the archive and backfill any gap from the archive (`docs/runbooks/rsyslog-forward.md`, section 6).
+
+This procedure is untested; it is an accepted open item for the pilot (`docs/acceptance/phase1.md`).

@@ -191,6 +191,31 @@
     label: "{{ item.item }}"
   when: not item.stat.exists or item.stat.roth
 
+# The catalog is forward-only (ADR 0017): a release older than the catalog's newest migration is refused, and a
+# dump is never restored automatically (owner, 3 Dec 2026). Bundles from before 1.12d carry no SCHEMA_VERSION.
+- name: The catalog's newest migration
+  ansible.builtin.shell: |
+    cd /tmp
+    command -v psql >/dev/null || exit 0
+    runuser -u postgres -- psql -XAt -d isp_log_catalog -c "SELECT max(version) FROM isp_catalog.schema_migrations" 2>/dev/null || true
+  register: isp_db_schema
+  changed_when: false
+  failed_when: false
+
+- name: This release's newest migration
+  ansible.builtin.command: cat {{ isp_bundle }}/SCHEMA_VERSION
+  register: isp_release_schema
+  changed_when: false
+  failed_when: false
+
+- name: Never go back across a catalog migration
+  ansible.builtin.set_fact:
+    isp_failures: "{{ isp_failures + ['the catalog has migration ' ~ isp_db_schema.stdout | trim ~ ', newer than this release (' ~ isp_release_schema.stdout | trim ~ '): going back across a migration is a manual procedure with the owner (docs/runbooks/deploy.md); nothing was changed'] }}"
+  when:
+    - isp_db_schema.stdout | trim | length > 0
+    - isp_release_schema.rc == 0
+    - (isp_db_schema.stdout | trim | int) > (isp_release_schema.stdout | trim | int)
+
 - name: Release artifacts match their SHA-256 sums
   ansible.builtin.command: sha256sum --quiet -c SHA256SUMS
   args:

@@ -33,6 +33,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -86,6 +87,9 @@ unit_start() {
 }
 unit_stop() { unit_pid "$1" && kill "$(cat /run/isp-test/${1%.service}.pid)"; for i in $(seq 30); do unit_pid "$1" || return 0; sleep 1; done; return 1; }
 case "$1 $2" in
+  "is-active rsyslog") if pgrep -x rsyslogd >/dev/null; then echo active; exit 0; fi; echo inactive; exit 3 ;;
+  "restart rsyslog")
+    pkill -x rsyslogd; for i in $(seq 40); do pgrep -x rsyslogd >/dev/null || break; sleep 0.25; done; rsyslogd ;;
   "is-active isp-"*) if unit_pid "$2"; then echo active; exit 0; fi; echo inactive; exit 3 ;;
   "start isp-"*) unit_start "$2" ;;
   "restart isp-"*) unit_stop "$2"; unit_start "$2" ;;
@@ -146,11 +150,11 @@ setsid nohup python3 -I /etc/isp-test/smtp_catcher.py /var/log/isp-test/mail >/d
 SMTP_CATCHER = e2e_pipeline.SMTP_CATCHER.replace('("127.0.0.1", 2525)', '("127.0.0.1", 25)')
 
 
-def container(bundle, mounts=MOUNTS):
+def container(bundle, mounts=MOUNTS, binds=()):
     tmpfs = {m: "size=64g" for m in mounts}
     cid = e.create("isp-e2e-deploy", {
         "Image": deploy_image.ensure_image(), "Cmd": ["sleep", "infinity"],
-        "HostConfig": {"NetworkMode": "none", "Tmpfs": tmpfs, "Binds": [f"{bundle}:/bundle-src:ro"]},
+        "HostConfig": {"NetworkMode": "none", "Tmpfs": tmpfs, "Binds": [f"{bundle}:/bundle-src:ro", *binds]},
     })
     e.start(cid)
     e.shell(cid, STAND_INS)
@@ -344,6 +348,167 @@ def smoked(cid, run_text):
     }
 
 
+# Step 1.12d: a server's rsyslog, as far as the archive and the forward are concerned (fictional lines only).
+ARCHIVING_RSYSLOG = r'''set -e
+cat > /etc/rsyslog.conf <<'EOF'
+global(workDirectory="/var/lib/rsyslog" maxMessageSize="8k")
+module(load="imuxsock")
+module(load="imudp")
+input(type="imudp" port="514")
+$IncludeConfig /etc/rsyslog.d/*.conf
+$template IspArchive,"/srv/log-archive/%$YEAR%/%$MONTH%/%$DAY%/%$HOUR%/%$MINUTE%.log"
+*.* ?IspArchive;RSYSLOG_TraditionalFileFormat
+EOF
+pkill -x rsyslogd || true; sleep 1; rsyslogd
+setsid nohup bash -c 'i=0; while true; do i=$((i+1)); logger -n 127.0.0.1 -P 514 -d -t EXAMPLE-ADM-R1 "fictional line $i"; sleep 0.2; done' >/dev/null 2>&1 </dev/null &
+sleep 3
+'''
+CONNECT = DEPLOY + " --connect-logs"
+
+
+def connect_case(bundle):
+    """Stage 6 (Step 1.12d): typed confirmation, connect, a rerun that changes nothing, and an automatic rollback.
+    The watchdog runs 30 s here instead of 120 s. Its router-lines check is off for the connect, because a single
+    container cannot send from router addresses (the pilot can); it is turned on to force the rollback."""
+    cid = container(bundle, MOUNTS + ["/var/lib/rsyslog"])
+    sh = lambda script: e.shell(cid, script, check=False)
+    try:
+        e.shell(cid, HEALTHY)
+        e.shell(cid, ARCHIVING_RSYSLOG)
+        first, text = deploy(cid)
+        if first != 0:
+            return {"case": "connect the logs", "passed": False, "deploy_exit": first, "output": text[-2500:]}
+        settings = "/var/tmp/isp-deploy/ansible/group_vars/all.yml"
+        sh(f"sed -i 's/^isp_connect_watch_seconds: .*/isp_connect_watch_seconds: 30/; "
+           f"s/^isp_connect_require_router_lines: .*/isp_connect_require_router_lines: false/' {settings}")
+        pid = lambda: sh("pgrep -x rsyslogd")[1].strip()
+        snippet = lambda: sh("test -e /etc/rsyslog.d/90-forward-isp-platform.conf")[0] == 0
+        archive_fresh = lambda: sh("n=$(find /srv/log-archive -name '*.log' -printf '%T@\\n' | sort -n | tail -1); "
+                                   "[ $(( $(date +%s) - ${n%.*} )) -le 30 ]")[0] == 0
+        report = lambda: sh("cat $(ls -t /var/log/isp-log/connect-*.txt 2>/dev/null | head -1) 2>/dev/null")[1]
+
+        before = pid()
+        code, text = e.shell(cid, f"echo no | {CONNECT} 2>&1", check=False, timeout=900)
+        refused = {"exit": code, "said": "not confirmed; nothing was changed" in text, "no_snippet": not snippet(),
+                   "rsyslog_not_restarted": pid() == before}
+
+        code, text = e.shell(cid, f"echo CONNECT | {CONNECT} 2>&1", check=False, timeout=900)
+        forwarded = sh("python3 -I -c \"import urllib.request as u; print(u.urlopen('http://127.0.0.1:9598/metrics')"
+                       ".read().decode())\" | awk '$1 == \"isp_forward_lines_received_total\" {print $2}'")[1].strip()
+        connected = {"exit": code, "snippet": snippet(), "rsyslog_restarted": pid() != before,
+                     "archive_written": archive_fresh(), "forwarded_lines": forwarded,
+                     "report": "CONNECTED" in report(), **({} if code == 0 else {"output": text[-2500:]})}
+
+        after = pid()
+        code, text = e.shell(cid, f"echo CONNECT | {CONNECT} 2>&1", check=False, timeout=900)
+        again = {"exit": code, "already": "already connected" in text, "rsyslog_not_restarted": pid() == after}
+
+        # rollback.sh --disconnect-logs: a wrong word changes nothing; DISCONNECT removes the forward only.
+        disconnect = ("PATH=/shim:$PATH bash /var/tmp/isp-deploy/rollback.sh --target pilot --local "
+                      "--bundle /var/tmp/isp-deploy --disconnect-logs")
+        before_disconnect = pid()
+        code_no, _ = e.shell(cid, f"echo no | {disconnect} 2>&1", check=False, timeout=900)
+        kept = snippet() and pid() == before_disconnect
+        code, text = e.shell(cid, f"echo DISCONNECT | {disconnect} 2>&1", check=False, timeout=900)
+        disconnected = {"exit": code, "refused_without_the_word": code_no != 0 and kept, "removed": not snippet(),
+                        "rsyslog_restarted": pid() != before_disconnect, "archive_written": archive_fresh(),
+                        "forward_still_running": sh("pgrep -f isp-forward >/dev/null")[0] == 0,
+                        "report": "DISCONNECTED" in sh("cat $(ls -t /var/log/isp-log/disconnect-*.txt | head -1)")[1],
+                        **({} if code == 0 else {"output": text[-2000:]})}
+
+        # Force a watchdog failure: require router lines, which this container cannot send.
+        sh(f"rm -f /etc/rsyslog.d/90-forward-isp-platform.conf; sed -i "
+           f"'s/^isp_connect_require_router_lines: .*/isp_connect_require_router_lines: true/' {settings}")
+        code, text = e.shell(cid, f"echo CONNECT | {CONNECT} 2>&1", check=False, timeout=900)
+        rolled = {"exit": code, "named": "no line from a real router reached the platform" in text,
+                  "rolled_back": "rolled back" in text and not snippet(), "archive_written": archive_fresh(),
+                  "report": "ROLLED BACK" in report()}
+        passed = refused["exit"] != 0 and all(v for k, v in refused.items() if k != "exit") \
+            and connected["exit"] == 0 and all(connected[k] for k in ("snippet", "rsyslog_restarted",
+                                                                       "archive_written", "report")) \
+            and int(float(forwarded or 0)) > 0 \
+            and again["exit"] == 0 and again["already"] and again["rsyslog_not_restarted"] \
+            and rolled["exit"] != 0 and all(v for k, v in rolled.items() if k != "exit") \
+            and disconnected["exit"] == 0 and all(v for k, v in disconnected.items() if k not in ("exit", "output"))
+        return {"case": "connect the logs", "passed": passed, "refused": refused, "connected": connected,
+                "again": again, "disconnected": disconnected, "rolled_back": rolled}
+    finally:
+        e.clean_up()
+
+
+def release_bundle(bundle, bin_dir, version, work):
+    """A copy of `bundle` as release `version`: its RPMs rebuilt with that version, its sums renewed."""
+    import shutil
+    import e2e_rpm
+    rpms = Path(work) / f"rpms-{version}"
+    old, e2e_rpm.OUT = e2e_rpm.OUT, rpms
+    try:
+        built, names, log = e2e_rpm.build(bin_dir.resolve(), version)
+    finally:
+        e2e_rpm.OUT = old
+    if not built:
+        raise e.Failure(f"building {version} RPMs failed: {log[-500:]}")
+    out = Path(work) / f"bundle-{version}"
+    shutil.copytree(bundle, out)
+    for path in (out / "rpms").glob("*.rpm"):
+        path.unlink()
+    for path in rpms.glob("*.rpm"):
+        shutil.copy(path, out / "rpms" / path.name)
+    (out / "VERSION").write_text(version + "\n")
+    subprocess.run(["bash", "-c", "find rpms bin VERSION SCHEMA_VERSION -type f -print0 | sort -z | xargs -0 sha256sum "
+                    "> SHA256SUMS"], cwd=out, check=True)
+    for path in out.rglob("*"):
+        path.chmod(0o755 if path.is_dir() or path.suffix in ("", ".sh") else 0o644)
+    return out
+
+
+def version_rollback_case(bundle, bin_dir, work):
+    """rollback.sh --to (owner, 3 Dec 2026): release 0.1.1 is deployed, then rolled back to 0.1.0 from 0.1.0's own
+    bundle. Refused, changing nothing, when the catalog has a migration that 0.1.0 does not know (here a 0.1.0
+    bundle that says its newest migration is 11); done when it knows them all."""
+    newer = release_bundle(bundle, bin_dir, "0.1.1", work)
+    cid = container(newer, binds=[f"{bundle}:/bundle-prev:ro"])
+    sh = lambda script: e.shell(cid, script, check=False)
+    versions = lambda: sorted(set(sh("rpm -qa --qf '%{VERSION}\\n' 'isp-*'")[1].split()))
+    rollback = ("PATH=/shim:$PATH bash /var/tmp/isp-deploy/rollback.sh --target pilot --local --to 0.1.0 "
+                f"--artifacts {deploy_image.STORE} --offline-test-host --bundle")
+    try:
+        e.shell(cid, HEALTHY)
+        first, text = deploy(cid)
+        if first != 0 or versions() != ["0.1.1"]:
+            return {"case": "roll back a version", "passed": False, "deploy_exit": first, "versions": versions(),
+                    "output": text[-2500:]}
+        # The refused case: the catalog is at migration 12, the bundle says its newest is 11.
+        sh("cp -a /bundle-prev /var/tmp/prev-11 && cp -a /var/tmp/isp-deploy/examples /var/tmp/prev-11/ 2>/dev/null; "
+           "cd /var/tmp/prev-11 && echo 11 > SCHEMA_VERSION && find rpms bin VERSION SCHEMA_VERSION -type f -print0 "
+           "| sort -z | xargs -0 sha256sum > SHA256SUMS")
+        sh("touch /srv/log-archive/2026/11/29/12/00.log")
+        backups = lambda: sh("ls -d /var/backups/isp-log/*/ | wc -l")[1].strip()
+        before_backups, before_log = backups(), sh("wc -l < /etc/isp-test/systemctl-stand-in.log")[1].strip()
+        code, text = e.shell(cid, f"{rollback} /var/tmp/prev-11 2>&1", check=False, timeout=900)
+        refused = {"exit": code, "named": "newer than this release (11)" in text, "still_0_1_1": versions() == ["0.1.1"],
+                   "nothing_restarted": sh(f"tail -n +{int(before_log) + 1} /etc/isp-test/systemctl-stand-in.log"
+                                           " | grep -c '^restart'")[1].strip() == "0",
+                   "no_new_backup": backups() == before_backups}
+        # The allowed case: 0.1.0 knows every migration.
+        sh("cp -a /bundle-prev /var/tmp/prev && cp -a /var/tmp/isp-deploy/examples /var/tmp/prev/ 2>/dev/null; true")
+        sh("touch /srv/log-archive/2026/11/29/12/00.log")
+        mark = sh("wc -l < /etc/isp-test/systemctl-stand-in.log")[1].strip()
+        code, text = e.shell(cid, f"{rollback} /var/tmp/prev 2>&1", check=False, timeout=900)
+        restarted = [line.split()[1].removesuffix(".service") for line in
+                     sh(f"tail -n +{int(mark) + 1} /etc/isp-test/systemctl-stand-in.log")[1].splitlines()
+                     if line.startswith("restart isp-")]
+        done = {"exit": code, "now_0_1_0": versions() == ["0.1.0"], "restarted_in_order": restarted == START_ORDER[2:],
+                "all_ready": started(cid)["all_ready"], "backup_kept": int(backups()) == int(before_backups) + 1,
+                **({} if code == 0 else {"output": text[-2500:]})}
+        passed = refused["exit"] != 0 and all(v for k, v in refused.items() if k != "exit") \
+            and done["exit"] == 0 and all(v for k, v in done.items() if k not in ("exit", "output"))
+        return {"case": "roll back a version", "passed": passed, "refused_across_a_migration": refused,
+                "rolled_back": done, **({} if passed else {"restarted": restarted})}
+    finally:
+        e.clean_up()
+
+
 def restarts(cid):
     return [line for line in e.shell(cid, "cat /etc/isp-test/systemctl-stand-in.log", check=False)[1].splitlines()
             if line.startswith("restart ")]
@@ -435,6 +600,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin-dir", type=Path, default=e.ROOT / "target/x86_64-unknown-linux-musl/release")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--only", action="append", default=[], help="run only these cases, by name")
     args = parser.parse_args()
     rows = []
     with tempfile.TemporaryDirectory(prefix="isp-e2e-deploy-") as work:
@@ -448,51 +614,64 @@ def main():
             (bundle / "examples" / name).write_text((e.ROOT / "configs" / name).read_text())
         for path in bundle.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.suffix in ("", ".sh") else 0o644)
+        cases = []
+        cases.append(("healthy host", lambda: healthy_runs(bundle)))
+        kafka = "kafka/kafka_2.13-4.3.2.tgz"
+        cases.append(("damaged Kafka tarball", lambda: artifact_case(bundle, "damaged Kafka tarball", f"echo x >> {kafka}",
+                                  "SHA512 does not match the pin")))
+        cases.append(("damaged Kafka signature", lambda: artifact_case(bundle, "damaged Kafka signature",
+                                  f"printf 'not a signature\\n' > {kafka}.asc", ".asc signature does not verify")))
+        cases.append(("damaged PGDG package", lambda: artifact_case(bundle, "damaged PGDG package",
+                                  "echo x >> $(ls pgdg/postgresql18-server-*.rpm)", "SHA256 does not match the pin")))
+        cases.append(("damaged Rocky package", lambda: artifact_case(bundle, "damaged Rocky package",
+                                  "f=$(ls rocky/zstd-*.rpm); printf 'XXXX' | dd of=$f bs=1 seek=$(( $(stat -c %s $f) / 2 )) "
+                                  "conv=notrunc status=none", "not signed by RPM-GPG-KEY-Rocky-9, or damaged")))
+        cases.append(("SELinux permissive", lambda: case(bundle, "SELinux permissive", "echo Permissive > /etc/isp-test/selinux",
+                         ["SELinux is Permissive"])))
+        cases.append(("connect the logs", lambda: connect_case(bundle)))
+        cases.append(("roll back a version", lambda: version_rollback_case(bundle, args.bin_dir, work)))
+        cases.append(("no mail relay", lambda: case(bundle, "no mail relay", "pkill -f '[s]mtp_catcher'; sleep 1",
+                         ["no mail relay answers on 127.0.0.1:25"])))
+        cases.append(("a firewall rule only at runtime", lambda: case(bundle, "a firewall rule only at runtime", "echo 8443/tcp > /etc/isp-test/runtime-ports",
+                         ["cannot be reloaded safely", "runtime only (a reload drops it): zone public ports: 8443/tcp"])))
+        cases.append(("missing mount", lambda: case(bundle, "missing mount", "", ["/data/quarantine is not a mount point"],
+                         mounts=[m for m in MOUNTS if m != "/data/quarantine"])))
+        cases.append(("port in use", lambda: case(bundle, "port in use",
+                         "setsid nohup python3 -m http.server 5432 --bind 0.0.0.0 >/dev/null 2>&1 </dev/null & sleep 2",
+                         ["port 5432 is in use"])))
+        cases.append(("data on the archive's filesystem", lambda: case(bundle, "data on the archive's filesystem",
+                         "rm -rf /srv/log-archive/* && mkdir -p /data/parquet/archive/2026/11/29/12 && "
+                         "touch /data/parquet/archive/2026/11/29/12/00.log && umount /srv/log-archive 2>/dev/null; "
+                         "rmdir /srv/log-archive 2>/dev/null; ln -sfn /data/parquet/archive /srv/log-archive",
+                         ["/data/parquet is on the rsyslog archive's filesystem"],
+                         mounts=[m for m in MOUNTS if m != "/srv/log-archive"])))
+        cases.append(("bad config", lambda: case(bundle, "bad config", "echo 'devices: [' >> /etc/isp-log-platform/devices.yaml",
+                         ["does not validate"])))
+        cases.append(("artifact checksum", lambda: case(bundle, "artifact checksum", "echo 0000 >> /var/tmp/isp-deploy/rpms/$(ls /var/tmp/isp-deploy/rpms | head -1)",
+                         ["do not match SHA256SUMS"])))
+        cases.append(("archive not written", lambda: case(bundle, "archive not written", "touch -d '10 minutes ago' /srv/log-archive/2026/11/29/12/00.log",
+                         ["no archive file under the archive root"])))
+        cases.append(("every problem in one run", lambda: case(bundle, "every problem in one run",
+                         "echo Permissive > /etc/isp-test/selinux; rm /etc/isp-test/active-firewalld; "
+                         "rm /etc/isp-log-platform/secrets/monitor-password",
+                         ["SELinux is Permissive", "firewalld is inactive", "monitor-password is missing"])))
+        unknown = [name for name in args.only if name not in [n for n, _ in cases]]
+        if unknown:
+            parser.error(f"unknown cases {unknown}")
         try:
             deploy_image.ensure_image()
-            rows.append(healthy_runs(bundle))
-            kafka = "kafka/kafka_2.13-4.3.2.tgz"
-            rows.append(artifact_case(bundle, "damaged Kafka tarball", f"echo x >> {kafka}",
-                                      "SHA512 does not match the pin"))
-            rows.append(artifact_case(bundle, "damaged Kafka signature",
-                                      f"printf 'not a signature\\n' > {kafka}.asc", ".asc signature does not verify"))
-            rows.append(artifact_case(bundle, "damaged PGDG package",
-                                      "echo x >> $(ls pgdg/postgresql18-server-*.rpm)", "SHA256 does not match the pin"))
-            rows.append(artifact_case(bundle, "damaged Rocky package",
-                                      "f=$(ls rocky/zstd-*.rpm); printf 'XXXX' | dd of=$f bs=1 seek=$(( $(stat -c %s $f) / 2 )) "
-                                      "conv=notrunc status=none", "not signed by RPM-GPG-KEY-Rocky-9, or damaged"))
-            rows.append(case(bundle, "SELinux permissive", "echo Permissive > /etc/isp-test/selinux",
-                             ["SELinux is Permissive"]))
-            rows.append(case(bundle, "no mail relay", "pkill -f '[s]mtp_catcher'; sleep 1",
-                             ["no mail relay answers on 127.0.0.1:25"]))
-            rows.append(case(bundle, "a firewall rule only at runtime", "echo 8443/tcp > /etc/isp-test/runtime-ports",
-                             ["cannot be reloaded safely", "runtime only (a reload drops it): zone public ports: 8443/tcp"]))
-            rows.append(case(bundle, "missing mount", "", ["/data/quarantine is not a mount point"],
-                             mounts=[m for m in MOUNTS if m != "/data/quarantine"]))
-            rows.append(case(bundle, "port in use",
-                             "setsid nohup python3 -m http.server 5432 --bind 0.0.0.0 >/dev/null 2>&1 </dev/null & sleep 2",
-                             ["port 5432 is in use"]))
-            rows.append(case(bundle, "data on the archive's filesystem",
-                             "rm -rf /srv/log-archive/* && mkdir -p /data/parquet/archive/2026/11/29/12 && "
-                             "touch /data/parquet/archive/2026/11/29/12/00.log && umount /srv/log-archive 2>/dev/null; "
-                             "rmdir /srv/log-archive 2>/dev/null; ln -sfn /data/parquet/archive /srv/log-archive",
-                             ["/data/parquet is on the rsyslog archive's filesystem"],
-                             mounts=[m for m in MOUNTS if m != "/srv/log-archive"]))
-            rows.append(case(bundle, "bad config", "echo 'devices: [' >> /etc/isp-log-platform/devices.yaml",
-                             ["does not validate"]))
-            rows.append(case(bundle, "artifact checksum", "echo 0000 >> /var/tmp/isp-deploy/rpms/$(ls /var/tmp/isp-deploy/rpms | head -1)",
-                             ["do not match SHA256SUMS"]))
-            rows.append(case(bundle, "archive not written", "touch -d '10 minutes ago' /srv/log-archive/2026/11/29/12/00.log",
-                             ["no archive file under the archive root"]))
-            rows.append(case(bundle, "every problem in one run",
-                             "echo Permissive > /etc/isp-test/selinux; rm /etc/isp-test/active-firewalld; "
-                             "rm /etc/isp-log-platform/secrets/monitor-password",
-                             ["SELinux is Permissive", "firewalld is inactive", "monitor-password is missing"]))
+            for name, run in cases:
+                if args.only and name not in args.only:
+                    continue
+                started = time.time()
+                row = run()
+                row["seconds"] = round(time.time() - started)
+                rows.append(row)
+                # Each case is reported when it finishes, so a slow run can be told from a hung one.
+                print(json.dumps(row), flush=True)
         finally:
             e.clean_up()
-    passed = all(row["passed"] for row in rows)
-    for row in rows:
-        print(json.dumps(row), flush=True)
+    passed = bool(rows) and all(row["passed"] for row in rows)
     print(f"{sum(r['passed'] for r in rows)} of {len(rows)} deploy cases passed")
     if args.report:
         args.report.write_text(json.dumps(rows, indent=1) + "\n")

@@ -1,37 +1,17 @@
 # Handoff: Phase 1, Step 1.12 in progress
 
-**State on 2026-12-04, 00:35 (owner stopped for the day).** Pushed and CI green up to **3177ec8** (1.12c3b, gate
-18 of 18, not-gate 3 of 3). **1.12d is built but NOT committed and NOT pushed.** The remaining parts run without
-waiting for "go" between them (owner, 3 Dec 2026; `CLAUDE.md`).
-
-**Where 1.12d stands (uncommitted in the working tree):**
-- Stage 6: `deploy.sh --connect-logs` (typed CONNECT, 120 s watchdog, automatic rollback), role `connect_logs` and
-  `connect-watch.sh`; `deploy/rollback.sh --disconnect-logs` (typed DISCONNECT, role `disconnect_logs`) and
-  `rollback.sh --to X --bundle DIR` (no migration added: reinstall and ordered restarts; a migration added:
-  refused by a new preflight check against the bundle's `SCHEMA_VERSION`). Bundles now carry `VERSION`,
-  `SCHEMA_VERSION` and `rollback.sh`. Docs: `docs/runbooks/deploy.md` (with the manual procedure for going back
-  across a migration), ADR 0027 addendum, two pilot items in `docs/acceptance/phase1.md`.
-- `scripts/e2e_deploy.py`: the connect case (refuse, connect, rerun, disconnect, forced rollback), the
-  version-rollback case (refused across a migration, done without one), `--only CASE`, and each case printed when
-  it finishes.
-- **Last full deploy suite:** 16 of 17 passed (the version-rollback case on its first run included). The connect
-  case failed with a **false rollback caused by the test's watchdog**: "the archive grew" summed the sizes of files
-  modified in the last 3 minutes, and a minute file aged out of that window. Fixed: it now counts the bytes added
-  to each file during the watchdog (checked by hand: 9 bytes when growing, 0 when idle). Not yet re-run.
-- **Running when the owner stopped:** `scripts/e2e_deploy.py --only "healthy host" --only "connect the logs"
-  --only "roll back a version"`, started 00:28. Its result was not read. Treat it as unknown.
-- `make check` passed (316) on this tree before the watchdog fix (a shell script, not covered by make check).
-
-**Exact next step:**
-1. Run `python3 scripts/e2e_deploy.py --bin-dir target/docker-musl/x86_64-unknown-linux-musl/release --only
-   "healthy host" --only "connect the logs" --only "roll back a version"` (about 30 minutes; each case prints
-   when it finishes). The 12 negative cases passed in the last full suite and 1.12d did not change their paths.
-2. If all three pass: `make check`, the leak scan, commit 1.12d (`feat(phase1.12d): ...`, no skip token), push,
-   wait for the gate jobs.
-3. Then 1.12e: the acceptance table and the one full-size suite (200,000 lines per scenario), then the Phase 1
-   closing report (proven here, proven only on the pilot, every accepted open item).
-4. Report each part in one short summary, with the exact deploy-test counts (1.12c3b: 15 of 15; 1.12d: to come).
-   1.12d ran well over its 40-minute limit: say so.
+**State on 2026-12-04.** Pushed and CI green up to 3177ec8 (1.12c3b). **1.12d is done** (commit after ebef20c):
+Stage 6 (`deploy.sh --connect-logs`: typed CONNECT, 120 s watchdog, automatic rollback), `rollback.sh
+--disconnect-logs` (typed DISCONNECT) and `rollback.sh --to X --bundle DIR` (no migration added: that release's
+RPMs, ordered restarts with `/ready`, a kept backup; a migration added: refused by preflight against the bundle's
+`SCHEMA_VERSION`; nothing restores a dump or rewinds offsets). `docs/runbooks/deploy.md` has the manual procedure
+for going back across a migration; two pilot items are in `docs/acceptance/phase1.md`. **Deploy tests:** the last
+full suite 16 of 17 (the connect case failed on a false rollback by the test's own watchdog check, which summed
+files modified in a moving 3-minute window); after the fix, the three cases 1.12d can affect passed 3 of 3 (healthy
+host 505 s, connect with disconnect 342 s, version rollback 743 s). The 12 negative cases passed in that full suite
+and 1.12d did not change their paths. **1.12d ran well over its 40-minute limit.**
+**Next: 1.12e,** the acceptance table and the one full-size suite, then the Phase 1 closing report. The remaining
+parts run without waiting for "go" (owner, 3 Dec 2026; `CLAUDE.md`).
 
 **Before 1.12c2 (CI failure, 29 Nov 2026):** `kafka-restart` stalled in CI: the worker made no progress for six
 minutes after Kafka came back. Locally the watchdog fired in 2 of 30 runs, both on `send_offsets_to_transaction`
@@ -155,8 +135,8 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
   `isp-monitor` when its inventory is behind. Preflight blocks without a mail relay. `make test-deploy` 15 of 15.
   **Found and fixed:** the shared envelope validation refused `_selftest` (both lines quarantined as
   `INVALID_ENVELOPE`); `isp-monitor` does not reload a changed inventory by itself.
-- **1.12d in progress (see the top of this file):** built, tested in part, not committed.
-- **Then 1.12e:** the acceptance table and the one full-size suite.
+- **1.12d done (4 Dec 2026):** see the top of this file.
+- **Next: 1.12e:** the acceptance table and the one full-size suite.
 - **Was: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
   The platform's services cannot run under the stand-in as they would under systemd; how much of Stage 4 a
   container can show needs deciding first.

@@ -1,0 +1,76 @@
+---
+# rollback.sh --disconnect-logs (DEPLOYMENT_AUTOMATION_SPEC section 4, Step 1.12d): the reviewed runbook rollback
+# (docs/runbooks/rsyslog-forward.md section 7, ADR 0020), forward only. isp-forward keeps running and the forward's
+# saved queue stays until someone decides. Restarting rsyslog can lose UDP lines before rsyslog sees them (ADR 0020).
+
+- name: Is the forward connected?
+  ansible.builtin.stat:
+    path: /etc/rsyslog.d/90-forward-isp-platform.conf
+  register: isp_disconnect_snippet
+
+- name: Not connected
+  ansible.builtin.debug:
+    msg: "The forward is not connected; rsyslog was not restarted."
+  when: not isp_disconnect_snippet.stat.exists
+
+- name: Disconnect
+  when: isp_disconnect_snippet.stat.exists
+  block:
+    - name: The forward's in-flight batches must be delivered first (pre-restart-check.sh)
+      ansible.builtin.command: bash {{ isp_rsyslog_share }}/pre-restart-check.sh --timeout 120
+      register: isp_disconnect_check
+      changed_when: false
+      failed_when: false
+
+    - name: Not safe, and not forced
+      ansible.builtin.fail:
+        msg: >-
+          pre-restart-check.sh says NOT SAFE ({{ isp_disconnect_check.stdout_lines | join('; ') }}); rsyslog was
+          not touched. Fix isp-forward or Kafka first, or run with --force: batches in flight may then be lost from
+          the forwarded copy (detected by isp-kafka audit; the archive is not affected).
+      when: isp_disconnect_check.rc != 0 and not (isp_disconnect_force | bool)
+
+    - name: Keep what is removed
+      ansible.builtin.shell: |
+        set -eu
+        dir={{ isp_backup_root }}/disconnect-{{ ansible_date_time.iso8601_basic_short }}
+        install -d -m 0700 "$dir"
+        for f in /etc/rsyslog.d/90-forward-isp-platform.conf /etc/logrotate.d/isp-forward; do
+          [ -e "$f" ] && cp -a "$f" "$dir/" || true
+        done
+      changed_when: true
+
+    - name: Remove the forward
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: [/etc/rsyslog.d/90-forward-isp-platform.conf, /etc/logrotate.d/isp-forward]
+
+    - name: rsyslog accepts the configuration without it
+      ansible.builtin.command: rsyslogd -N1
+      changed_when: false
+
+    - name: Restart rsyslog without the forward
+      ansible.builtin.command: systemctl restart rsyslog
+      changed_when: true
+
+    - name: The archive is written again
+      ansible.builtin.shell: |
+        newest=$(find -H {{ isp_archive_root | quote }} -type f -name '*.log' -printf '%T@\n' | sort -n | tail -1)
+        [ -n "$newest" ] && [ $(( $(date +%s) - ${newest%.*} )) -le 30 ]
+      register: isp_disconnect_archive
+      until: isp_disconnect_archive.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+
+    - name: Report the disconnection
+      ansible.builtin.copy:
+        dest: "{{ isp_report_dir }}/disconnect-{{ ansible_date_time.iso8601_basic_short }}.txt"
+        content: |
+          Disconnect the NAT logs: DISCONNECTED at {{ ansible_date_time.iso8601_basic_short }}
+          pre-restart-check: {{ 'safe' if isp_disconnect_check.rc == 0 else 'NOT SAFE, forced' }}
+          Archive: written again. isp-forward keeps running; the forward's saved queue is kept in {{ isp_forward_spool }}.
+        owner: root
+        group: root
+        mode: "0640"

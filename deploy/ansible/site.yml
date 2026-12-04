@@ -24,5 +24,11 @@
       tags: [start, stage4]
     - role: smoke
       tags: [smoke, stage5]
+    - role: connect_logs
+      tags: [connect, stage6]
+      when: isp_connect_logs | bool
+    - role: disconnect_logs
+      tags: [disconnect]
+      when: isp_disconnect_logs | bool
     - role: report
       tags: [report, stage7]

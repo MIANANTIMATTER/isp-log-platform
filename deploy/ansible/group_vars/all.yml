@@ -75,6 +75,22 @@ isp_smoke_timeout: 300
 isp_smoke_info_ports: [9598, 9599, 9620]
 isp_smoke_monitor_port: 9620
 
+# Stage 6 (deploy.sh --connect-logs and a typed CONNECT only).
+isp_connect_logs: false
+isp_connect_watch_seconds: 120
+# Lines from real routers must reach the platform during the watchdog (no unknown senders, no self-test).
+isp_connect_require_router_lines: true
+# rsyslog's main queue may grow by at most this many lines during the watchdog.
+isp_connect_main_queue_growth: 10000
+isp_rsyslog_share: /opt/isp-log-platform/share/rsyslog
+isp_forward_spool: /var/lib/rsyslog/isp-forward
+isp_forward_stats: /var/log/isp-forward/rsyslog-stats.log
+# rollback.sh --to only: allow the previous release's RPMs to replace newer ones.
+isp_allow_downgrade: false
+# rollback.sh --disconnect-logs only.
+isp_disconnect_logs: false
+isp_disconnect_force: false
+
 # Backups and reports.
 isp_backup_root: /var/backups/isp-log
 isp_report_dir: /var/log/isp-log

@@ -242,6 +242,31 @@ systemd running the units. That is proven only on the pilot.
 | The monitor's start email reached the relay | Pass |
 | A second run: no `start` task changes, nothing restarted, all still ready | Pass |
 
+## Addendum: Stage 6 and the rollbacks (Step 1.12d, 2026-12-03)
+
+The owner chose (a), 3 Dec 2026: Stage 6 automates the reviewed runbook procedure (ADR 0020) and is tested in
+containers; the restart gap is measured on the pilot. Version rollback: owner's decision, 3 Dec 2026.
+
+1. **`deploy.sh --connect-logs`** asks for a typed `CONNECT`, else nothing changes. Role `connect_logs` checks
+   `isp-forward`'s `/ready`, runs `preflight-forward.sh` (and `pre-restart-check.sh` when a forward is already
+   there), keeps what it replaces, installs the forward and its logrotate file, refuses a configuration that
+   `rsyslogd -N1` rejects before any restart, restarts rsyslog and runs a watchdog (`connect-watch.sh`, 120 s): the
+   archive is written and grows, rsyslog runs, its main queue grows by at most 10,000 lines, the forward's line
+   counter rises, and lines from real routers rise. **Any failure rolls the forward back at once** and the report
+   says so. An unchanged forward is not touched again.
+2. **`rollback.sh --disconnect-logs`** asks for a typed `DISCONNECT`, waits for `pre-restart-check.sh` unless
+   `--force`, removes the forward only and confirms the archive is written again.
+3. **`rollback.sh --to X --bundle DIR`** deploys release X from its own bundle with downgrades allowed: a new backup
+   (kept), its RPMs, Stage 4's ordered restarts with `/ready`. Every bundle records its version and newest
+   migration (`VERSION`, `SCHEMA_VERSION`, in `SHA256SUMS`); **preflight refuses any release older than the
+   catalog's newest migration**, so nothing restores a dump or rewinds offsets automatically. The manual procedure
+   for that case is in `docs/runbooks/deploy.md`.
+
+**Test stand-ins:** a container rsyslog writing the archive from UDP 514 and fed by a local sender; `systemctl` for
+rsyslog's restart. The router-lines check is off for the connect (one container cannot send from router
+addresses) and on to force the rollback. The watchdog runs 30 s in the test. **Not tested:** real routers, the
+restart gap, systemd, SELinux enforcement (pilot).
+
 ## Rollback
 
 Delete the bundle on the server (`/var/tmp/isp-deploy`). Stages 0, 1 and 7 change nothing but the backup and

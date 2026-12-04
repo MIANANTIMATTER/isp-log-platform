@@ -138,4 +138,6 @@
     disablerepo: "*"
     disable_gpg_check: true
     install_weak_deps: false
+    # rollback.sh --to: the previous release's RPMs replace newer ones.
+    allow_downgrade: "{{ isp_allow_downgrade | bool }}"
   register: isp_release_install

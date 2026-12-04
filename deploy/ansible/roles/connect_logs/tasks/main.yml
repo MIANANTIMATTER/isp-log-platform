@@ -1,0 +1,176 @@
+---
+# Stage 6: connect the NAT logs (DEPLOYMENT_AUTOMATION_SPEC section 3, Step 1.12d; owner's choice (a), 3 Dec 2026).
+# Runs only with deploy.sh --connect-logs and a typed CONNECT. It automates the reviewed runbook procedure
+# (docs/runbooks/rsyslog-forward.md, ADR 0020): rsyslog is restarted, and on any failed watchdog check restarted
+# again to roll the forward back. Each restart can lose UDP lines before rsyslog sees them (ADR 0020: not
+# measured); the pilot measures it.
+
+- name: The platform's settings
+  ansible.builtin.slurp:
+    src: "{{ isp_config_dir }}/platform.yaml"
+  register: isp_connect_platform
+
+- name: Where isp-forward and the worker answer
+  ansible.builtin.set_fact:
+    isp_connect_forward_port: "{{ (isp_connect_platform.content | b64decode | from_yaml).forward.metrics_listen.split(':') | last }}"
+    isp_connect_worker_port: "{{ (isp_connect_platform.content | b64decode | from_yaml).worker.metrics_listen.split(':') | last }}"
+    isp_connect_time: "{{ ansible_date_time.iso8601_basic_short }}"
+
+- name: isp-forward is ready to receive the forward
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ isp_connect_forward_port }}/ready"
+    status_code: 200
+  register: isp_connect_ready
+  failed_when: false
+
+- name: Without a ready isp-forward, nothing is connected
+  ansible.builtin.fail:
+    msg: "isp-forward is not ready on port {{ isp_connect_forward_port }}; rsyslog was not touched. Deploy (stages 0 to 5) first."
+  when: isp_connect_ready.status | default(0) != 200
+
+- name: Is the forward already connected, unchanged?
+  ansible.builtin.shell: |
+    cmp -s {{ isp_rsyslog_share }}/90-forward-isp-platform.conf /etc/rsyslog.d/90-forward-isp-platform.conf && echo same
+    test -e /etc/rsyslog.d/90-forward-isp-platform.conf && echo present || true
+  register: isp_connect_state
+  changed_when: false
+
+- name: Already connected
+  ansible.builtin.debug:
+    msg: "The forward is already connected with this version; rsyslog was not restarted."
+  when: "'same' in isp_connect_state.stdout_lines"
+
+- name: Connect
+  when: "'same' not in isp_connect_state.stdout_lines"
+  block:
+    - name: The forward's queue directory
+      ansible.builtin.file:
+        path: "{{ isp_forward_spool }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: The queue fits its filesystem and is not on the archive's (preflight-forward.sh)
+      ansible.builtin.command: >-
+        bash {{ isp_rsyslog_share }}/preflight-forward.sh --spool {{ isp_forward_spool }}
+        --archive {{ isp_archive_root }}/ --config /etc/rsyslog.conf
+      register: isp_connect_preflight
+      changed_when: false
+      failed_when: false
+
+    - name: A failed forward preflight stops here; rsyslog was not touched
+      ansible.builtin.fail:
+        msg: "{{ isp_connect_preflight.stdout_lines | select('match', '^FAIL') | list }}"
+      when: isp_connect_preflight.rc != 0
+
+    # Only when a forward is already there: its in-flight batches must not be lost by the restart (ADR 0020).
+    - name: A forward already in place must be drained first (pre-restart-check.sh)
+      ansible.builtin.command: bash {{ isp_rsyslog_share }}/pre-restart-check.sh --timeout 120
+      when: "'present' in isp_connect_state.stdout_lines"
+      changed_when: false
+
+    - name: Keep what is replaced
+      ansible.builtin.shell: |
+        set -eu
+        dir={{ isp_backup_root }}/connect-{{ isp_connect_time }}
+        install -d -m 0700 "$dir"
+        for f in /etc/rsyslog.d/90-forward-isp-platform.conf /etc/logrotate.d/isp-forward; do
+          [ -e "$f" ] && cp -a "$f" "$dir/" || true
+        done
+      changed_when: true
+
+    - name: Install the forward
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - { src: "{{ isp_rsyslog_share }}/90-forward-isp-platform.conf", dest: /etc/rsyslog.d/90-forward-isp-platform.conf }
+        - { src: "{{ isp_rsyslog_share }}/isp-forward.logrotate", dest: /etc/logrotate.d/isp-forward }
+
+    - name: rsyslog accepts the configuration (rsyslogd -N1)
+      ansible.builtin.command: rsyslogd -N1
+      register: isp_connect_n1
+      changed_when: false
+      failed_when: false
+
+    - name: A rejected configuration is taken out again before any restart
+      when: isp_connect_n1.rc != 0
+      block:
+        - name: Remove the forward again
+          ansible.builtin.shell: |
+            dir={{ isp_backup_root }}/connect-{{ isp_connect_time }}
+            rm -f /etc/rsyslog.d/90-forward-isp-platform.conf /etc/logrotate.d/isp-forward
+            [ -e "$dir/90-forward-isp-platform.conf" ] && cp -a "$dir/90-forward-isp-platform.conf" /etc/rsyslog.d/ || true
+          changed_when: true
+        - name: Stop
+          ansible.builtin.fail:
+            msg: "rsyslogd -N1 rejected the configuration; it was taken out again and rsyslog was not restarted"
+
+    - name: Restart rsyslog with the forward
+      ansible.builtin.command: systemctl restart rsyslog
+      changed_when: true
+
+    - name: "Watchdog: {{ isp_connect_watch_seconds }} s"
+      ansible.builtin.command: >-
+        bash {{ role_path }}/files/connect-watch.sh {{ isp_connect_watch_seconds }} {{ isp_archive_root }}
+        {{ isp_forward_stats }} {{ isp_connect_forward_port }} {{ isp_connect_worker_port }}
+        {{ isp_connect_require_router_lines | bool | lower }} {{ isp_connect_main_queue_growth }}
+      register: isp_connect_watch
+      changed_when: false
+      failed_when: false
+
+    - name: Automatic rollback of the forward
+      when: isp_connect_watch.rc != 0
+      block:
+        - name: Remove the forward and restart rsyslog without it
+          ansible.builtin.shell: |
+            set -u
+            dir={{ isp_backup_root }}/connect-{{ isp_connect_time }}
+            rm -f /etc/rsyslog.d/90-forward-isp-platform.conf /etc/logrotate.d/isp-forward
+            [ -e "$dir/90-forward-isp-platform.conf" ] && cp -a "$dir/90-forward-isp-platform.conf" /etc/rsyslog.d/
+            rsyslogd -N1 && systemctl restart rsyslog
+          changed_when: true
+
+        - name: The archive is written again after the rollback
+          ansible.builtin.shell: |
+            newest=$(find -H {{ isp_archive_root | quote }} -type f -name '*.log' -printf '%T@\n' | sort -n | tail -1)
+            [ -n "$newest" ] && [ $(( $(date +%s) - ${newest%.*} )) -le 30 ]
+          register: isp_connect_after
+          until: isp_connect_after.rc == 0
+          retries: 12
+          delay: 5
+          changed_when: false
+          failed_when: false
+
+        - name: Report the rollback
+          ansible.builtin.copy:
+            dest: "{{ isp_report_dir }}/connect-{{ isp_connect_time }}.txt"
+            content: |
+              Connect the NAT logs: ROLLED BACK at {{ isp_connect_time }}
+              Watchdog: {{ isp_connect_watch.stdout_lines | join('; ') }}
+              Archive after the rollback: {{ 'written again' if isp_connect_after.rc == 0 else 'NOT written: check rsyslog now' }}
+            owner: root
+            group: root
+            mode: "0640"
+
+        - name: Stop
+          ansible.builtin.fail:
+            msg: >-
+              The watchdog failed ({{ isp_connect_watch.stdout_lines | join('; ') }}). The forward was rolled back;
+              the archive is {{ 'written again' if isp_connect_after.rc == 0 else 'NOT written: check rsyslog now' }}.
+
+    - name: Report the connection
+      ansible.builtin.copy:
+        dest: "{{ isp_report_dir }}/connect-{{ isp_connect_time }}.txt"
+        content: |
+          Connect the NAT logs: CONNECTED at {{ isp_connect_time }}
+          Watchdog ({{ isp_connect_watch_seconds }} s): {{ isp_connect_watch.stdout_lines | join('; ') }}
+          Router lines checked: {{ isp_connect_require_router_lines | bool }}
+        owner: root
+        group: root
+        mode: "0640"
