@@ -78,7 +78,7 @@ def shell(page, title, group, user, role, body, banner=True, pills=""):
 <header class="topbar">
 <div class="crumbs"><span class="hide-md">{group}</span><span class="hide-md">/</span><strong>{html.escape(title)}</strong></div>
 <span class="spacer"></span>
-<button class="timepicker" type="button" aria-label="Time range">{ic("calendar")}<span>Last 24 hours</span><span class="range">03 Dec 15:00 → 04 Dec 15:00</span>{ic("chevron-down", "sm")}</button>
+<button class="timepicker" type="button">{ic("calendar")}<span>Last 24 hours</span><span class="range">03 Dec 15:00 → 04 Dec 15:00</span>{ic("chevron-down", "sm")}</button>
 <span class="tz" title="Times are stored in UTC and shown in the zone below">{ic("globe")}<b>Asia/Karachi</b><span class="full">UTC+05:00 · switch to UTC</span></span>
 <button class="iconbtn" type="button" aria-label="Theme: dark (switch to light)">{ic("moon")}</button>
 <button class="iconbtn" type="button" aria-label="Alerts: 2 critical, 3 warning">{ic("bell")}<span class="badge-dot">2</span></button>
@@ -287,7 +287,7 @@ def alerts_page():
 <div class="card-b"><div class="chart chart-sm" data-chart="alerts"></div><p class="hint" data-zoom-note>Drag to zoom into a period.</p></div>
 </section>
 <section class="card" aria-label="Alerts">
-<nav class="tabs" aria-label="Alert lists"><a href="#" aria-selected="true">Active <span class="n">5</span></a><a href="#">History <span class="n">128</span></a><a href="#">Silenced <span class="n">1</span></a></nav>
+<div class="tabs" role="tablist" aria-label="Alert lists"><a href="#" role="tab" aria-selected="true">Active <span class="n">5</span></a><a href="#" role="tab" aria-selected="false" tabindex="-1">History <span class="n">128</span></a><a href="#" role="tab" aria-selected="false" tabindex="-1">Silenced <span class="n">1</span></a></div>
 <div class="table-wrap"><table class="data">
 <thead><tr><th>Severity</th><th>Alert</th><th>Subject</th><th>Since</th><th class="num">Duration</th><th>State</th><th class="hide-lg">Acknowledged by</th><th class="hide-lg"></th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></div>

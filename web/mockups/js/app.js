@@ -87,6 +87,8 @@
     }, extra || {});
     const u = new uPlot(opts, data, el);
     el.uplot = u;
+    // Size once now that the legend exists, so the first frame is final (stable screenshots).
+    u.setSize({ width: el.clientWidth, height: Math.max(60, el.clientHeight - legendHeight(el)) });
     new ResizeObserver(function () { u.setSize({ width: el.clientWidth, height: Math.max(60, el.clientHeight - legendHeight(el)) }); }).observe(el);
     return u;
   }
@@ -134,11 +136,17 @@
       ], { axes: [axes()[0], Object.assign(axes()[1], { size: 30 })] });
     },
   };
-  document.querySelectorAll("[data-chart]").forEach(function (el) { builders[el.dataset.chart](el); });
+  // Charts draw their labels on a canvas, so they wait for the bundled fonts; then the page is marked ready.
+  function buildCharts() {
+    document.querySelectorAll("[data-chart]").forEach(function (el) { builders[el.dataset.chart](el); });
+    requestAnimationFrame(function () { document.documentElement.dataset.ready = "1"; });
+  }
+  document.fonts.ready.then(buildCharts);
 
   // ?demo=1: put the hover cursor and a drag selection on the charts, so a static screenshot shows them.
   if (params.get("demo") === "1") {
-    setTimeout(function () {
+    // Runs after buildCharts (registered first on the same promise).
+    document.fonts.ready.then(function () {
       document.querySelectorAll("[data-chart]").forEach(function (el, i) {
         const u = el.uplot;
         if (!u) return;
@@ -146,7 +154,7 @@
         if (i % 2 === 0) u.setCursor({ left: Math.round(w * 0.72), top: Math.round(h * 0.4) });
         else u.setSelect({ left: Math.round(w * 0.55), width: Math.round(w * 0.2), top: 0, height: h }, false);
       });
-    }, 300);
+    });
   }
   document.querySelectorAll("[data-reset-zoom]").forEach(function (b) {
     b.addEventListener("click", function () { location.reload(); });

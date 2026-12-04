@@ -10,6 +10,15 @@ owner accepted the stall on 3 Dec, and is asked whether that suffices. **Next:**
 the ADRs, then 2.0b (UI test harness; a Linux Node install needs the owner's approval). Phase 2 runs one part at a
 time and stops for "go" after each.
 
+**2.0b1 (5 Dec 2026):** the owner accepted ADR 0029 option A and approved `fonttools`. The fonts are cut to Latin
+(318 KB to 92.1 KB). `make test-ui` runs Playwright 1.65.2 in its pinned image against nginx with the product's security
+headers: 29 tests on the four mockups (headers, CSP 0, no other origin, no console error, axe WCAG 2.1 AA in both themes,
+screenshots at three sizes, page weight, refused paths). A new CI job `UI end to end` (a gate, like every job except
+crash and outage). axe found three real problems, fixed: invalid `aria-selected` on the alert tabs, the time picker's
+label, and Chrome's COOP warning over plain HTTP (accepted only while the stack is HTTP). Screenshots were not stable
+at first (charts drawn before the fonts loaded); fixed, then 3 runs of 29 of 29. **2.0b was split:** 2.0b2 (the
+fictional seed and `make ui-stack`) and 2.0b3 (the Playwright MCP) follow.
+
 **2.0a3 (4 Dec 2026):** the four mockups are in `web/mockups/` (fictional data; 0 CSP violations on every page),
 the vendored uPlot, Inter, JetBrains Mono and Lucide are in `web/static/vendor/`, checked by `make check-vendor`. 15
 screenshots are in `~/isp-handoff/phase-2.0a3/screenshots/` (never committed). Fonts are 318 KB, over the proposed 250 KB

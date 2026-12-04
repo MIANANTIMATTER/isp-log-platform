@@ -1,0 +1,10 @@
+{
+  "name": "isp-log-platform-ui-e2e",
+  "private": true,
+  "description": "UI end-to-end tests (Phase 2 part 2.0b1). Runs only on the dev machine and in CI, inside the official Playwright image; never on the server.",
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.2"
+  }
+}

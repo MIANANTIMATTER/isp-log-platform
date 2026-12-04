@@ -1,9 +1,9 @@
 # ADR 0029: UI technology and design system
 
-- **Status:** Proposed (Phase 2 parts 2.0a and 2.0a2). **The owner decides after seeing the mockups (2.0a3).**
-  Supersedes ADR 0013 when accepted.
+- **Status:** **Accepted: option A** (owner, 5 Dec 2026, after the mockups of part 2.0a3). Supersedes ADR 0013.
+  The owner also approved cutting the fonts with `fonttools` on the dev machine (done in 2.0b1: 318 KB to 92 KB).
 - **Date:** 2026-12-04 (revised the same day after the owner's review)
-- **Decided by:** not yet. Settled by the owner already:
+- **Decided by:** the owner, 5 Dec 2026 (option A). Settled before that:
   - our own UI, with no Grafana or other dashboard product;
   - no CDN, no external origin and no Node on the server;
   - the look of a professional log and security platform (owner, 4 Dec 2026). Wazuh and Graylog are the reference

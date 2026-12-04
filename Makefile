@@ -51,7 +51,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
+.PHONY: help venv check check-vendor test-ui test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -67,6 +67,9 @@ check: fmt-check lint buf-breaking test test-scripts validate-configs check-fixt
 check-vendor: ## Vendored front-end assets match their recorded SHA-256 (ADR 0029, web/static/vendor/SOURCES.md)
 	@echo "==> vendored assets"
 	@python3 -I scripts/check_vendor.py web/static/vendor
+
+test-ui: ## UI end-to-end tests: Playwright in its pinned image against nginx with the security headers (needs Docker)
+	@scripts/ui_test.sh
 
 test-scripts: ## Unit tests of the deployment's own scripts (no Docker, no network)
 	@echo "==> deploy script tests"

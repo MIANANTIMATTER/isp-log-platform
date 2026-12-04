@@ -212,6 +212,25 @@ jobs:
       - name: Run the crash and outage scenarios with fictional data
         run: make test-pipeline-crash E2E_PIPELINE_LINES=20000
 
+  ui:
+    name: UI end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Run the UI tests (Playwright in its pinned image, nginx with the security headers, fictional data)
+        run: make test-ui
+
+      - name: Keep the failure diffs (fictional data only)
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ui-test-results
+          path: web/e2e/test-results/
+          retention-days: 7
+
   fuzz:
     name: parser fuzz smoke
     runs-on: ubuntu-latest

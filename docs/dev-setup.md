@@ -169,6 +169,30 @@ make venv     # = python3 -m venv .venv && .venv/bin/pip install --require-hashe
 
 Scripts are run isolated (`.venv/bin/python -I ...`), as the Makefile does.
 
+## UI tests and front-end tools (Phase 2, ADR 0029)
+
+Nothing front-end is installed on the host: **Node exists only inside the official Playwright image.** The server
+never runs Node, a browser or Playwright.
+
+| Tool | Version, pin | Where |
+|---|---|---|
+| Playwright image | `mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5` | `scripts/ui_test.sh` |
+| `@playwright/test`, `@axe-core/playwright` | 1.65.2, 4.14.1 (exact, `web/e2e/package-lock.json` with integrity hashes) | `web/e2e/` |
+| nginx for the test stack | `nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e` | `scripts/ui_test.sh`, `web/e2e/stack/nginx.conf` |
+| fonttools + brotli (font subsetting only) | 4.69.1, 1.2.1, in `~/.local/share/isp-dev/venv` (owner approval, 5 Dec 2026) | `scripts/subset_fonts.sh` |
+
+```bash
+make test-ui                                   # the whole UI suite (also a CI job)
+scripts/ui_test.sh --grep search               # a subset
+scripts/ui_test.sh --grep baseline --update-snapshots   # only after an intended visual change; review the PNGs
+python3 -m venv ~/.local/share/isp-dev/venv && ~/.local/share/isp-dev/venv/bin/pip install fonttools==4.69.1 brotli==1.2.1
+```
+
+- Screenshot baselines are in `web/e2e/tests/__screenshots__/` (fictional data only). They are made in the same
+  image that CI uses, so they match there. Retries are 0: a flaky test is a bug, never re-run to get green.
+- `web/e2e/test-results/` and `playwright-report/` are git-ignored; traces and videos are off. CI keeps the failure
+  images for 7 days only.
+
 ## Real log samples (anonymization)
 
 Raw logs contain real subscriber data. Keep them **outside** the repository (e.g. `~/isp-samples/`,
