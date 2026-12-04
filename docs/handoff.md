@@ -1,4 +1,29 @@
-# Handoff: Phase 2, part 2.0a done (design gate); Phase 1 closed
+# Handoff: Phase 2, part 2.0b1 done (CI green on 0bad812); next 2.0b2
+
+## Exact state (end of 5 Dec 2026, owner stopped for the day)
+
+- **2.0b1 is committed and pushed as `0bad812`** (UI test harness). `make check` and the leak scan passed before the
+  push. Locally, `make test-ui` passed 29 of 29 in three runs in a row.
+- **CI on `0bad812` is green** (run 47406887497; it finished after the owner stopped and before this note):
+  - every gate job passed, including the new `UI end to end` (29 passed, the screenshot baselines matched in CI);
+  - pipeline 18 of 18, forward 20 of 20;
+  - crash and outage (not a gate) 3 of 3.
+- **This handoff update is a local commit, not pushed** (the owner had stopped; a push needs its CI waited for).
+  **First thing next session:** push it and wait for its CI (documents only).
+- **Next part: 2.0b2** (the fictional seed: PostgreSQL with migrations, tenants, 20 routers, events written through
+  the real segment writer, quarantine, alerts; `make ui-stack`). **Not started.** It starts only after the owner's
+  "go". Then 2.0b3 (the Playwright MCP through its official Docker image; the owner approves the exact command).
+- **Still open for the owner:**
+  - the number of users (designed for 10 accounts and 5 concurrent);
+  - the production TLS certificate source;
+  - D-05 (router timezone and NTP).
+- **Dev-only tools installed with approval:** fonttools 4.69.1 + brotli 1.2.1 in `~/.local/share/isp-dev/venv`.
+- **Docker images pulled:**
+  - `mcr.microsoft.com/playwright:v1.65.2-noble`;
+  - `nginxinc/nginx-unprivileged:1.31.7-alpine`.
+- **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
+
+## History of Phase 2 so far
 
 **Phase 2 state on 2026-12-04.** Phase 1 closed with CI green on 4b531fb; owner "go" for Phase 2. Part **2.0a**
 (documents only) is done: the prompt is in `docs/spec/PHASE2_PROMPT.md`; the gaps, conflicts and the owner's questions
