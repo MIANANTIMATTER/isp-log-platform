@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'">
+<meta name="referrer" content="no-referrer">
+<title>Alerts · ISP Log Platform (mockup)</title>
+<link rel="stylesheet" href="../static/vendor/uplot/uPlot.min.css">
+<link rel="stylesheet" href="css/app.css">
+<script src="../static/vendor/uplot/uPlot.iife.min.js" defer></script>
+<script src="js/app.js" defer></script>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to content</a>
+<div class="app">
+<aside class="sidebar" aria-label="Navigation">
+<div class="brand"><span class="brand-mark"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-activity"/></svg></span><span>ISP Log Platform<small>CGNAT search and monitoring</small></span></div>
+<nav class="nav"><div class="nav-group"><div class="nav-title">Monitor</div><a href="overview.html"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-layout-dashboard"/></svg><span>Overview</span></a><a href="devices.html"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-router"/></svg><span>Device status</span></a><a href="alerts.html" aria-current="page"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-bell"/></svg><span>Alerts</span><span class="count">2</span></a><a href="#"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-radio"/></svg><span>Live logs</span></a></div><div class="nav-group"><div class="nav-title">Administer</div><a href="#"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-server"/></svg><span>Devices</span></a><a href="#"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-shield-exclamation-point"/></svg><span>Quarantine</span></a></div></nav>
+<div class="sidebar-foot">Mockup 2.0a3 · fictional data only</div>
+</aside>
+<header class="topbar">
+<div class="crumbs"><span class="hide-md">Monitor</span><span class="hide-md">/</span><strong>Alerts</strong></div>
+<span class="spacer"></span>
+<button class="timepicker" type="button" aria-label="Time range"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-calendar"/></svg><span>Last 24 hours</span><span class="range">03 Dec 15:00 → 04 Dec 15:00</span><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-chevron-down"/></svg></button>
+<span class="tz" title="Times are stored in UTC and shown in the zone below"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-globe"/></svg><b>Asia/Karachi</b><span class="full">UTC+05:00 · switch to UTC</span></span>
+<button class="iconbtn" type="button" aria-label="Theme: dark (switch to light)"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-moon"/></svg></button>
+<button class="iconbtn" type="button" aria-label="Alerts: 2 critical, 3 warning"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-bell"/></svg><span class="badge-dot">2</span></button>
+<div class="user"><span class="avatar">DN</span><span class="who">demo.noc<br><span class="role">device_admin</span></span><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-chevron-down"/></svg></div>
+</header>
+<div><div class="banner" role="alert"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-siren"/></svg><span><b>Critical:</b> DeviceSilent: <span class="mono">EXAMPLE-SITEB-R07</span> (<span class="mono">192.0.2.27</span>) has sent nothing for 12 min (threshold 5 min)</span><a href="alerts.html">View alert</a></div><div class="pills"><svg class="icon dim" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-funnel"/></svg><span class="pill time"><span class="k">range:</span> <span class="mono">last 24 hours</span><button type="button" aria-label="Remove filter range"><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-x"/></svg></button></span><span class="pill "><span class="k">state:</span> <span class="mono">active</span><button type="button" aria-label="Remove filter state"><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-x"/></svg></button></span><button class="add" type="button">+ Add filter</button></div></div>
+<main id="main">
+<div class="with-drawer"><div class="grid">
+<div>
+<section class="card" aria-label="Alerts over time">
+<div class="card-h"><h2>Alerts fired</h2><span class="meta">last 24 hours · 30-minute buckets · Asia/Karachi</span></div>
+<div class="card-b"><div class="chart chart-sm" data-chart="alerts"></div><p class="hint" data-zoom-note>Drag to zoom into a period.</p></div>
+</section>
+<section class="card" aria-label="Alerts">
+<nav class="tabs" aria-label="Alert lists"><a href="#" aria-selected="true">Active <span class="n">5</span></a><a href="#">History <span class="n">128</span></a><a href="#">Silenced <span class="n">1</span></a></nav>
+<div class="table-wrap"><table class="data">
+<thead><tr><th>Severity</th><th>Alert</th><th>Subject</th><th>Since</th><th class="num">Duration</th><th>State</th><th class="hide-lg">Acknowledged by</th><th class="hide-lg"></th></tr></thead>
+<tbody><tr class="selected"><td><span class="status s-crit"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-octagon-x"/></svg>Critical</span></td><td><b>DeviceSilent</b></td><td class="mono">EXAMPLE-SITEB-R07 (192.0.2.27)</td><td class="mono">14:53:10</td><td class="num">7 min</td><td><span class="status s-crit"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-octagon-x"/></svg>Firing</span></td><td class="hide-lg">—</td><td class="hide-lg"><button class="btn sm" type="button">Details</button></td></tr><tr><td><span class="status s-crit"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-octagon-x"/></svg>Critical</span></td><td><b>DiskUsed</b></td><td class="mono">/data at 91.2 % (threshold 90 %)</td><td class="mono">14:41:55</td><td class="num">18 min</td><td><span class="status s-info"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-circle-exclamation-point"/></svg>Acknowledged</span></td><td class="hide-lg">demo.noc</td><td class="hide-lg"><button class="btn sm" type="button">Details</button></td></tr><tr><td><span class="status s-warn"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-triangle-exclamation-point"/></svg>Warning</span></td><td><b>QuarantineSpike</b></td><td class="mono">EXAMPLE-SITEE-R19 · 4.8 % in 10 min</td><td class="mono">14:22:30</td><td class="num">37 min</td><td><span class="status s-crit"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-octagon-x"/></svg>Firing</span></td><td class="hide-lg">—</td><td class="hide-lg"><button class="btn sm" type="button">Details</button></td></tr><tr><td><span class="status s-warn"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-triangle-exclamation-point"/></svg>Warning</span></td><td><b>ConsumerLag</b></td><td class="mono">isp-segment-writer@2 · 41 s behind</td><td class="mono">14:57:15</td><td class="num">2 min</td><td><span class="status s-warn"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-triangle-exclamation-point"/></svg>Pending</span></td><td class="hide-lg">—</td><td class="hide-lg"><button class="btn sm" type="button">Details</button></td></tr><tr><td><span class="status s-warn"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-triangle-exclamation-point"/></svg>Warning</span></td><td><b>UnknownSenderSeen</b></td><td class="mono">198.51.100.77 (not in inventory)</td><td class="mono">13:05:02</td><td class="num">1 h 55 min</td><td><span class="status s-muted"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-volume-x"/></svg>Silenced</span></td><td class="hide-lg">demo.noc</td><td class="hide-lg"><button class="btn sm" type="button">Details</button></td></tr></tbody></table></div>
+<div class="pager"><span>5 active · email sent to group <b>noc</b> for each firing alert</span><span>Updated 15:00:04</span></div>
+</section>
+</div></div>
+<aside class="card drawer" aria-label="Alert details">
+<div class="card-h"><span class="status s-crit"><svg class="icon " aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-octagon-x"/></svg>Critical</span><h2>DeviceSilent</h2><span class="meta"><button class="btn ghost sm" type="button" aria-label="Close"><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-x"/></svg></button></span></div>
+<div class="card-b">
+<dl class="kv">
+<dt>Router</dt><dd class="mono">EXAMPLE-SITEB-R07</dd>
+<dt>Address</dt><dd class="mono">192.0.2.27</dd>
+<dt>Last line</dt><dd class="mono">14:48:02 Asia/Karachi<br><span class="dimmer">09:48:02 UTC</span></dd>
+<dt>Threshold</dt><dd>5 min (device setting)</dd>
+<dt>Firing since</dt><dd class="mono">14:53:10 · 7 min</dd>
+</dl>
+</div>
+<div class="card-b">
+<h2 class="dim">History</h2>
+<ul class="timeline">
+<li><span class="dotc"></span><span><span class="mono">14:53:02</span> pending (silent 5 min)</span></li>
+<li><span class="dotc crit"></span><span><span class="mono">14:53:10</span> firing</span></li>
+<li><span class="dotc info"></span><span><span class="mono">14:53:12</span> email sent to <b>noc</b></span></li>
+</ul>
+</div>
+<div class="card-b">
+<div class="field"><label for="ack">Acknowledge: comment <span class="req">*</span></label><textarea id="ack" class="input">Site B power work, field team informed (fictional)</textarea></div>
+<p class="hint">Recorded with your name in the alert history and the audit.</p>
+<button class="btn primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-circle-check"/></svg> Acknowledge</button>
+</div>
+<div class="card-b">
+<div class="field"><label for="sil">Silence until</label><select id="sil" class="input"><option>1 hour (until 16:00 Asia/Karachi)</option><option>4 hours</option><option>Custom…</option></select></div>
+<div class="field"><label for="silr">Reason <span class="req">*</span></label><input id="silr" class="input" value="Planned maintenance window"></div>
+<button class="btn" type="button"><svg class="icon sm" aria-hidden="true"><use href="../static/vendor/lucide/sprite.svg#i-bell-off"/></svg> Silence</button>
+</div>
+</aside></div>
+<p class="mock-note"><span>Static mockup, fictional data (RFC 5737 and 198.18.0.0/15 addresses, invented names).</span><span>CSP violations: <b id="csp-count">0</b></span></p>
+</main>
+</div>
+</body>
+</html>

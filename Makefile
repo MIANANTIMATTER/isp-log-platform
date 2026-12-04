@@ -61,8 +61,12 @@ venv: ## Create .venv with hash-pinned helper dependencies
 	@$(VENV)/bin/pip install --quiet --disable-pip-version-check --require-hashes -r scripts/requirements.txt
 	@echo "==> venv ready ($$($(VENV)/bin/python --version))"
 
-check: fmt-check lint buf-breaking test test-scripts validate-configs check-fixtures deny ## CI gate: everything below
+check: fmt-check lint buf-breaking test test-scripts validate-configs check-fixtures check-vendor deny ## CI gate: everything below
 	@echo "==> make check: OK"
+
+check-vendor: ## Vendored front-end assets match their recorded SHA-256 (ADR 0029, web/static/vendor/SOURCES.md)
+	@echo "==> vendored assets"
+	@python3 -I scripts/check_vendor.py web/static/vendor
 
 test-scripts: ## Unit tests of the deployment's own scripts (no Docker, no network)
 	@echo "==> deploy script tests"

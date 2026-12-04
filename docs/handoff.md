@@ -10,6 +10,11 @@ owner accepted the stall on 3 Dec, and is asked whether that suffices. **Next:**
 the ADRs, then 2.0b (UI test harness; a Linux Node install needs the owner's approval). Phase 2 runs one part at a
 time and stops for "go" after each.
 
+**2.0a3 (4 Dec 2026):** the four mockups are in `web/mockups/` (fictional data; 0 CSP violations on every page),
+the vendored uPlot, Inter, JetBrains Mono and Lucide are in `web/static/vendor/`, checked by `make check-vendor`. 15
+screenshots are in `~/isp-handoff/phase-2.0a3/screenshots/` (never committed). Fonts are 318 KB, over the proposed 250 KB
+budget. **Next:** the owner looks at the screenshots and decides ADR 0029; 2.0b waits for that.
+
 **2.0a2 (4 Dec 2026, after the owner's review):** the owner accepted the CI failure analysis, answered 9 of the 12
 questions (open: number of users, production TLS certificate, D-05) and asked for a Wazuh- and Graylog-style UI
 (layout ideas only). Done: answers in `docs/phase2-design-gate.md` section 5 and in ADRs 0030 to 0032 (exports are

@@ -194,11 +194,32 @@ icons and chart code are bundled in the repository and served from our own origi
   the owner.
 - **Leak scan:** before any commit.
 
+### 6.6 Mockup results (2.0a3, 4 Dec 2026)
+
+- **Pages:** `web/mockups/` holds the four pages (fictional data), written by `web/mockups/generate.py` and using
+  `css/app.css` and `js/app.js`.
+- **Vendored assets:** in `web/static/vendor/`, from the official releases, each with its licence and SHA-256.
+  `make check-vendor` (part of `make check`) fails on a changed or unlisted file.
+- **CSP:** each page counts violations of `'self'`-only. All four pages show **0**, also with the charts' hover and
+  selection active. No page references another origin (checked by grep).
+- **Screenshots:** 15, taken with headless Chrome on the dev machine and kept outside the repository in
+  `~/isp-handoff/phase-2.0a3/screenshots/`:
+  - the four pages at 1366×768, 1920×1080 and 820×1180;
+  - the light theme;
+  - hover and zoom selection on the overview and on the search histogram.
+- **Page weight:** 89.1 KB of CSS and JavaScript per page (our CSS 24.1 KB unminified, our JavaScript 12.1 KB,
+  uPlot 52.9 KB). With HTMX (52.2 KB) that would be 141.3 KB, under the 150 KB budget but with little room.
+  Minifying our CSS would recover some.
+- **Fonts:** 318 KB (official full character sets), **over the proposed 250 KB budget**. A Latin-only subset needs
+  `fonttools` (not installed; owner decision).
+- **Not shown in the mockups:** the cut-short banner, empty, loading and error states, the live-log page and the
+  admin pages. They come with their parts (2.8, 2.9).
+
 ## 7. Parts after this gate
 
 | Part | Scope |
 |---|---|
-| 2.0a2 | The owner's answers, this design section, ADR 0029's comparison with measured sizes, ADRs 0030 to 0032 updated (this part) |
-| **2.0a3** | The four mockups and their screenshots. **2.0b does not start until the owner has seen them** |
+| 2.0a2 ✅ | The owner's answers, this design section, ADR 0029's comparison with measured sizes, ADRs 0030 to 0032 updated |
+| **2.0a3** ✅ | The four mockups and their screenshots (section 6.6). **2.0b does not start until the owner has seen them and decided ADR 0029** |
 | 2.0b | UI test harness (after the owner decides ADR 0029) |
 | **2.9a0** | The missing `isp-monitor` host checks (section 3, gap 1) and the heartbeat, each with a unit test on fake data. Before 2.9a |
