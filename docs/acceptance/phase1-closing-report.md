@@ -1,6 +1,10 @@
 # Phase 1 closing report
 
-**Date:** 2026-12-04. **Branch:** `phase-1`. **Last code:** c92e9e9 (gate CI green). Detailed results:
+**Date:** 2026-12-04. **Branch:** `phase-1`. **Last code:** c92e9e9 (gate CI green).
+
+**The gate verdict for Step 1.12d is c92e9e9's CI run**, not 34873f5's: 34873f5's pipeline gate job was cancelled
+when c92e9e9 was pushed before it finished (CI cancels a branch's running run on a new push). c92e9e9 contains all
+of 34873f5's code; its run passed every gate job (pipeline 18 of 18) and the not-gate job (3 of 3). Detailed results:
 [acceptance table](phase1.md), [failure coverage](../failure-coverage.md), [handoff](../handoff.md).
 
 Phase 1 built the ingestion platform for the ISP's NAT logs on one Rocky Linux 9 server: rsyslog's forward into
@@ -19,7 +23,7 @@ memory-only containers.
 |---|---|---|
 | Parsing | Every field of every golden fixture; all 21 quarantine reasons produced through the worker's real path | Unit tests; pipeline `fixtures` |
 | No silent loss | Every archive line has exactly one output, or is a counted discard or still queued; 0 unexplained in every pipeline scenario | Every pipeline scenario ends with `reconcile`; real sample, 920,806 lines, monitor and enforce mode: 0 unexplained |
-| Exactly once | Output and offsets in one Kafka transaction; segments and offsets in one PostgreSQL transaction; replays never double-count | `worker-kill`, `writer-kill`, `rebalance`, `overlap`, `repeated-ids`, `identical`, `quarantine-replay` |
+| Exactly once | Output and offsets in one Kafka transaction; segments and offsets in one PostgreSQL transaction; replays never double-count | `worker-kill`, `writer-kill`, `rebalance`, `overlap`, `repeated-ids` (one unexplained CI failure, see section 4), `identical`, `quarantine-replay` |
 | Durability under failures | Restart and crash of every service, Kafka and PostgreSQL down, disk full, a long forward outage | Pipeline and forward suites; the forward's archive-impact runs |
 | The archive is never put at risk | Six archive-impact conditions at 200 MB/min, 200,000 lines each: the archive complete, 0 main-queue discards, input never delayed | Full-size forward suite (1.12e) |
 | Byte-exact retrieval | Sampled rows equal their archive lines byte for byte | Every pipeline scenario; real sample: 20,000 of 20,000 |
@@ -39,10 +43,14 @@ None of these can be proven on the laptop or in containers. Each is in the accep
 - **Real disks:** forwarded-copy discards during an outage; Kafka's flush behaviour.
 - **A hard Kafka crash under its real systemd unit,** `transaction.version` 2 against 1, and the real stall rate.
 - **Stage 6 with real rsyslog and real routers' lines,** the router-lines check on, and the UDP gap of an rsyslog
-  restart measured.
+  restart measured. **The watchdog was tested in containers only with 30 to 60 second windows and with the
+  router-lines check off** (one container cannot send from router addresses; it was turned on only to force a
+  rollback). **The production setting, 120 seconds with the router-lines check on, is proven only on the pilot.**
 - **The deployment smoke test under systemd,** and Stage 2's download path on a real target.
 - **Throughput at 2 GB/min.** The laptop reached at most 94,538 lines/s against 121,700 needed (D-35).
 - **Rolling back across a catalog migration,** rehearsed once with the owner.
+- **No backup has ever been restored** (spec section 11.4); a restore test is needed before production
+  ([D-23](../open-questions.md), [D-07](../open-questions.md), [D-08](../open-questions.md)).
 
 ## 3. Open items accepted by the owner
 
@@ -60,10 +68,13 @@ None of these can be proven on the laptop or in containers. Each is in the accep
 
 ## 4. Known, not yet explained
 
+**Both of these are still unexplained, even though both passed in the full-size run (1.12e) and in every CI run
+since.** A pass does not explain a failure that came once.
+
 - **`repeated-ids` on CI effba0f:** a test container stopped during set-up. Not reproduced; the harness now names
   the container and why. Watching.
 - **`long-outage` on CI 7a20e8b:** see section 3. Diagnostics in place, watching.
-- **The `kafka-restart` stall's cause** (section 3) is in Kafka, not in a worker restart; the pilot settles it.
+- **The `kafka-restart` stall's cause** (section 3) is suspected in Kafka, unproven; the pilot settles it.
 
 ## 5. Open decisions for the owner and the ISP
 
@@ -77,6 +88,10 @@ The questions without an answer in [`docs/open-questions.md`](../open-questions.
 - **D-35** real forward capacity; **D-02** the real input rate.
 - **D-36** what else restarts rsyslog on the log server; **D-13** rsyslog's repeat suppression; **D-24** how long
   the forward may be down before backfill.
+
+**Needed before the Phase 2 parts that use them:** **D-14** who may see PPPoE usernames and full NAT mappings (before
+the roles in 2.4c); **D-04** legal retention (before exports and audit retention); **D-06** the search SLA (set after
+the pilot benchmark).
 
 Engineering items carried into Phase 2: **D-10** sidecar index structure, **D-28** `chrono` pulled in indirectly.
 
