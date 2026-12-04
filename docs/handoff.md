@@ -17,8 +17,13 @@ printed nothing**, because it reported only at the end (it now prints each case 
 `make check` (growth: a file ageing out or removed never counts as the archive stopping); a 30 s baseline before the
 restart, so a quiet archive is no reason to roll back; the main queue fails only when it keeps growing. The Stage 6
 container case is rerun after the full-size suite, so as not to load the machine under it.
-**Next: 1.12e,** the acceptance table and the one full-size suite, then the Phase 1 closing report. The remaining
-parts run without waiting for "go" (owner, 3 Dec 2026; `CLAUDE.md`).
+**1.12e done (4 Dec 2026):** the full-size suite at 200,000 lines per scenario passed 45 of 45 (pipeline gate 18,
+crash and outage 3, forward 24; binaries at 34873f5, no Rust change after it). The Stage 6 watchdog rerun in
+containers: connect 390 s passed; the new watchdog case 580 s passed (a healthy archive connects, 82 s; an archive
+quiet before the restart is not rolled back, 78 s; an archive that stops after the restart is rolled back, 122 s).
+`docs/acceptance/phase1.md` is updated, and **`docs/acceptance/phase1-closing-report.md`** lists what is proven
+here, what only on the pilot, and every accepted open item. **Phase 1 is complete on the laptop and in CI.**
+**Next: the pilot Rocky 9 VM** (D-18), with the owner's "go".
 
 **Before 1.12c2 (CI failure, 29 Nov 2026):** `kafka-restart` stalled in CI: the worker made no progress for six
 minutes after Kafka came back. Locally the watchdog fired in 2 of 30 runs, both on `send_offsets_to_transaction`
@@ -143,7 +148,7 @@ needs more. Systemd and SELinux are proven only on the pilot machine.
   **Found and fixed:** the shared envelope validation refused `_selftest` (both lines quarantined as
   `INVALID_ENVELOPE`); `isp-monitor` does not reload a changed inventory by itself.
 - **1.12d done (4 Dec 2026):** see the top of this file.
-- **Next: 1.12e:** the acceptance table and the one full-size suite.
+- **1.12e done (4 Dec 2026):** see the top of this file.
 - **Was: 1.12c3,** Stage 4 (enable and start in order, each healthy before the next) and Stage 5 (smoke test).
   The platform's services cannot run under the stand-in as they would under systemd; how much of Stage 4 a
   container can show needs deciding first.

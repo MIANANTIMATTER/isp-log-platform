@@ -363,6 +363,9 @@ pkill -x rsyslogd || true; sleep 1; rsyslogd
 setsid nohup bash -c 'i=0; while true; do i=$((i+1)); logger -n 127.0.0.1 -P 514 -d -t EXAMPLE-ADM-R1 "fictional line $i"; sleep 0.2; done' >/dev/null 2>&1 </dev/null &
 sleep 3
 '''
+# The local sender of fictional lines, as ARCHIVING_RSYSLOG starts it; the watchdog case stops and restarts it.
+SENDER = ARCHIVING_RSYSLOG.splitlines()[-2]
+STOP_SENDER = "pkill -f '[f]ictional line'"
 CONNECT = DEPLOY + " --connect-logs"
 
 
@@ -509,6 +512,71 @@ def version_rollback_case(bundle, bin_dir, work):
         e.clean_up()
 
 
+def watchdog_case(bundle):
+    """Stage 6's watchdog against false and missed rollbacks (owner, 4 Dec 2026): a healthy archive connects; an
+    archive already quiet before the restart connects without a rollback; an archive that stops after the
+    restart rolls back. The router-lines check is off (one container cannot send from router addresses)."""
+    cid = container(bundle, MOUNTS + ["/var/lib/rsyslog"])
+    sh = lambda script, **o: e.shell(cid, script, check=False, **o)
+    settings = "/var/tmp/isp-deploy/ansible/group_vars/all.yml"
+    disconnect = ("echo DISCONNECT | PATH=/shim:$PATH bash /var/tmp/isp-deploy/rollback.sh --target pilot --local "
+                  "--bundle /var/tmp/isp-deploy --disconnect-logs --force >/dev/null 2>&1")
+    snippet = lambda: sh("test -e /etc/rsyslog.d/90-forward-isp-platform.conf")[0] == 0
+    report = lambda: sh("cat $(ls -t /var/log/isp-log/connect-*.txt | head -1)")[1]
+    rows, out = {}, ""
+    try:
+        e.shell(cid, HEALTHY)
+        e.shell(cid, ARCHIVING_RSYSLOG)
+        first, text = deploy(cid)
+        if first != 0:
+            return {"case": "watchdog", "passed": False, "deploy_exit": first, "output": text[-2500:]}
+        sh(f"sed -i 's/^isp_connect_watch_seconds: .*/isp_connect_watch_seconds: 30/; "
+           f"s/^isp_connect_require_router_lines: .*/isp_connect_require_router_lines: false/' {settings}")
+
+        started = time.time()
+        code, out = sh(f"echo CONNECT | {CONNECT} 2>&1", timeout=900)
+        rows["healthy_archive"] = {"exit": code, "connected": code == 0 and snippet() and "CONNECTED" in report(),
+                                   "regular_before": '"regular": true' in report(),
+                                   "seconds": round(time.time() - started)}
+        sh(disconnect)
+
+        # Already quiet before the restart: the sender stops 20 s before; no rollback.
+        sh(STOP_SENDER)
+        time.sleep(20)
+        started = time.time()
+        code, out = sh(f"echo CONNECT | {CONNECT} 2>&1", timeout=900)
+        rows["quiet_before"] = {"exit": code, "not_rolled_back": code == 0 and snippet() and "CONNECTED" in report(),
+                                "said_quiet": "quiet before the restart" in report(),
+                                "seconds": round(time.time() - started)}
+        sh(disconnect)
+
+        # Written regularly before, stops right after the restart: a 60 s watchdog must roll back.
+        sh(SENDER)
+        time.sleep(15)
+        sh(f"sed -i 's/^isp_connect_watch_seconds: .*/isp_connect_watch_seconds: 60/' {settings}")
+        before = sh("pgrep -x rsyslogd")[1].strip()
+        started = time.time()
+        sh(f"setsid nohup bash -c 'echo CONNECT | {CONNECT} > /tmp/connect.out 2>&1; echo $? > /tmp/connect.exit' "
+           ">/dev/null 2>&1 </dev/null &")
+        deadline = time.time() + 300
+        while time.time() < deadline and sh("pgrep -x rsyslogd")[1].strip() in ("", before):
+            time.sleep(1)
+        sh(STOP_SENDER)
+        while time.time() < deadline + 300 and sh("test -s /tmp/connect.exit")[0] != 0:
+            time.sleep(3)
+        out = sh("cat /tmp/connect.out")[1]
+        rows["stops_after"] = {"exit": sh("cat /tmp/connect.exit")[1].strip(),
+                               "rolled_back": "rolled back" in out and not snippet() and "ROLLED BACK" in report(),
+                               "named": "then not for" in out, "seconds": round(time.time() - started)}
+        passed = rows["healthy_archive"]["connected"] and rows["healthy_archive"]["regular_before"] \
+            and rows["quiet_before"]["not_rolled_back"] and rows["quiet_before"]["said_quiet"] \
+            and rows["stops_after"]["exit"] not in ("", "0") and rows["stops_after"]["rolled_back"] \
+            and rows["stops_after"]["named"]
+        return {"case": "watchdog", "passed": passed, **rows, **({} if passed else {"last_output": out[-2000:]})}
+    finally:
+        e.clean_up()
+
+
 def restarts(cid):
     return [line for line in e.shell(cid, "cat /etc/isp-test/systemctl-stand-in.log", check=False)[1].splitlines()
             if line.startswith("restart ")]
@@ -629,6 +697,7 @@ def main():
         cases.append(("SELinux permissive", lambda: case(bundle, "SELinux permissive", "echo Permissive > /etc/isp-test/selinux",
                          ["SELinux is Permissive"])))
         cases.append(("connect the logs", lambda: connect_case(bundle)))
+        cases.append(("watchdog", lambda: watchdog_case(bundle)))
         cases.append(("roll back a version", lambda: version_rollback_case(bundle, args.bin_dir, work)))
         cases.append(("no mail relay", lambda: case(bundle, "no mail relay", "pkill -f '[s]mtp_catcher'; sleep 1",
                          ["no mail relay answers on 127.0.0.1:25"])))
