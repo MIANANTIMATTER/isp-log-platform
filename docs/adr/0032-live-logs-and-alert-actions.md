@@ -43,10 +43,10 @@ record "isp-api", not the person.
    - **Streams:** 5 open in total and 2 per user.
    - **Line size:** each line clipped to 2 KiB.
    - These are the monitoring spec's examples, proposed as defaults.
-5. **Who may see what (proposal; D-14 decides):**
+5. **Who may see what (owner, 4 Dec 2026):**
    - **No live logs:** `viewer` and `auditor`.
    - **`investigator`:** live logs with parsed fields and the raw line, tenant-restricted.
-   - **`device_admin`:** parsed fields without PPPoE user names, and the quarantine stream.
+   - **`device_admin`:** parsed fields without PPPoE user names, and the quarantine stream, **never raw lines**.
    - **`platform_admin`:** the same as `device_admin`.
    - **Enforced twice:** `isp-api` asks for raw lines only for an allowed role, and strips them again before sending.
 6. **Every stream start and stop is audited** (ADR 0031): the user, the filters, start, end, lines sent and lines
@@ -66,8 +66,8 @@ record "isp-api", not the person.
    - **The CLI path:** for a person at the server it does not change.
    - **Socket access:** `isp-api`'s account is added to the socket's group by the deploy role.
 10. **The order of an action:**
-    1. `isp-api` checks the role: acknowledge and silence are `device_admin` and `platform_admin` by proposal (owner
-       question).
+    1. `isp-api` checks the role: acknowledge and silence are for `device_admin` and `platform_admin` (owner,
+       4 Dec 2026). The `auditor` sees alerts and the operations pages read-only.
     2. It requires a comment, and an end time for a silence.
     3. It writes the audit row.
     4. It calls the socket.

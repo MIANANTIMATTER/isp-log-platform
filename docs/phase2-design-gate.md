@@ -1,6 +1,6 @@
 # Phase 2 design gate (part 2.0a)
 
-**Date:** 2026-12-04. **Branch:** `phase-1`. **Prompt:** [`docs/spec/PHASE2_PROMPT.md`](spec/PHASE2_PROMPT.md).
+**Date:** 2026-12-04 (2.0a; revised in 2.0a2 after the owner's review). **Branch:** `phase-1`. **Prompt:** [`docs/spec/PHASE2_PROMPT.md`](spec/PHASE2_PROMPT.md).
 Documents only: no code changed in this part.
 
 ## 1. Start conditions
@@ -8,8 +8,8 @@ Documents only: no code changed in this part.
 | Condition | State |
 |---|---|
 | 1. Phase 1 closed: CI green, 1.12e table done, owner "go" | **Met.** CI green on 4b531fb; `docs/acceptance/phase1.md` and the closing report; owner "go" on 4 Dec 2026 |
-| 2. The `kafka-restart` stall closed with a green CI and an ADR note | **Not met as written.** On 3 Dec 2026 the owner accepted the stall as an open item instead (closing report section 3): detected by `OffsetsUnstable`, no record lost, cause to be settled on the pilot. The prompt was written on 2 Dec, before that decision. **Owner decision needed:** does the 3 Dec acceptance satisfy this condition for parts 2.0 to 2.9? |
-| 3. Pilot machine named (deploy parts 2.10 only) | Not yet. Not needed before 2.10 |
+| 2. The `kafka-restart` stall closed with a green CI and an ADR note | **Settled by the owner (4 Dec 2026):** the stall is an accepted open item and does not block parts 2.0 to 2.9. Before that: **not met as written.** On 3 Dec 2026 the owner accepted the stall as an open item instead (closing report section 3): detected by `OffsetsUnstable`, no record lost, cause to be settled on the pilot. The prompt was written on 2 Dec, before that decision. **Owner decision needed:** does the 3 Dec acceptance satisfy this condition for parts 2.0 to 2.9? |
+| 3. Pilot machine named (deploy parts 2.10 only) | Not yet. It is **D-18** (owner, 4 Dec 2026), needed only for 2.10 |
 
 ## 2. Conflicts between the prompt and the repository, and what is used instead
 
@@ -17,7 +17,7 @@ Documents only: no code changed in this part.
 |---|---|---|
 | ADRs 0028 to 0031 | ADR 0028 is the deployment self-test | **ADRs 0029 to 0032** (same order and subjects) |
 | "Migrations 12 and later" (2.4a) | Migration 12 is the self-test tenant | **Migrations 13 and later** |
-| D-35 is the pilot machine | In `docs/open-questions.md`, D-35 is the real forward capacity. The pilot VM is part of **D-18** | D-18 for the pilot machine, unless the owner renumbers. **Owner to confirm** |
+| D-35 is the pilot machine | In `docs/open-questions.md`, D-35 is the real forward capacity. The pilot VM is part of **D-18** | **D-18** for the pilot machine; D-35 stays the capacity measurement (owner, 4 Dec 2026) |
 | ADR 0028 replaces nothing | ADR 0013 (UI choice, open) exists | ADR 0029 supersedes ADR 0013 when accepted |
 | Audit table design (2.5) | Migration 1 has `isp_catalog.search_audit`: append-only, searches only, no hash chain, never written to | ADR 0031: a new `isp_audit.events` with a hash chain; the old table stays (forward-only) and loses its grants |
 | `isp-search` read-only | `catalog_reader` (migration 1) has `INSERT` on `search_audit` | ADR 0030: a new search-only role; that grant is removed |
@@ -61,9 +61,10 @@ Documents only: no code changed in this part.
    - **Acknowledge:** section 5.3 gives it to a "NOC/device-admin role", and there is no NOC role.
 
    Owner questions 2 and 9.
-9. **Exports:** spec 7.4 lists an export lifecycle (creation, download, cancellation, expiry). The prompt's 2.7 is a
-   streamed export with no stored file. Proposal: streamed only; the audit records creation, completion, a client
-   disconnect and failure. No file is kept on the server, so there is nothing to expire.
+9. **Exports:** spec 7.4 lists an export lifecycle (creation, download, cancellation, expiry); the prompt's 2.7 is a
+   streamed export. **Owner, 4 Dec 2026:** export files expire after 7 days, and the record stays with the audit. So
+   an export is a stored file with a 7-day expiry (ADR 0030 item 8); creation, download, expiry and failure are
+   audited (ADR 0031).
 10. **CSV formula characters:** spec 7.4 lists `=`, `+`, `-` and `@`; the prompt adds tab and carriage return. The
     prompt's wider set is used.
 11. **Node.js on the dev machine:** the Linux side has no Node (only the Windows install under `/mnt/c`). Playwright
@@ -80,26 +81,124 @@ Documents only: no code changed in this part.
 
 | ADR | Subject | Waits for |
 |---|---|---|
-| [0029](adr/0029-ui-technology-and-design-system.md) | UI technology and design system: Go templates, HTMX, vendored assets, inline SVG charts, strict CSP | The owner's choice (default or React) before 2.8a |
+| [0029](adr/0029-ui-technology-and-design-system.md) | UI technology and design system: option A (Go templates, HTMX, uPlot) against option B (React, TypeScript), with measured sizes; strict CSP | **The owner decides after the mockups (2.0a3)** |
 | [0030](adr/0030-search-architecture.md) | `isp-search` ↔ `isp-api` boundary, read-only access, limits, never starving ingestion | Approval; numeric limits after 2.10d |
-| [0031](adr/0031-authentication-sessions-and-audit.md) | Argon2id, sessions, cookies, CSRF, lockout, bootstrap, MFA hook, hash-chained audit | Approval and owner questions 1 to 5 |
-| [0032](adr/0032-live-logs-and-alert-actions.md) | Live logs from one read-only reader; alert actions through `isp-monitor` with the acting user | Approval and owner questions 2 and 9 |
+| [0031](adr/0031-authentication-sessions-and-audit.md) | Argon2id, sessions, cookies, CSRF, lockout, bootstrap, MFA hook, hash-chained audit | Approval (owner's answers applied) |
+| [0032](adr/0032-live-logs-and-alert-actions.md) | Live logs from one read-only reader; alert actions through `isp-monitor` with the acting user | Approval (owner's answers applied) |
 
-## 5. Owner questions (one batch)
+## 5. Owner answers (4 Dec 2026)
 
-1. **Team size and concurrent users:** how many people will have accounts, and how many use it at the same time?
-2. **Roles:** is the prompt's role table right? Within it:
-   - **D-14:** who may see PPPoE usernames and full NAT mappings? Does the viewer see none, or masked values?
-   - **Raw lines:** may `device_admin` see raw log lines?
-3. **Case reference:** mandatory for every search? (Recommended: yes.) Free text, or a fixed format?
-4. **Idle timeout:** how many minutes? (The ADR's placeholder is 30; the absolute limit is 12 hours.)
-5. **Audit retention (D-04):** how long? (The planning value is 365 days.) The same for the export history?
-6. **TLS certificate:** self-signed on the pilot, as the prompt says. Where does the production certificate come from
-   (an internal CA, a public CA, or self-signed with a pinned fingerprint)?
-7. **Router timezone (D-05):** is Asia/Karachi (UTC+5) confirmed for every router, and are they NTP-synchronized?
-8. **UI language:** English only, or also Urdu later (which affects right-to-left layout)?
-9. **Alert actions:** which roles may acknowledge and silence alerts (proposal: `device_admin` and `platform_admin`)?
-   And does the `auditor` see the operations pages (monitoring spec 4.3) or not (prompt)?
-10. **Host checks:** add the missing `isp-monitor` host checks (section 3, gap 1) as a part before 2.9a?
-11. **Start condition 2:** does the 3 Dec acceptance of the `kafka-restart` stall satisfy it?
-12. **Pilot item number:** is the pilot machine D-18 (as in `docs/open-questions.md`) or a new D-35?
+| # | Question | Answer | Applied in |
+|---|---|---|---|
+| 1 | Accounts and concurrent users | **Open (owner only).** Designed for 10 accounts and 5 concurrent users until then; all limits are config values | ADR 0031 |
+| 2 | Roles, D-14 | Viewer sees **masked** PPPoE usernames and **no** NAT mappings; `device_admin` does **not** see raw log lines | ADR 0031, ADR 0032 |
+| 3 | Case reference | **Mandatory for every search and export:** free text with a minimum length (default 10 characters), plus an optional reference field | ADR 0031 |
+| 4 | Idle timeout | **30 minutes idle, 8 hours absolute** | ADR 0031 |
+| 5 | Audit retention (D-04) | **At least 365 days, never deleted automatically** until legal decides. **Export files expire after 7 days**; the export record stays with the audit | ADR 0031, ADR 0030 |
+| 6 | Production TLS certificate | **Open (owner only).** The pilot uses a self-signed certificate made by the deploy role | 2.10a |
+| 7 | Router timezone and NTP (D-05) | **Open (owner only).** Asia/Karachi stays the documented default (ADR 0009) | — |
+| 8 | UI language | **English first;** UTF-8 and logical CSS properties so Urdu right-to-left can be added later | ADR 0029, section 6 |
+| 9 | Alert actions, auditor | `device_admin` and `platform_admin` acknowledge and silence; the **auditor sees the operations pages read-only** | ADR 0031, ADR 0032 |
+| 10 | Missing host checks | **Yes:** the missing `isp-monitor` host checks and the heartbeat become their own part **2.9a0**, before 2.9a | Section 7 |
+| 11 | Start condition 2 | **Yes:** the `kafka-restart` stall is an accepted open item and does not block parts 2.0 to 2.9 | Section 1 |
+| 12 | Pilot item number | **D-18.** D-35 is the capacity measurement. The pilot is not named yet; needed only for 2.10 | Section 2 |
+
+## 6. UI design direction (owner, 4 Dec 2026)
+
+The UI must look like a professional log and security platform. **Wazuh and Graylog are references for layout ideas
+only:** no copied code, logos, icons, colours taken as branding, or names. Everything below is built by us. Fonts,
+icons and chart code are bundled in the repository and served from our own origin, so the CSP allows `'self'` only
+(ADR 0029).
+
+### 6.1 Shell (every page)
+
+- **Left sidebar, grouped navigation,** collapsible to icons. Groups and pages, each shown only to roles that may open
+  it (the server still checks every request):
+  - **Investigate:** CGNAT search, saved searches, exports.
+  - **Monitor:** overview, device status, alerts, live logs.
+  - **Administer:** devices, users and roles, quarantine, system.
+  - **Audit:** audit log, export history.
+- **Top bar:**
+  - **Global time-range picker:** relative ranges (15 min, 1 h, 24 h, 7 d, 30 d) and an absolute from and to.
+  - **Timezone display:** always visible, for example "UTC" or "Asia/Karachi (UTC+05:00)", switchable. The stored
+    value is UTC.
+  - **The alert bell** with a count; critical and warning are shown with icon, number and colour.
+  - **The user menu:** role, theme, password, logout.
+  - **The red critical banner** below the top bar while a critical alert is active.
+- **Filter pills** under the top bar: each pill is `field: value`, can be negated, edited or removed, and is part of
+  the page's state. A zoom or a histogram drag that changes the time window becomes a visible pill and changes the
+  time picker. It is never a silent change.
+
+### 6.2 Dashboards (Overview, Device Status, Alerts)
+
+- **KPI tiles:**
+  - each shows a value, its unit, the change against the previous period, a sparkline, and a status (icon, text and
+    colour);
+  - for example lines per second, Kafka lag, quarantine %, disk used, routers silent and active alerts.
+- **Time-series charts:** a hover crosshair with values, drag-to-zoom on the time axis (sets the global time range),
+  "reset zoom", and a legend that toggles series.
+- **Charts and tables:**
+  - **Donut and bar charts:** for shares, for example lines by router or quarantine by reason. Each donut has a legend
+    table, so no value is read from colour alone.
+  - **Top-N tables:** for example the noisiest routers or the most quarantined reasons. Clicking a row adds a filter
+    pill.
+- Every chart has a "show as table" view (accessibility) and states its time range and zone.
+
+### 6.3 CGNAT search page
+
+- **The lookup form:**
+  - **Fields:** public IP, port, protocol, time, tolerance (default ±60 s, maximum shown), **case reason
+    (mandatory)** and case reference (optional);
+  - **Advanced filters:** destination, PPPoE user, private IP:port, router.
+- **A histogram of matches over the search window,** above the results. Dragging on it narrows the window to an
+  explicit new range, shown as a pill and in the time picker; the original window stays one click away.
+- **The field sidebar (left of the results):**
+  - the fields of the result, with their top values and counts;
+  - clicking adds a filter pill or toggles a column;
+  - the counts say **"in these N rows"**, because they are computed over the rows returned, never presented as
+    totals of the whole data.
+- **The results table:**
+  - sticky header; monospaced IPs, ports and times; copy buttons; column visibility; stable widths;
+  - **expandable rows** showing the parsed fields as a table and the **raw line** in monospace with a copy button.
+    The raw line is only for roles allowed to see it;
+  - above the table, always: the exact window used, the tolerance, the zone, the segments and row groups read, and
+    the **cut-short banner** whenever the result is not complete.
+- **Saved searches:** a name and the criteria, stored server-side per user, never the results. **Recent searches:**
+  also server-side.
+
+### 6.4 Visual system
+
+- **Themes:** dark by default, light as an option, both from the same design tokens: colour, spacing, type scale,
+  radius and elevation. WCAG AA contrast in **both** themes, checked by axe.
+- **Status:** critical, high, warning, ok, muted and info. Each always has an **icon, text and colour**, never colour
+  alone.
+- **Density:** compact rows (32 px) by default for tables, with a comfortable (40 px) option.
+- **Typography:** Inter for the interface and JetBrains Mono for IPs, ports, timestamps and raw lines. Both are
+  bundled (OFL-1.1).
+- **Icons:** a bundled Lucide sprite (ISC), only the icons used.
+- **Layout:** logical CSS properties throughout, so `dir="rtl"` works later; UTF-8 everywhere. Calm, dense and
+  readable for a long working day; no layout shift.
+- **States:** every list has loading (skeleton), empty (with a hint) and error (what failed, what to do) states.
+- **Accessibility:** keyboard reachable everywhere with a visible focus ring; `prefers-reduced-motion` is respected.
+
+### 6.5 Mockups (part 2.0a3)
+
+- **Pages:** four static HTML pages with **fictional data only**: CGNAT search with results, Device Status, Alerts,
+  and the Platform Overview dashboard.
+  - **Addresses:** RFC 5737 and 198.18.0.0/15.
+  - **Names:** invented router names and invented PPPoE names.
+- **Location:** `web/mockups/`. They use the bundled uPlot, fonts and icons, under the same strict CSP, as option A
+  would build them.
+- **Screenshots:** at 1366×768, 1920×1080 and a tablet width (820×1180), taken with headless Chrome. It is already
+  installed on the dev machine, so nothing is installed. The screenshots are kept outside the repository and shown to
+  the owner.
+- **Leak scan:** before any commit.
+
+## 7. Parts after this gate
+
+| Part | Scope |
+|---|---|
+| 2.0a2 | The owner's answers, this design section, ADR 0029's comparison with measured sizes, ADRs 0030 to 0032 updated (this part) |
+| **2.0a3** | The four mockups and their screenshots. **2.0b does not start until the owner has seen them** |
+| 2.0b | UI test harness (after the owner decides ADR 0029) |
+| **2.9a0** | The missing `isp-monitor` host checks (section 3, gap 1) and the heartbeat, each with a unit test on fake data. Before 2.9a |

@@ -1,6 +1,7 @@
 # ADR 0031: Authentication, sessions and audit
 
-- **Status:** Proposed (Phase 2 part 2.0a; waits for the owner's approval and the answers listed at the end)
+- **Status:** Proposed (Phase 2 part 2.0a; owner's answers of 4 Dec 2026 applied in 2.0a2; waits for the owner's
+  approval)
 - **Date:** 2026-12-04
 - **Decided by:** not yet. The spec requires Argon2id, Secure, HttpOnly and SameSite cookies, rotation, idle and
   absolute expiry, CSRF protection, login rate limits, and audit protected from users (spec 10.2 to 10.4)
@@ -56,9 +57,10 @@ role change, alert action and live-log session.
      yield live sessions.
    - **Each row** holds the user, created, last seen, idle expiry, absolute expiry, a CSRF secret and the client
      address.
-   - **Timeouts:** idle by default 30 minutes (owner question). Absolute by default 12 hours, which covers one
-     working day.
+   - **Timeouts:** idle 30 minutes, absolute 8 hours (owner, 4 Dec 2026). Both are config values.
    - **Limits:** at most 3 sessions per user and a global cap (config). The oldest session of the user ends first.
+     Sized for **10 accounts and 5 concurrent users**, because the owner has not given the number; every limit is a
+     config value.
 8. **Cookie:** `__Host-isp_session`, with `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/` and no `Domain`.
    - **New id:** at login, at a password change and on a privilege change.
    - **Ended sessions:** a role change or a disable ends all of that user's sessions.
@@ -91,6 +93,18 @@ role change, alert action and live-log session.
     One login role `isp_api` is a member of both. A separate `audit_reader` group role (`SELECT` on audit) serves the
     auditor pages; who may see audit content is enforced by `isp-api` and tested in the matrix.
 
+### What each role sees (owner, 4 Dec 2026)
+
+- **`viewer`:**
+  - no subscriber search, no export and no live logs;
+  - wherever a PPPoE username appears on a page it can open, it is **masked** (first and last character, the rest
+    replaced). The masking is done on the server; the full value never reaches the browser;
+  - **no NAT mappings** (private to public address and port) at all.
+- **`device_admin`:** never sees raw log lines.
+- **Acknowledge and silence alerts:** `device_admin` and `platform_admin`.
+- **`auditor`:** the audit log, the export history, and the operations pages **read-only** (no acknowledge, no
+  silence, no edits).
+
 ### Audit
 
 12. **One audit table, `isp_audit.events`.** It replaces the search-only `search_audit` from migration 1, which was
@@ -99,10 +113,13 @@ role change, alert action and live-log session.
       - `seq` (identity) and `occurred_at` (UTC);
       - the actor's user id and username (the attempted name for a failed login, clipped);
       - `action` (a fixed list): `login`, `login_failed`, `logout`, `session_expired`, `password_changed`, `search`,
-        `export`, `user_changed`, `role_changed`, `device_changed`, `alert_acknowledged`, `alert_silenced`,
+        `search_refused`, `export`, `export_downloaded`, `export_expired`, `user_changed`, `role_changed`, `device_changed`, `alert_acknowledged`, `alert_silenced`,
         `live_started`, `live_stopped`, `csrf_failed`, `bootstrap`, `audit_verified`;
       - `tenant_id`, `request_id` and `export_id`;
-      - the case reference or reason;
+      - `case_reason` (mandatory free text for every search and export, at least 10 characters by default, a
+        config value) and `case_reference` (optional, for example a ticket or court-order number; owner,
+        4 Dec 2026). A search or export without a valid reason is refused before it reaches `isp-search`, and the
+        refusal is audited;
       - `criteria` (jsonb: the query values) and `outcome`;
       - `result_count` and `client_addr`;
       - `prev_hash` and `hash`.
@@ -118,9 +135,13 @@ role change, alert action and live-log session.
       being cut off by a database superuser.
       - **Mitigation:** the chain head (seq and hash) is written to the journal every hour and into the backup
         report, so a cut is visible against those copies.
-    - **Retention:** none is applied until the owner sets it (D-04, planning value 365 days).
-      - **Later removal:** a maintenance command, with its own role, deletes whole old months. It first writes a
-        checkpoint row holding the last removed `seq` and hash, so the remaining chain still verifies.
+    - **Retention (owner, 4 Dec 2026):** at least 365 days, and **nothing is deleted automatically** until legal
+      decides (D-04). No removal job is built in Phase 2.
+      - **If removal is approved later:** a maintenance command, with its own role, would delete whole old months.
+        It would first write a checkpoint row holding the last removed `seq` and hash, so the remaining chain still
+        verifies.
+    - **Export records** stay in the audit with the same retention, even after the export file expires (7 days,
+      ADR 0030).
     - **Sensitive content:** query values are sensitive (spec 10.4). Only `auditor` reads them through the UI, and
       they are never written to the journal.
 13. **Backups:** users, roles, credentials, sessions configuration and audit are in the backup plan (D-23), and a
@@ -144,8 +165,15 @@ role change, alert action and live-log session.
   measured in 2.10d.
 - Lost-admin recovery needs root on the server, by design.
 
-## Owner answers this ADR waits for
+## Owner answers applied (4 Dec 2026)
 
-Idle-timeout minutes; audit retention (D-04); whether a case reference is mandatory for every search; the role list
-and D-14 (who sees PPPoE usernames and full NAT mappings); the number of users. See `docs/phase2-design-gate.md`
-section 5.
+- **Sessions:** idle timeout 30 minutes, absolute limit 8 hours.
+- **Case reason:** mandatory free text for every search and export, with an optional reference field.
+- **Audit:** kept at least 365 days and never deleted automatically.
+- **Viewer:** masked PPPoE usernames and no NAT mappings.
+- **`device_admin`:** no raw lines.
+- **Acknowledge and silence:** `device_admin` and `platform_admin`.
+- **Auditor:** sees the operations pages read-only.
+
+**Still open:** the number of users (designed for 10 accounts and 5 concurrent users until the owner gives it).
+See `docs/phase2-design-gate.md` section 5.

@@ -10,6 +10,14 @@ owner accepted the stall on 3 Dec, and is asked whether that suffices. **Next:**
 the ADRs, then 2.0b (UI test harness; a Linux Node install needs the owner's approval). Phase 2 runs one part at a
 time and stops for "go" after each.
 
+**2.0a2 (4 Dec 2026, after the owner's review):** the owner accepted the CI failure analysis, answered 9 of the 12
+questions (open: number of users, production TLS certificate, D-05) and asked for a Wazuh- and Graylog-style UI
+(layout ideas only). Done: answers in `docs/phase2-design-gate.md` section 5 and in ADRs 0030 to 0032 (exports are
+files that expire after 7 days; absolute session 8 h; mandatory case reason); the design direction in section 6;
+ADR 0029 rewritten as option A (Go templates, HTMX, uPlot 1.6.32) against option B (React 19, TypeScript) with sizes
+measured from the npm packages. **Next: 2.0a3, the four mockups and screenshots** (headless Chrome on the Windows
+side, no install). 2.0b waits until the owner has seen them and decided ADR 0029.
+
 **CI failure on 378bb04 (2.0a, documents only), 4 Dec 2026:** the gate job `pipeline end to end` failed in
 `range`. **Not a pipeline defect: a harness race.** The scenario's injected-defect check runs `reconcile-range
 --require-reconciled`, which prints its JSON report on stdout and then, as designed, an error line on stderr (exit 4).

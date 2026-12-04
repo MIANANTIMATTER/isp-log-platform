@@ -93,7 +93,9 @@ Web UI monitoring from the owner requirement above: Alerts page, bell, banner, a
 `alert_events` history, Device Status, Live Logs and operations pages in our own UI (no Grafana).
 
 **The parts, their order and the working rules are in [`docs/spec/PHASE2_PROMPT.md`](spec/PHASE2_PROMPT.md).** The
-design gate (2.0a) is recorded in [`docs/phase2-design-gate.md`](phase2-design-gate.md).
+design gate (2.0a, 2.0a2) is recorded in [`docs/phase2-design-gate.md`](phase2-design-gate.md), with the owner's
+answers of 4 Dec 2026, the UI design direction (section 6) and two added parts: **2.0a3** (four UI mockups with
+screenshots, before 2.0b) and **2.9a0** (the missing `isp-monitor` host checks and the heartbeat, before 2.9a).
 
 **Search must exclude rows flagged `ADMISSION_WOULD_QUARANTINE` and prove it with a test (ADR 0018).**
 

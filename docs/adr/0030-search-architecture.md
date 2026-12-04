@@ -26,7 +26,7 @@ the pipeline (ADR 0014), so it must never take the resources that ingestion need
 2. **The boundary is HTTP/1.1 with JSON over a Unix socket.**
    - **Socket:** `/run/isp-search/search.sock`, mode 0660, group `isp-search-clients`. Only `isp-api`'s account is in
      that group. `isp-search` also checks the caller's uid from the kernel (`SO_PEERCRED`) against a configured list.
-   - **Endpoints:** `POST /v1/lookup`, `POST /v1/export` (streamed NDJSON, turned into CSV by `isp-api`), `GET /v1/live`
+   - **Endpoints:** `POST /v1/lookup`, `POST /v1/export` (streamed NDJSON, written to a CSV file by `isp-api`), `GET /v1/live`
      (ADR 0032), `/health`, `/ready`. All are versioned. Debugging is `curl --unix-socket`.
    - **Every request carries a request id**, the tenant ids `isp-api` authorized, the criteria, and limits that may
      only be smaller than `isp-search`'s own caps.
@@ -92,7 +92,17 @@ the pipeline (ADR 0014), so it must never take the resources that ingestion need
 7. **Never silently widen or hide.** The window is exactly the requested time ± the stated tolerance. A cut-short or
    failed search is never shown as complete. `isp-search` being down gives a clear 503 through `isp-api`, never "no
    results".
-8. **Sessions and port blocks** follow the schema (ADR 0016).
+8. **Export files expire after 7 days (owner, 4 Dec 2026).** An export is a job, as in spec 7.4.
+   - **Writing:** `isp-api` streams the rows from `isp-search` and writes the CSV file, with formula-injection
+     protection, into its own directory (`/var/lib/isp-api/exports`, mode 0700, owned by `isp-api`).
+   - **Limits:** row and size caps per export, and a cap on the directory's total size; all are config values with a
+     metric. A full directory refuses new exports with a clear message.
+   - **Download:** only by the user who made the export, with `Cache-Control: no-store`. Every download is audited.
+   - **Expiry:** files are deleted 7 days after creation by `isp-api`'s own timer. The deletion is audited, and the
+     export record stays in the audit (ADR 0031).
+   - **Backups and disk:** export files are not backed up; they can be made again from the same query. Their
+     directory is on the server's disk budget (D-18).
+9. **Sessions and port blocks** follow the schema (ADR 0016).
    - **A port-block row** matches when the port is inside its block and the time is inside its allocation.
    - **A session row** matches inside its start and end.
    - **No producer yet:** the MikroTik parser emits per-connection records only, so these are tested with fixtures
