@@ -51,7 +51,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
+.PHONY: help venv check test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -61,8 +61,12 @@ venv: ## Create .venv with hash-pinned helper dependencies
 	@$(VENV)/bin/pip install --quiet --disable-pip-version-check --require-hashes -r scripts/requirements.txt
 	@echo "==> venv ready ($$($(VENV)/bin/python --version))"
 
-check: fmt-check lint buf-breaking test validate-configs check-fixtures deny ## CI gate: everything below
+check: fmt-check lint buf-breaking test test-scripts validate-configs check-fixtures deny ## CI gate: everything below
 	@echo "==> make check: OK"
+
+test-scripts: ## Unit tests of the deployment's own scripts (no Docker, no network)
+	@echo "==> deploy script tests"
+	@python3 -I scripts/test_connect_watch.py
 
 fmt: ## Format all code in place (Rust, Protobuf)
 	@if $(rust_members); then echo "==> cargo fmt"; cargo fmt --all; else echo "==> cargo fmt: skipped (no workspace members yet)"; fi

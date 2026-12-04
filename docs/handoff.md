@@ -9,7 +9,14 @@ for going back across a migration; two pilot items are in `docs/acceptance/phase
 full suite 16 of 17 (the connect case failed on a false rollback by the test's own watchdog check, which summed
 files modified in a moving 3-minute window); after the fix, the three cases 1.12d can affect passed 3 of 3 (healthy
 host 505 s, connect with disconnect 342 s, version rollback 743 s). The 12 negative cases passed in that full suite
-and 1.12d did not change their paths. **1.12d ran well over its 40-minute limit.**
+and 1.12d did not change their paths. **1.12d ran well over its 40-minute limit.** The overrun came from the two
+features added inside the part (disconnect, then the version rollback the owner decided), **the false-rollback
+bug in the watchdog's growth check, found only by the full suite**, and **58 minutes in which the deploy suite
+printed nothing**, because it reported only at the end (it now prints each case as it finishes).
+**1.12d follow-up (4 Dec 2026, owner):** the watchdog's decisions moved to `connect_watch.py` with unit tests in
+`make check` (growth: a file ageing out or removed never counts as the archive stopping); a 30 s baseline before the
+restart, so a quiet archive is no reason to roll back; the main queue fails only when it keeps growing. The Stage 6
+container case is rerun after the full-size suite, so as not to load the machine under it.
 **Next: 1.12e,** the acceptance table and the one full-size suite, then the Phase 1 closing report. The remaining
 parts run without waiting for "go" (owner, 3 Dec 2026; `CLAUDE.md`).
 

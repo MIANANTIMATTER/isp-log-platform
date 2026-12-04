@@ -78,9 +78,11 @@ isp_smoke_monitor_port: 9620
 # Stage 6 (deploy.sh --connect-logs and a typed CONNECT only).
 isp_connect_logs: false
 isp_connect_watch_seconds: 120
+# Before the restart: the archive counts as written regularly if it grew in every 10-second interval.
+isp_connect_baseline_seconds: 30
 # Lines from real routers must reach the platform during the watchdog (no unknown senders, no self-test).
 isp_connect_require_router_lines: true
-# rsyslog's main queue may grow by at most this many lines during the watchdog.
+# rsyslog's main queue fails the watchdog only if it grew at every sample and by more than this many lines.
 isp_connect_main_queue_growth: 10000
 isp_rsyslog_share: /opt/isp-log-platform/share/rsyslog
 isp_forward_spool: /var/lib/rsyslog/isp-forward

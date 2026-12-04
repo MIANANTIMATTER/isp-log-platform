@@ -28,8 +28,10 @@ deploy/deploy.sh --target pilot --version X.Y.Z --connect-logs     # asks you to
 ```
 
 It checks that `isp-forward` is ready and that the forward's queue fits its own filesystem, installs rsyslog's
-forward, validates it with `rsyslogd -N1`, **restarts rsyslog**, and watches for 120 s: the archive is still
-written and grows, rsyslog runs and its main queue does not grow, and lines from real routers reach the platform.
+forward, validates it with `rsyslogd -N1`, watches the archive for 30 s, **restarts rsyslog**, and watches for
+120 s: the archive is still written and grows, rsyslog runs and its main queue does not keep growing, and lines
+from real routers reach the platform. If the archive was quiet before the restart (no line in some 10 s), its
+writing and the line counters are not checked, and the report says so.
 **Any failed check rolls the forward back at once** (rsyslog restarted again without it) and reports it. Each
 restart can lose UDP lines before rsyslog sees them (ADR 0020); run it when traffic is lowest.
 

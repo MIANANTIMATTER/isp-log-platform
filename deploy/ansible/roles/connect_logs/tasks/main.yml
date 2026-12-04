@@ -111,15 +111,24 @@
           ansible.builtin.fail:
             msg: "rsyslogd -N1 rejected the configuration; it was taken out again and rsyslog was not restarted"
 
+    # How the archive was written before the restart decides which checks the watchdog may apply: an archive that
+    # was already quiet is no reason to roll back (owner, 4 Dec 2026).
+    - name: "Baseline: is the archive written regularly before the restart? ({{ isp_connect_baseline_seconds }} s)"
+      ansible.builtin.command: >-
+        python3 -I {{ role_path }}/files/connect_watch.py baseline {{ isp_archive_root }} {{ isp_connect_baseline_seconds }}
+      register: isp_connect_baseline
+      changed_when: false
+
     - name: Restart rsyslog with the forward
       ansible.builtin.command: systemctl restart rsyslog
       changed_when: true
 
     - name: "Watchdog: {{ isp_connect_watch_seconds }} s"
       ansible.builtin.command: >-
-        bash {{ role_path }}/files/connect-watch.sh {{ isp_connect_watch_seconds }} {{ isp_archive_root }}
+        python3 -I {{ role_path }}/files/connect_watch.py watch {{ isp_connect_watch_seconds }} {{ isp_archive_root }}
         {{ isp_forward_stats }} {{ isp_connect_forward_port }} {{ isp_connect_worker_port }}
         {{ isp_connect_require_router_lines | bool | lower }} {{ isp_connect_main_queue_growth }}
+        {{ (isp_connect_baseline.stdout | from_json).regular | bool | lower }}
       register: isp_connect_watch
       changed_when: false
       failed_when: false
@@ -169,6 +178,7 @@
         dest: "{{ isp_report_dir }}/connect-{{ isp_connect_time }}.txt"
         content: |
           Connect the NAT logs: CONNECTED at {{ isp_connect_time }}
+          Baseline before the restart: {{ isp_connect_baseline.stdout }}
           Watchdog ({{ isp_connect_watch_seconds }} s): {{ isp_connect_watch.stdout_lines | join('; ') }}
           Router lines checked: {{ isp_connect_require_router_lines | bool }}
         owner: root

@@ -250,10 +250,15 @@ containers; the restart gap is measured on the pilot. Version rollback: owner's 
 1. **`deploy.sh --connect-logs`** asks for a typed `CONNECT`, else nothing changes. Role `connect_logs` checks
    `isp-forward`'s `/ready`, runs `preflight-forward.sh` (and `pre-restart-check.sh` when a forward is already
    there), keeps what it replaces, installs the forward and its logrotate file, refuses a configuration that
-   `rsyslogd -N1` rejects before any restart, restarts rsyslog and runs a watchdog (`connect-watch.sh`, 120 s): the
-   archive is written and grows, rsyslog runs, its main queue grows by at most 10,000 lines, the forward's line
-   counter rises, and lines from real routers rise. **Any failure rolls the forward back at once** and the report
-   says so. An unchanged forward is not touched again.
+   `rsyslogd -N1` rejects before any restart, restarts rsyslog and runs a watchdog (`connect_watch.py`, 120 s): the
+   archive is written and grows, rsyslog runs, its main queue does not keep growing, the forward's line counter
+   rises, and lines from real routers rise. **Any failure rolls the forward back at once** and the report says so.
+   An unchanged forward is not touched again.
+   **Against false rollbacks (owner, 4 Dec 2026; `connect_watch.py`, unit-tested in `make check`):** a 30 s
+   baseline before the restart records whether the archive was written regularly (it grew in every 10 s
+   interval); "not written for 30 s", "did not grow" and the line counters apply only if it was. Growth is the
+   bytes added to each file during the watch, so a file ageing out or removed by retention never looks like the
+   archive stopping. The main queue fails only if it grew at every sample and by more than 10,000 lines.
 2. **`rollback.sh --disconnect-logs`** asks for a typed `DISCONNECT`, waits for `pre-restart-check.sh` unless
    `--force`, removes the forward only and confirms the archive is written again.
 3. **`rollback.sh --to X --bundle DIR`** deploys release X from its own bundle with downgrades allowed: a new backup
