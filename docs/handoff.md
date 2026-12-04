@@ -1,4 +1,16 @@
-# Handoff: Phase 1, Step 1.12 in progress
+# Handoff: Phase 2, part 2.0a done (design gate); Phase 1 closed
+
+**Phase 2 state on 2026-12-04.** Phase 1 closed with CI green on 4b531fb; owner "go" for Phase 2. Part **2.0a**
+(documents only) is done: the prompt is in `docs/spec/PHASE2_PROMPT.md`; the gaps, conflicts and the owner's questions
+are in **`docs/phase2-design-gate.md`**; ADRs 0029 (UI), 0030 (search), 0031 (authentication, sessions, audit) and
+0032 (live logs, alert actions) are **Proposed**. The prompt's ADR numbers 0028 to 0031 moved to 0029 to 0032 and its
+"migrations 12 and later" to 13 and later, because ADR 0028 and migration 12 exist. Stale Prometheus, Alertmanager and
+Grafana references were corrected. **Start condition 2** (the `kafka-restart` stall closed) is not met as written; the
+owner accepted the stall on 3 Dec, and is asked whether that suffices. **Next:** the owner's answers and approval of
+the ADRs, then 2.0b (UI test harness; a Linux Node install needs the owner's approval). Phase 2 runs one part at a
+time and stops for "go" after each.
+
+## Phase 1 (closed)
 
 **State on 2026-12-04.** Pushed and CI green up to 3177ec8 (1.12c3b). **1.12d is done** (commit after ebef20c):
 Stage 6 (`deploy.sh --connect-logs`: typed CONNECT, 120 s watchdog, automatic rollback), `rollback.sh

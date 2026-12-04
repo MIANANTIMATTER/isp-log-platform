@@ -5,7 +5,13 @@
 
 # ISP Log Platform: Complete Architecture & Phase-wise Plan
 
-**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 in progress (Steps 1.0–1.7 done)
+**Version:** 1.0 (consolidated) · **Date:** 21 Nov 2026 · **Status:** Phase 1 closed (4 Dec 2026). Phase 2 follows `docs/spec/PHASE2_PROMPT.md`
+
+> **Repository note (4 Dec 2026, Phase 2 part 2.0a).** Monitoring is `isp-monitor` and our own web UI: no
+> Prometheus, Alertmanager, Grafana or exporters (owner, 25 Nov and 2 Dec 2026; ADR 0022). The references below were
+> corrected. The Phase 1 step table below is the plan as written on 21 Nov; the results are in `docs/phase-plan.md`
+> and `docs/acceptance/phase1-closing-report.md`. For Phase 2 the parts in `docs/spec/PHASE2_PROMPT.md` replace the
+> Phase 2 step list in this document.
 
 This document brings together everything decided so far: the original spec, your real log samples, the single-server decision, the admission (authentication) rules, and the progress reports from your coding agent. Read it from top to bottom once. After that, use it as a reference.
 
@@ -64,7 +70,7 @@ It is used for lawful requests, abuse complaints and investigations. Because of 
 | Catalog / metadata | **PostgreSQL 18.7** (never stores log events) |
 | Search engine | **DataFusion / Arrow** (Rust) |
 | API / UI | **Go** API + web UI behind nginx (HTTPS) |
-| Monitoring | Prometheus + Alertmanager with email alerts (Step 1.10); Web UI alerts, Device Status, Live Logs and Grafana (Phase 2) |
+| Monitoring | `isp-monitor` with email alerts (Step 1.10, ADR 0022); Web UI alerts, Device Status, Live Logs and operations pages in our own UI (Phase 2) |
 | Alert channels | **Email + Web UI** (D-25) |
 | Install method | **Ansible + systemd**, RPM packages built by CI |
 | Dev machine | Windows + **WSL Ubuntu** + VS Code + Docker Desktop |
@@ -124,7 +130,7 @@ It is used for lawful requests, abuse complaints and investigations. Because of 
  │        v                                                                      │
  │  NGINX HTTPS :443  ◄── investigators (management network / VPN only)          │
  │                                                                               │
- │  PROMETHEUS + GRAFANA + ALERTS  (counters, lag, disk, errors)                 │
+ │  ISP-MONITOR + OWN WEB UI + EMAIL ALERTS  (counters, lag, disk, errors)       │
  └───────────────────────────────────────────────────────────────────────────────┘
                  |
                  v
@@ -194,7 +200,7 @@ NAT (10.4.15.112:63219->203.0.113.88:63219)->198.51.100.4:443, len 52
 | **Go API** | Go | Login, roles, search, export, device admin, health, audit | `services/api-go` (Phase 2) |
 | **Web UI** | HTMX or React (ADR 0013) | Search form, results, export, device health, audit view | `web/` (Phase 2) |
 | **nginx** | nginx | HTTPS, security headers, only reachable from the management network | Phase 2 |
-| **Monitoring** | Prometheus, Grafana, Alertmanager | Metrics, dashboards, alerts | Phase 1 → 3 |
+| **Monitoring** | `isp-monitor` (our own Rust service) + our own web UI | Metrics history, alerts, email, operations pages | Phase 1 → 3 |
 | **Deploy** | Ansible + systemd + RPM | Repeatable install, upgrade, rollback | `deploy/`, `packaging/` |
 
 **Kafka topics**
@@ -362,7 +368,7 @@ Identical lines are **separate events**. Nothing is ever deduplicated by content
 | **Notifications** ✅ decided | **Email** (from Step 1.10) + **Web UI alerts**: bell icon, red banner, Alerts page with active/history, acknowledge, mute (Phase 2). A dead-man's switch proves monitoring itself works | 1.10 / 2 |
 | **Device Status page** | 🟢🟡🔴 per router, last seen, lines/sec, quarantine % | 2 |
 | **Live Logs page** | Real-time stream with filters (router, IP, pppoe, NAT IP…), pause, raw/parsed view. Rate-limited, role-restricted, audited, never slows ingestion | 2 |
-| **Grafana dashboards** | Platform, devices, server, rsyslog/Kafka, alert history | 2 |
+| **Operations pages (own UI)** | Platform, devices, server, rsyslog/Kafka, alert history; our own charts, no external dashboard product | 2 |
 
 ---
 
@@ -389,8 +395,7 @@ Identical lines are **separate events**. Nothing is ever deduplicated by content
 | PostgreSQL | 5432 | 127.0.0.1 |
 | Go API | 8080 | 127.0.0.1 (behind nginx) |
 | nginx | 443 | management network |
-| Prometheus / Alertmanager / Grafana | 9090 / 9093 / 3000 | 127.0.0.1 (via nginx) |
-| node_exporter / other exporters | 9100+ | 127.0.0.1 |
+| `isp-monitor` | loopback HTTP + Unix socket | 127.0.0.1 only (reached through `isp-api`) |
 
 ### 12.3 Priority when the server is busy
 
@@ -453,7 +458,7 @@ Step 0 ──► Phase 0 ──► Phase 1 ────────────�
 | 1.7 | Kafka topics, envelope, single-node durability | 3 topics, acks=all, idempotent | ✅ |
 | 1.8 | Vector config + rsyslog forward + L1/L2 allowlist generation + per-source counters and last-seen + rsyslog `impstats` | Tested locally, **not** applied to production | ⬜ |
 | 1.9 | Ingest worker (live pipeline) | Kafka → parse → Parquet, offsets after durable write | ⬜ |
-| 1.10 | Metrics, health, reconciliation report, **Prometheus + Alertmanager, router-silence / pipeline / disk / service alerts, email notifications** (rules tested with `promtool`, email with Mailpit) | Proof: in = parsed + quarantined = rows. Alerts tested | ⬜ |
+| 1.10 | Metrics, health, reconciliation report, **`isp-monitor`: router-silence / pipeline / disk / service alerts, email notifications** (rules unit-tested on fake data, email with a local mail catcher; ADR 0022) | Proof: in = parsed + quarantined = rows. Alerts tested | ⬜ |
 | 1.11 | End-to-end + crash tests | Kill/restart everything, nothing lost | ⬜ |
 | 1.12 | **Rocky 9 pilot**: systemd, SELinux, firewalld, Ansible, **node/SMART/RAID/postgres exporters, dead-man's switch** | Runs on a test VM. Phase 1 acceptance table | ⬜ |
 
@@ -492,7 +497,7 @@ metrics on /metrics          — NO search, NO UI yet —
 | 2.6 | **Web UI**: login, CGNAT lookup form, advanced filters (pppoe, private IP, router, destination…), pagination |
 | 2.7 | Bounded, streamed **CSV export** with formula-injection protection |
 | 2.8 | nginx HTTPS, security headers, management-network-only access |
-| 2.9 | Grafana dashboards + **Alerts page (bell, banner, active/history from `alert_events`, acknowledge, mute)** + **Device Status page + Live Logs page** (rate-limited, audited) + mute/threshold editing in UI |
+| 2.9 | Operations pages in our own UI + **Alerts page (bell, banner, active/history from `alert_events`, acknowledge, mute)** + **Device Status page + Live Logs page** (rate-limited, audited) + mute/threshold editing in UI |
 | 2.10 | Search tests: exact lookup, time tolerance, IPv4/IPv6, TCP/UDP, repeats, late arrivals. Performance on real hardware → agree on the numeric SLA |
 
 **Architecture at the end of Phase 2:** the full pipeline **+ search + API + UI + export**, on the pilot VM. This is the **first version your team can actually use**.

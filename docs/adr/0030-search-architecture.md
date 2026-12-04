@@ -1,0 +1,109 @@
+# ADR 0030: Search architecture: `isp-search`, its boundary with `isp-api`, and its limits
+
+- **Status:** Proposed (Phase 2 part 2.0a; waits for the owner's approval)
+- **Date:** 2026-12-04
+- **Decided by:** not yet. Settled by the owner already: one Rocky Linux 9 server, `isp-search` in Rust is the only
+  reader of Parquet, `isp-api` in Go is the only thing the browser reaches, read-only access, search never starves
+  ingestion (`docs/spec/PHASE2_PROMPT.md`)
+- **Related:** ADR 0006 (catalog), ADR 0012 (lookup index, still open until 2.2a), ADR 0016 (sessions and port
+  blocks), ADR 0018 (admission flag), ADR 0025 (resource priority), ADR 0028 (self-test tenant)
+- **Changes (when built):** a new crate `search-core` (2.1), a new service `isp-search` (2.3), a migration for a
+  search-only database role (2.4a), systemd unit and RPM (2.3b, 2.10a)
+
+## Context
+
+The primary query is a public IP, a public port, a protocol and a time, with an explicit tolerance (spec 7.1). The
+data is Parquet segments, format v2, sorted by `public_ip`, `public_port`, `protocol`, `event_time_utc`
+(`docs/schema/segment-v1.md`), listed in the PostgreSQL catalog. Search runs on the same server as rsyslog, Kafka and
+the pipeline (ADR 0014), so it must never take the resources that ingestion needs.
+
+## Decision
+
+1. **Two processes, two validation layers.** `isp-api` authenticates, authorizes, resolves the user's tenants,
+   validates, rate-limits and writes the audit row. It then asks `isp-search`, which validates the request again,
+   prunes with the catalog, reads Parquet and answers. `isp-api` never opens Parquet; `isp-search` never sees a
+   session, a password or the browser.
+2. **The boundary is HTTP/1.1 with JSON over a Unix socket.**
+   - **Socket:** `/run/isp-search/search.sock`, mode 0660, group `isp-search-clients`. Only `isp-api`'s account is in
+     that group. `isp-search` also checks the caller's uid from the kernel (`SO_PEERCRED`) against a configured list.
+   - **Endpoints:** `POST /v1/lookup`, `POST /v1/export` (streamed NDJSON, turned into CSV by `isp-api`), `GET /v1/live`
+     (ADR 0032), `/health`, `/ready`. All are versioned. Debugging is `curl --unix-socket`.
+   - **Every request carries a request id**, the tenant ids `isp-api` authorized, the criteria, and limits that may
+     only be smaller than `isp-search`'s own caps.
+   - **Every answer states:**
+     - the exact time window used (from and to, UTC) and the tolerance;
+     - segments considered and read, row groups read, and bytes scanned;
+     - `complete: true|false` with the reasons when false: `timeout`, `row_cap`, `memory_limit`,
+       `segment_unavailable`;
+     - `index_fallback` when the lookup index was missing or failed its checksum (slower, still correct, not a
+       cut-short);
+     - the catalog snapshot time.
+   - **A busy answer:** when every search slot is taken, a request waits at most a configured time and then gets
+     `busy` with a retry hint, never an empty result.
+   - **Options considered for the boundary:** gRPC needs code generation in both languages and HTTP/2; cgo linking of
+     a Rust library into Go puts a crash in search into the API process. Both were rejected.
+3. **Pagination is by an opaque cursor.**
+   - **What it holds:** a hash of the criteria, the catalog snapshot time, and the position (segment, row group, row).
+   - **Signing:** an HMAC with a key from a root-owned secret file.
+   - **Reuse:** a cursor used with other criteria, or after its segment was superseded, is refused with a clear
+     error.
+   - **Stability:** segments published after the snapshot are not mixed into later pages; the response says data
+     newer than the snapshot may exist.
+4. **What search may return.**
+   - **Segments:** only from `isp_catalog.searchable_segments` (published only). That excludes quarantined,
+     superseded and uncatalogued files.
+   - **Admission flag:** rows carrying `VALIDATION_FLAG_ADMISSION_WOULD_QUARANTINE` are excluded (ADR 0018, phase plan),
+     proved by a test in 2.3c.
+   - **Self-test tenant:** tenant `_selftest` (ADR 0028) is never returned to people. Only the deploy smoke test's
+     one-time account may search it (2.10b).
+   - **Paths:** Parquet paths come only from the catalog's relative path under the configured data root, checked
+     against `..`, absolute paths and symlinks leaving the root.
+   - **Integrity:** every file's size and footer are checked against the catalog before reading. The full SHA-256 is
+     checked by the verify and rebuild commands, not by every query. The cost of checking per query is measured in
+     2.2a and reported, so the owner can choose.
+5. **Read-only by design.**
+   - **Service account:** its own, `isp-search`, non-root.
+   - **Data:** a read-only bind of the data directory (`ReadOnlyPaths=`). The rest is `ProtectSystem=strict`.
+   - **Database:** a new group role with `SELECT` on the searchable views only (migration 13 or later). The existing
+     `catalog_reader` also holds `INSERT` on the old `search_audit` table; that grant is removed in the same
+     migration, because audit moves to `isp-api` (ADR 0031).
+   - **Network:** no network listener except `/metrics` on a loopback port, as the pipeline services do, read by
+     `isp-monitor`.
+6. **Search can never starve ingestion.**
+   - **systemd:**
+     - `CPUWeight=20` and `IOWeight=20`, against the pipeline's 50 and rsyslog's 100 (ADR 0025);
+     - `Nice=10`;
+     - `CPUQuota` and `MemoryMax`, with `MemoryHigh` at 85% of `MemoryMax`. Both are placeholders until D-18 and are
+       measured in 2.10d.
+   - **DataFusion:** a fixed-size memory pool below `MemoryMax`. Disk spilling is off, so a query that needs more
+     stops with `memory_limit` instead of filling the disk. `target_partitions` is capped.
+   - **Limits, all config values with a documented default and a metric when hit:**
+     - concurrent searches (default 4);
+     - queue wait (default 2 s);
+     - query timeout (default 30 s, hard maximum 120 s);
+     - rows per page (default 500);
+     - rows per search (default 100,000);
+     - window length (default 31 days);
+     - tolerance (default ±60 s, hard maximum ±3,600 s);
+     - export rows (default 1,000,000).
+
+     The defaults are proposals, to be set with the owner after 2.10d.
+   - **The proof** is a measurement in 2.10d: ingestion's rate and lag with and without concurrent searches.
+7. **Never silently widen or hide.** The window is exactly the requested time ± the stated tolerance. A cut-short or
+   failed search is never shown as complete. `isp-search` being down gives a clear 503 through `isp-api`, never "no
+   results".
+8. **Sessions and port blocks** follow the schema (ADR 0016).
+   - **A port-block row** matches when the port is inside its block and the time is inside its allocation.
+   - **A session row** matches inside its start and end.
+   - **No producer yet:** the MikroTik parser emits per-connection records only, so these are tested with fixtures
+     written through the real segment writer.
+
+## Consequences
+
+- One more service, account, unit, socket and RPM to deploy and watch (2.10a, 2.10b). `isp-monitor` gains it in
+  `PipelineDown`-style readiness checks.
+- The two-process split costs one local hop per request (well under a millisecond on a Unix socket); the safety of
+  keeping Parquet and DataFusion out of the API process is worth it.
+- Limits that are too tight show as `busy` or cut-short answers on screen; they are config values the owner can raise
+  after 2.10d.
+- The lookup index (ADR 0012) plugs in behind the same boundary; this ADR does not depend on its outcome.

@@ -2,6 +2,11 @@
      replaced with RFC 5737 / RFC 2544 reserved values (subscriber 100.x outside 100.64/10 -> 198.18.0.0/15) and placeholders on 2026-11-20. Structure and
      semantics are unchanged; line endings normalized to LF. -->
 
+> **Repository note (4 Dec 2026, Phase 2 part 2.0a).** The mentions of Prometheus and Grafana in sections 3, 12
+> and 14 are superseded by the owner's decision (25 Nov and 2 Dec 2026, ADR 0022): no Prometheus, Alertmanager,
+> Grafana or exporters. Monitoring is `isp-monitor`, and every chart, status page and alert view is our own UI. The
+> owner's text below is otherwise unchanged.
+
 
 SOFTWARE ARCHITECTURE &
 IMPLEMENTATION SPECIFICATION

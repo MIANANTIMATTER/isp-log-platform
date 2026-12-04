@@ -1,0 +1,151 @@
+# ADR 0031: Authentication, sessions and audit
+
+- **Status:** Proposed (Phase 2 part 2.0a; waits for the owner's approval and the answers listed at the end)
+- **Date:** 2026-12-04
+- **Decided by:** not yet. The spec requires Argon2id, Secure, HttpOnly and SameSite cookies, rotation, idle and
+  absolute expiry, CSRF protection, login rate limits, and audit protected from users (spec 10.2 to 10.4)
+- **Related:** ADR 0006 and migration 1 (`users`, `roles`, `user_roles`, `search_audit`), ADR 0030
+- **Changes (when built):** `services/api-go` (2.4b, 2.4c, 2.5), migrations 13 and later, the backup plan (D-23)
+
+## Context
+
+Migration 1 already has `isp_catalog.users`, `roles` (viewer, investigator, device_admin, platform_admin,
+auditor), `user_roles` with a tenant per assignment, and an append-only `search_audit` for searches only. Nothing
+writes to them yet. Phase 2 adds passwords, sessions and an audit of every login, search, export, admin change,
+role change, alert action and live-log session.
+
+## Decision
+
+### Passwords
+
+1. **Argon2id**, with RFC 9106's second recommended setting: memory 64 MiB, 3 passes, 4 lanes, a 16-byte random
+   salt and a 32-byte hash, stored as a PHC string.
+   - **Hash time:** measured on the pilot (2.10d). The target is 0.2 to 0.5 s.
+   - **Raising the setting:** the parameters live in each hash, so they can be raised later; a stronger hash is
+     written at the next successful login.
+   - **Memory bound:** at most 4 hashes at once (config), so logins cannot take more than about 256 MiB.
+2. **Password rules:**
+   - **Length:** at least 15 characters (NIST SP 800-63B for a password used alone) and at most 128.
+   - **Composition:** no composition rules.
+   - **Refused:** the username, and a short built-in list of common passwords.
+   - **Logging:** never logged, never echoed, never in an error.
+
+### Accounts
+
+3. **No default password and no default account.** `isp-api bootstrap-admin --username <name>` is run as root on the
+   server.
+   - **What it does:** creates one `platform_admin` and prints a one-time token once. Only the token's hash is
+     stored, valid for 30 minutes.
+   - **First login:** with the token, then a forced password change.
+   - **Refused when:** any active `platform_admin` already exists. A separate `--recover` exists for a lost admin;
+     it is audited and noisy (journal and alert email).
+4. **Password reset by an admin** also issues a one-time token. Admins never set or see another user's password.
+5. **Lockout and throttling:**
+   - **Backoff:** per username and per client address, after 5 failures in 15 minutes, doubling up to 60 s.
+   - **Lockout:** after 10 failures in 15 minutes, for 15 minutes. An admin can unlock earlier (audited).
+   - **Uniform answers:** the error text is the same for an unknown user and a wrong password, and an unknown user
+     still costs one hash, so timing tells nothing.
+6. **MFA (TOTP) plugs in later** as a second step between "password correct" and "session active". The session row
+   already has a `pending_second_factor` state, and the credentials table has an empty, encrypted `totp_secret`
+   column. Nothing is built for it in Phase 2.
+
+### Sessions
+
+7. **Sessions are server-side in PostgreSQL** (`isp_auth.sessions`).
+   - **The cookie** holds a 32-byte random token. The table stores only its SHA-256, so a database read does not
+     yield live sessions.
+   - **Each row** holds the user, created, last seen, idle expiry, absolute expiry, a CSRF secret and the client
+     address.
+   - **Timeouts:** idle by default 30 minutes (owner question). Absolute by default 12 hours, which covers one
+     working day.
+   - **Limits:** at most 3 sessions per user and a global cap (config). The oldest session of the user ends first.
+8. **Cookie:** `__Host-isp_session`, with `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/` and no `Domain`.
+   - **New id:** at login, at a password change and on a privilege change.
+   - **Ended sessions:** a role change or a disable ends all of that user's sessions.
+   - **Expired session:** the user sees a clear "session expired" page, never a blank page or a raw 401.
+9. **CSRF:**
+   - **Token:** a per-session synchronizer token in every form and in the HTMX request header. It is set by an
+     attribute on `<body>`, not by script.
+   - **Other checks:** `Origin` and `Sec-Fetch-Site: same-origin` on every request that changes state.
+   - **GET:** never changes state.
+   - **Failure:** a 403 with a clear page, audited as `csrf_failed`.
+
+### Authorization
+
+10. **Deny by default.** Every endpoint declares its permission, and middleware checks role and tenant on the
+    server, before the handler runs. Hiding a button is never the protection.
+    - **Tenant scope:** every query is limited to the tenants of the user's role assignments. A `NULL` tenant in
+      `user_roles` means "all tenants" and is allowed only for `platform_admin` and `auditor` (proposal).
+    - **The matrix test:** every endpoint × every role (2.4c), failing when an endpoint has no row.
+
+### Database roles
+
+11. **Two group roles for `isp-api`,** created by migration 13 or later:
+    - **`api_reader`:** `SELECT` on the catalog's searchable views, the inventory, and `isp_monitor`'s history and
+      alerts.
+    - **`api_identity`:**
+      - on users, credentials and sessions: `SELECT`, `INSERT` and `UPDATE`;
+      - on sessions only: `DELETE`;
+      - `EXECUTE` on `isp_audit.append(...)`, and nothing else on audit.
+
+    One login role `isp_api` is a member of both. A separate `audit_reader` group role (`SELECT` on audit) serves the
+    auditor pages; who may see audit content is enforced by `isp-api` and tested in the matrix.
+
+### Audit
+
+12. **One audit table, `isp_audit.events`.** It replaces the search-only `search_audit` from migration 1, which was
+    never written to. That table stays, because migrations are forward-only, but its grants are removed.
+    - **Columns:**
+      - `seq` (identity) and `occurred_at` (UTC);
+      - the actor's user id and username (the attempted name for a failed login, clipped);
+      - `action` (a fixed list): `login`, `login_failed`, `logout`, `session_expired`, `password_changed`, `search`,
+        `export`, `user_changed`, `role_changed`, `device_changed`, `alert_acknowledged`, `alert_silenced`,
+        `live_started`, `live_stopped`, `csrf_failed`, `bootstrap`, `audit_verified`;
+      - `tenant_id`, `request_id` and `export_id`;
+      - the case reference or reason;
+      - `criteria` (jsonb: the query values) and `outcome`;
+      - `result_count` and `client_addr`;
+      - `prev_hash` and `hash`.
+    - **Append-only:** triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, as in migration 1. No application role
+      has `INSERT` on the table itself.
+    - **Hash chain:** the only way in is `isp_audit.append(...)`, a `SECURITY DEFINER` function.
+      - It locks the chain head, computes `hash = SHA-256(prev_hash || canonical encoding of the row)` and inserts.
+      - The chain therefore has one writer order, even with several `isp-api` connections.
+      - `isp-api audit verify` recomputes the whole chain and reports the first break.
+    - **Write-before-read:** the audit row is written before the search results or the export are returned. If the
+      audit write fails, the search fails (503), never silently unaudited.
+    - **Limit of the chain:** it detects a changed or deleted row in the middle. It cannot detect the newest rows
+      being cut off by a database superuser.
+      - **Mitigation:** the chain head (seq and hash) is written to the journal every hour and into the backup
+        report, so a cut is visible against those copies.
+    - **Retention:** none is applied until the owner sets it (D-04, planning value 365 days).
+      - **Later removal:** a maintenance command, with its own role, deletes whole old months. It first writes a
+        checkpoint row holding the last removed `seq` and hash, so the remaining chain still verifies.
+    - **Sensitive content:** query values are sensitive (spec 10.4). Only `auditor` reads them through the UI, and
+      they are never written to the journal.
+13. **Backups:** users, roles, credentials, sessions configuration and audit are in the backup plan (D-23), and a
+    restore is tested (2.11).
+
+## Options considered
+
+| Option | Result |
+|---|---|
+| **Server-side sessions in PostgreSQL** | **Proposed.** Logout and disable take effect at once; nothing to sign or rotate in the browser |
+| Signed stateless tokens (JWT) in a cookie | Not proposed: revocation needs a server-side list anyway, and a token leak lasts until expiry |
+| bcrypt or scrypt | Not proposed: the spec names Argon2id |
+| Audit without a hash chain, triggers only | Not proposed: a role with table rights could still change rows unnoticed |
+| Audit in a file or journald only | Not proposed: no structured search for the auditor, and the journal rotates |
+
+## Consequences
+
+- PostgreSQL becomes a hard dependency for every page (it already is for search). When it is down, `/ready` fails and
+  the UI shows a clear error.
+- One serialized writer per audit row (the chain head lock). At a handful of users this is far below any limit;
+  measured in 2.10d.
+- Lost-admin recovery needs root on the server, by design.
+
+## Owner answers this ADR waits for
+
+Idle-timeout minutes; audit retention (D-04); whether a case reference is mandatory for every search; the role list
+and D-14 (who sees PPPoE usernames and full NAT mappings); the number of users. See `docs/phase2-design-gate.md`
+section 5.

@@ -39,7 +39,7 @@ nothing below is deployed yet).
 
  RECOVERY: forward drops or lost Kafka data are detected by reconciliation against the archive
            and backfilled from it (steps 1.8, 1.10)
- OPERATIONS: Prometheus + Alertmanager email alerts (Phase 1) | Web UI alerts + Grafana (Phase 2)
+ OPERATIONS: isp-monitor email alerts (Phase 1) | Web UI alerts and operations pages, our own UI (Phase 2)
              OpenTelemetry traces | structured JSON logs | systemd + Ansible
 ```
 

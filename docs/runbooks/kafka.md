@@ -71,7 +71,7 @@ afterwards (ADR 0015). Never put them in the persistent development volume.
 | `failed` | Records not delivered. Must be 0 |
 | `backpressure_waits` | Times the producer waited for queue space. Normal in bursts; nothing is dropped |
 
-Prometheus export arrives in Step 1.10.
+These counters are also on `isp-forward`'s `/metrics` (Step 1.10a, `docs/runbooks/metrics.md`), read by `isp-monitor`.
 
 ## 7. Development
 
