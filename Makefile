@@ -34,6 +34,8 @@ E2E_SCENARIOS ?= config exact byte-identical repeat receiver-crash connection-re
 	rsyslog-restart-undrained buffer-full queue-filesystem unknown forged archive-impact
 # Ingest worker and segment writer end to end (ADR 0021): quick profile by default.
 E2E_PIPELINE_LINES ?= 50000
+UI_SEED_DIR ?= $(HOME)/.cache/isp-ui-stack
+UI_SEED_LINES ?= 300000
 E2E_PIPELINE_SECONDS ?= 420
 # Not a CI gate (owner, 3 Dec 2026): they run on every push and every failure is investigated and recorded, but a
 # failure blocks nothing when no data was lost, every discard was counted, and the cause (or "unexplained") is in
@@ -51,7 +53,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check check-vendor test-ui test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
+.PHONY: help venv check check-vendor test-ui ui-seed ui-stack ui-stack-down test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -70,6 +72,15 @@ check-vendor: ## Vendored front-end assets match their recorded SHA-256 (ADR 002
 
 test-ui: ## UI end-to-end tests: Playwright in its pinned image against nginx with the security headers (needs Docker)
 	@scripts/ui_test.sh
+
+ui-seed: ## Fictional UI data through the real parser, segment writer and catalog into a NEW dir (needs Docker, build-static)
+	@python3 -I scripts/ui_seed.py seed --bin-dir $(E2E_BIN_DIR) --out $(UI_SEED_DIR) --lines $(UI_SEED_LINES)
+
+ui-stack: ## Run the UI stack on 127.0.0.1: PostgreSQL with the seed (made first if missing) and nginx with web/
+	@python3 -I scripts/ui_seed.py stack --bin-dir $(E2E_BIN_DIR) --out $(UI_SEED_DIR) --lines $(UI_SEED_LINES)
+
+ui-stack-down: ## Stop the UI stack; the seed stays in UI_SEED_DIR
+	@python3 -I scripts/ui_seed.py down
 
 test-scripts: ## Unit tests of the deployment's own scripts (no Docker, no network)
 	@echo "==> deploy script tests"

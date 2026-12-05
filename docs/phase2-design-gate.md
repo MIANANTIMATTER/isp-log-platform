@@ -221,7 +221,8 @@ icons and chart code are bundled in the repository and served from our own origi
 |---|---|
 | 2.0a2 ✅ | The owner's answers, this design section, ADR 0029's comparison with measured sizes, ADRs 0030 to 0032 updated |
 | **2.0a3** ✅ | The four mockups and their screenshots (section 6.6). **2.0b does not start until the owner has seen them and decided ADR 0029** |
-| 2.0b1 | UI test harness: fonts cut with `fonttools`, Playwright in its pinned image, nginx with the security headers, smoke tests of the four mockups (headers, CSP, other origins, axe in both themes, screenshots at three sizes, page weight), `make test-ui`, CI job |
-| 2.0b2 | The fictional seed: PostgreSQL with migrations, tenants, 20 routers, events through the real segment writer, quarantine, alerts; `make ui-stack` |
+| 2.0b1 ✅ | UI test harness: fonts cut with `fonttools`, Playwright in its pinned image, nginx with the security headers, smoke tests of the four mockups (headers, CSP, other origins, axe in both themes, screenshots at three sizes, page weight), `make test-ui`, CI job |
+| 2.0b2a | The fictional seed (`scripts/ui_seed.py`): 3 tenants, 20 routers, 300,001 lines over 24 h through the real parser (`isp-parse`) and segment writer (`isp-segment`), registered by `isp-catalog reconcile --apply` on PostgreSQL; quarantined lines counted by reason; the counts must reconcile; `make ui-seed`, `make ui-stack`; in the CI job `UI end to end` |
+| 2.0b2b | The quarantine store's files and rows, and alert history in `isp_monitor`, for the seed. Each needs a path through real code (a small dev-only tool on the quarantine writer, or the pipeline harness); the choice is stated at the start of the part |
 | 2.0b3 | The Playwright MCP for the agent, through its official Docker image (the owner approves the exact command first) |
 | **2.9a0** | The missing `isp-monitor` host checks (section 3, gap 1) and the heartbeat, each with a unit test on fake data. Before 2.9a |

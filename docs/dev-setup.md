@@ -188,6 +188,36 @@ scripts/ui_test.sh --grep baseline --update-snapshots   # only after an intended
 python3 -m venv ~/.local/share/isp-dev/venv && ~/.local/share/isp-dev/venv/bin/pip install fonttools==4.69.1 brotli==1.2.1
 ```
 
+### The UI stack with fictional data (part 2.0b2a)
+
+`make ui-stack` runs, on 127.0.0.1 only:
+- **PostgreSQL** (the pinned image, port 55433) with the catalog migrated, 3 fictional tenants (`isp-demo`,
+  `isp-demo-east`, and `isp-demo-empty` with no routers), 20 fictional routers and the seed's segments;
+- **nginx** (port 8088) serving `web/` with the product's security headers.
+
+The seed is made on the first run (about a minute) by `scripts/ui_seed.py`. Its parts:
+- **Lines:** it writes 24 hours of fictional RouterOS NAT lines, ending at the mockups' fixed "now",
+  2026-12-04 10:00 UTC, in the archive's minute-file layout.
+  - The busiest routers match the mockups' top-N.
+  - `EXAMPLE-SITEB-R07` falls silent 12 minutes before the end.
+  - `EXAMPLE-SITEE-R19` sends malformed lines in the last 10 minutes.
+  - Two routers are not in the inventory.
+  - One known mapping is planted: `sub-ex-04417` behind `203.0.113.45:40112` TCP at 09:31:21 UTC.
+- **Real tools:** the lines go through `isp-parse`, `isp-segment` and `isp-catalog` (`migrate`, `add-tenant`,
+  `load-inventory`, `reconcile --apply`).
+- **Count checks:** the seed fails if lines ≠ events + quarantined, per reason, or if the catalog's rows ≠ events.
+  - `isp-parse` runs in a container that sees the seed as `/seed`, so no dev-machine path enters the data.
+
+The seed goes to `UI_SEED_DIR` (default `~/.cache/isp-ui-stack`, outside the repository). It is never deleted by
+the tools: for a fresh seed, give a new dir.
+
+```bash
+make build-static                     # or the docker-musl build; then pass E2E_BIN_DIR=...
+make ui-stack                         # seed if missing, then PostgreSQL + nginx; prints the URLs
+make ui-stack-down                    # stop both; the data stays
+make ui-seed UI_SEED_DIR=/new/dir     # a fresh seed only (the CI job does this)
+```
+
 - Screenshot baselines are in `web/e2e/tests/__screenshots__/` (fictional data only). They are made in the same
   image that CI uses, so they match there. Retries are 0: a flaky test is a bug, never re-run to get green.
 - `web/e2e/test-results/` and `playwright-report/` are git-ignored; traces and videos are off. CI keeps the failure

@@ -1,18 +1,36 @@
-# Handoff: Phase 2, part 2.0b1 done (CI green on 0bad812); next 2.0b2
+# Handoff: Phase 2, part 2.0b2a (the fictional UI seed); next 2.0b2b
 
-## Exact state (end of 5 Dec 2026, owner stopped for the day)
+## Exact state (5 Dec 2026)
 
-- **2.0b1 is committed and pushed as `0bad812`** (UI test harness). `make check` and the leak scan passed before the
-  push. Locally, `make test-ui` passed 29 of 29 in three runs in a row.
-- **CI on `0bad812` is green** (run 47406887497; it finished after the owner stopped and before this note):
-  - every gate job passed, including the new `UI end to end` (29 passed, the screenshot baselines matched in CI);
-  - pipeline 18 of 18, forward 20 of 20;
+- **2.0b1 (`0bad812`) has green CI** (run 47406887497):
+  - every gate job passed, including `UI end to end` (29 of 29);
   - crash and outage (not a gate) 3 of 3.
-- **This handoff update is a local commit, not pushed** (the owner had stopped; a push needs its CI waited for).
-  **First thing next session:** push it and wait for its CI (documents only).
-- **Next part: 2.0b2** (the fictional seed: PostgreSQL with migrations, tenants, 20 routers, events written through
-  the real segment writer, quarantine, alerts; `make ui-stack`). **Not started.** It starts only after the owner's
-  "go". Then 2.0b3 (the Playwright MCP through its official Docker image; the owner approves the exact command).
+- **2.0b2 was split** to stay within 40 minutes:
+  - **2.0b2a:** the seed for segments and the catalog;
+  - **2.0b2b:** the quarantine store and alert history.
+- **2.0b2a**, committed with the handoff commit `3d1dd51` and pushed together. The CI result is reported in the
+  conversation, and this file is updated at the next part.
+  - **`scripts/ui_seed.py`** writes:
+    - a fictional inventory with 3 tenants and 20 routers;
+    - 300,001 fictional lines over 24 h, ending 2026-12-04 10:00 UTC.
+  - **Real tools:** the lines go through `isp-parse` (in a container, so the event ids say `/seed/...`) and
+    `isp-segment`. `isp-catalog` then runs `migrate`, `add-tenant`, `load-inventory` and `reconcile --apply` on
+    PostgreSQL 18.7, the pinned image.
+  - **Local result:**
+    - 298,512 events in 192 segments;
+    - 1,489 lines quarantined by the parser, in 5 reasons;
+    - the counts reconcile (63 s).
+  - **The negative test fails as it should:** with one line made invalid, the seed stops with exit 1 and "parse
+    counts differ".
+  - **New make targets:** `make ui-seed` and `make ui-stack` (PostgreSQL on 127.0.0.1:55433, nginx on
+    127.0.0.1:8088). `make ui-stack-down` stops both and keeps the data in `UI_SEED_DIR`.
+  - **CI:** the `UI end to end` job now builds the static binaries and runs `make ui-seed` before the Playwright tests.
+  - **Not in 2.0b2a:** the parser's quarantine output is counted, but not yet stored in the quarantine store
+    (`isp_catalog.quarantine_files` and `quarantined_records`). There are no alert rows in `isp_monitor`. Both are
+    2.0b2b, and each needs a path through real code; the choice is stated at its start.
+- **Next:**
+  - **2.0b2b**, after the owner's "go";
+  - then **2.0b3** (the Playwright MCP through its official Docker image; the owner approves the exact command).
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
@@ -20,7 +38,8 @@
 - **Dev-only tools installed with approval:** fonttools 4.69.1 + brotli 1.2.1 in `~/.local/share/isp-dev/venv`.
 - **Docker images pulled:**
   - `mcr.microsoft.com/playwright:v1.65.2-noble`;
-  - `nginxinc/nginx-unprivileged:1.31.7-alpine`.
+  - `nginxinc/nginx-unprivileged:1.31.7-alpine`;
+  - `postgres:18.7` (pinned by digest).
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
