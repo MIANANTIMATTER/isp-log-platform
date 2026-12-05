@@ -2436,6 +2436,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ui-seed"
+version = "0.1.0"
+dependencies = [
+ "catalog",
+ "common",
+ "jiff",
+ "monitor",
+ "pbjson-types",
+ "postgres",
+ "segment-writer",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

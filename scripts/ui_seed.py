@@ -6,10 +6,16 @@ sends them through the platform's own tools: isp-parse (the parser), isp-segment
 isp-catalog (migrations, tenants, inventory, and reconcile --apply to register the segments) on PostgreSQL in its
 pinned image. Every name and address is fictional (documentation and benchmark ranges, EXAMPLE-* routers).
 
-The counts must reconcile or the seed fails: lines = events + quarantined, and the rows in the catalog = events.
+The parser's quarantined lines go into the quarantine store's files and rows, and a fictional alert timeline goes
+into the monitor's history, both through the dev-only `isp-ui-seed` (crates/ui-seed), which calls the store's,
+the catalog's and the monitor's own code.
 
-  ui_seed.py seed  --bin-dir <static binaries> --out <new or empty dir> [--lines N] [--port P]
-  ui_seed.py stack --bin-dir <static binaries> --out <dir> [--port P] [--web-port W]
+The counts must reconcile or the seed fails: lines = events + quarantined (per reason), the catalog's rows = events,
+the stored quarantine records = the parser's (per reason, and the files verify on export), and the alert history
+holds exactly the timeline's transitions.
+
+  ui_seed.py seed  --bin-dir <static binaries> --tool <isp-ui-seed> --out <new or empty dir> [--lines N] [--port P]
+  ui_seed.py stack --bin-dir <static binaries> --tool <isp-ui-seed> --out <dir> [--port P] [--web-port W]
                    seeds the dir if it holds no seed yet, then runs PostgreSQL and nginx (web/ with the product's
                    security headers) on 127.0.0.1
   ui_seed.py down                                   stop both (the data stays)
@@ -231,6 +237,46 @@ def generate(out, devices, lines_total, seed):
     return expected
 
 
+def at(minutes_before_now):
+    return (NOW - datetime.timedelta(minutes=minutes_before_now)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+OPERATOR = "ex-operator (uid 1001)"   # the monitor records "<user> (uid N)" for socket commands
+
+
+def alert_timeline():
+    """Fictional alert history over the seed's day, consistent with its lines. Summaries use the checks' formats."""
+    episodes = [
+        # EXAMPLE-SITEB-R07 stops 12 min before NOW; its silence threshold is 5 min.
+        {"rule": "device_silent", "subject": "dev-0007", "level": "critical", "value": 420.0,
+         "summary": "EXAMPLE-SITEB-R07 (192.0.2.27): no logs for 7 min, threshold 5 min",
+         "from": at(7), "to": None, "acknowledge": None, "silence": None},
+        # Two routers outside the inventory send all day; someone silenced it while they are added.
+        {"rule": "unknown_sender_seen", "subject": "lines matching no device", "level": "warning", "value": 4.0,
+         "summary": "lines matching no device: 4 lines in 5 min that match no device in the inventory",
+         "from": at(24 * 60 - 5), "to": None, "acknowledge": None,
+         "silence": {"at": at(24 * 60 - 30), "until": "2026-12-04T22:00:00Z", "by": OPERATOR,
+                     "comment": "Fictional: two new routers are being added to the inventory"}},
+        # The evening peak: the worker fell behind for half an hour and caught up.
+        {"rule": "worker_lag", "subject": "isp-ingest-worker", "level": "warning", "value": 412000.0,
+         "summary": "isp-ingest-worker is 412000 records behind, 6.2 min at its recent rate",
+         "from": at(17 * 60 + 50), "to": at(17 * 60 + 19),
+         "acknowledge": {"at": at(17 * 60 + 40), "by": OPERATOR, "comment": "Fictional: evening peak, watching"},
+         "silence": None},
+        # A writer restarted at night.
+        {"rule": "pipeline_down", "subject": "isp-segment-writer@1", "level": "critical", "value": 1.0,
+         "summary": "isp-segment-writer@1 is not ready: /ready answered 503",
+         "from": at(11 * 60 + 48), "to": at(11 * 60 + 44), "acknowledge": None, "silence": None},
+        # The data disk crossed 70 % and is still above; acknowledged.
+        {"rule": "disk_warning", "subject": "/data", "level": "warning", "value": 72.0,
+         "summary": "/data is 72% used, threshold 70%, 1180 GiB free",
+         "from": at(9 * 60), "to": None,
+         "acknowledge": {"at": at(8 * 60 + 30), "by": OPERATOR, "comment": "Fictional: retention runs tonight"},
+         "silence": None},
+    ]
+    return {"start": at(HOURS * 60), "end": at(0), "poll_seconds": 60, "episodes": episodes}
+
+
 def run(command, **options):
     result = subprocess.run(command, capture_output=True, text=True, **options)
     if result.returncode != 0:
@@ -293,7 +339,10 @@ def platform_yaml(out, port):
                      ("inprogress_dir: /data/parquet/.inprogress ",
                       f"inprogress_dir: {out / 'data/parquet/.inprogress'} "),
                      ("quarantine_root: /data/quarantine", f"quarantine_root: {out / 'data/quarantine'}"),
-                     ("environment: production ", "environment: development ")):
+                     ("environment: production ", "environment: development "),
+                     ("    user: isp_log_monitor ", f"    user: {ADMIN} "),
+                     ("password_file: /etc/isp-log-platform/secrets/monitor-password",
+                      f"password_file: {out / 'secrets/postgres-admin'}")):
         if old not in text:
             raise Failure(f"configs/platform.example.yaml no longer contains {old.strip()}")
         text = text.replace(old, new, 1)
@@ -308,6 +357,7 @@ def seed(args):
         raise Failure(f"{out} is not empty; give a new or empty dir (nothing is ever deleted here)")
     binary = {name: args.bin_dir.resolve() / name for name in ("isp-parse", "isp-segment", "isp-catalog",
                                                                 "isp-inventory")}
+    binary["isp-ui-seed"] = args.tool.resolve()
     for name, path in binary.items():
         if not os.access(path, os.X_OK):
             raise Failure(f"{path} is missing; build the static binaries first")
@@ -384,7 +434,52 @@ def seed(args):
         raise Failure(f"catalog does not match: {rows} rows in {published} segments, expected {counted['events']} "
                       f"rows in {manifests} segments. reconcile said: {report.strip()[-600:]}")
     devices_in_catalog = int(sql(ADMIN, "SELECT count(*) FROM isp_catalog.devices"))
+
+    # Quarantine: the store's own file writer and the catalog's own registration.
+    stored = json.loads(run([binary["isp-ui-seed"], "quarantine", "--config", config,
+                             *[a for t, _, _ in TENANTS if (out / f"work/quarantine-{t}.jsonl").exists()
+                               for a in ("--input", out / f"work/quarantine-{t}.jsonl")]]))
+    in_catalog = dict(line.split("|") for line in sql(
+        ADMIN, "SELECT reason, count(*) FROM isp_catalog.quarantined_records GROUP BY 1").splitlines())
+    in_catalog = {reason: int(n) for reason, n in in_catalog.items()}
+    if stored["by_reason"] != counted["quarantine"] or in_catalog != counted["quarantine"]:
+        raise Failure(f"quarantine store does not match the parser: parser {counted['quarantine']}, "
+                      f"tool {stored['by_reason']}, catalog {in_catalog}")
+    admin = ["--config", config, "--user", ADMIN, "--password-file", out / "secrets/postgres-admin"]
+    run([binary["isp-catalog"], "quarantine-list", *admin])
+    # The export verifies every file it reads against the catalog's SHA-256.
+    want = min(20, counted["quarantine"].get("UNKNOWN_DEVICE", 0))
+    run([binary["isp-catalog"], "quarantine-export", *admin, "--reason", "UNKNOWN_DEVICE", "--limit", "20",
+         "--out", out / "work/export-check.jsonl"])
+    exported = len((out / "work/export-check.jsonl").read_text().splitlines())
+    if exported != want or want == 0:
+        raise Failure(f"quarantine-export wrote {exported} records, expected {want}")
+    print(f"==> quarantine store: {stored['records']} records in {stored['files']} files, "
+          f"by reason as parsed; export verified {exported}")
+
+    # Alerts: the monitor's own lifecycle and history writer, over a fictional timeline.
+    timeline = alert_timeline()
+    (out / "work/alert-timeline.json").write_text(json.dumps(timeline, indent=2) + "\n")
+    played = json.loads(run([binary["isp-ui-seed"], "alerts", "--config", config,
+                             "--rules", ROOT / "configs/alert-rules.example.yaml",
+                             "--timeline", out / "work/alert-timeline.json"]))
+    kinds = {k: int(n) for k, n in (line.split("|") for line in sql(
+        ADMIN, "SELECT kind, count(*) FROM isp_monitor.alert_events GROUP BY 1").splitlines())}
+    open_rows = sql(ADMIN, "SELECT rule_id || ':' || subject || ':' || state || ':' || (ack_by IS NOT NULL) || ':' "
+                           "|| (silenced_until IS NOT NULL) FROM isp_monitor.open_alerts ORDER BY 1").splitlines()
+    episodes = timeline["episodes"]
+    want_open = sorted(f"{e['rule']}:{e['subject']}:firing:{str(e['to'] is None and bool(e['acknowledge'])).lower()}:"
+                       f"{str(bool(e['silence'])).lower()}" for e in episodes if e["to"] is None)
+    expected_kinds = {"fired": len(episodes), "resolved": sum(e["to"] is not None for e in episodes),
+                      "acknowledged": sum(bool(e["acknowledge"]) for e in episodes),
+                      "silenced": sum(bool(e["silence"]) for e in episodes)}
+    if any(kinds.get(k, 0) != n for k, n in expected_kinds.items()) or kinds != played["by_kind"] \
+            or open_rows != want_open:
+        raise Failure(f"alert history does not match the timeline: expected {expected_kinds} and open {want_open}, "
+                      f"got {kinds} (tool said {played['by_kind']}) and open {open_rows}")
+    print(f"==> alert history: {played['events_written']} events {kinds}, {len(open_rows)} open")
     summary = {"lines": expected["lines"], "events": counted["events"], "quarantined": counted["quarantine"],
+               "quarantine_files": stored["files"], "alert_events": kinds, "open_alerts": len(open_rows),
                "segments": published, "devices": devices_in_catalog, "tenants": [t for t, _, _ in TENANTS],
                "per_tenant": expected["per_tenant"], "window_utc": [str(NOW - datetime.timedelta(hours=HOURS)),
                                                                      str(NOW)],
@@ -427,12 +522,14 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     s = sub.add_parser("seed")
     s.add_argument("--bin-dir", type=Path, required=True)
+    s.add_argument("--tool", type=Path, required=True)
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--lines", type=int, default=300_000)
     s.add_argument("--seed", type=int, default=20261204)
     s.add_argument("--port", type=int, default=55433)
     u = sub.add_parser("stack")
     u.add_argument("--bin-dir", type=Path, required=True)
+    u.add_argument("--tool", type=Path, required=True)
     u.add_argument("--out", type=Path, required=True)
     u.add_argument("--lines", type=int, default=300_000)
     u.add_argument("--seed", type=int, default=20261204)

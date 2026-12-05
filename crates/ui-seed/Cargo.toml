@@ -1,0 +1,27 @@
+[package]
+name = "ui-seed"
+version = "0.1.0"
+description = "DEV ONLY: stores the fictional UI seed's quarantine records and alert history through the platform's own code."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Never packaged and never built by `make build-static`: it is a development tool for the fictional UI stack
+# (scripts/ui_seed.py, Phase 2 part 2.0b2b).
+[[bin]]
+name = "isp-ui-seed"
+path = "src/main.rs"
+
+[dependencies]
+catalog.workspace = true
+common.workspace = true
+jiff.workspace = true
+monitor.workspace = true
+postgres.workspace = true
+segment-writer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pbjson-types.workspace = true

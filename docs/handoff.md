@@ -1,36 +1,44 @@
-# Handoff: Phase 2, part 2.0b2a (the fictional UI seed); next 2.0b2b
+# Handoff: Phase 2, part 2.0b2b (the seed's quarantine store and alert history); next 2.0b3
 
 ## Exact state (5 Dec 2026)
 
-- **2.0b1 (`0bad812`) has green CI** (run 47406887497):
-  - every gate job passed, including `UI end to end` (29 of 29);
-  - crash and outage (not a gate) 3 of 3.
-- **2.0b2 was split** to stay within 40 minutes:
-  - **2.0b2a:** the seed for segments and the catalog;
-  - **2.0b2b:** the quarantine store and alert history.
-- **2.0b2a**, committed with the handoff commit `3d1dd51` and pushed together. The CI result is reported in the
-  conversation, and this file is updated at the next part.
-  - **`scripts/ui_seed.py`** writes:
-    - a fictional inventory with 3 tenants and 20 routers;
-    - 300,001 fictional lines over 24 h, ending 2026-12-04 10:00 UTC.
-  - **Real tools:** the lines go through `isp-parse` (in a container, so the event ids say `/seed/...`) and
-    `isp-segment`. `isp-catalog` then runs `migrate`, `add-tenant`, `load-inventory` and `reconcile --apply` on
-    PostgreSQL 18.7, the pinned image.
-  - **Local result:**
-    - 298,512 events in 192 segments;
-    - 1,489 lines quarantined by the parser, in 5 reasons;
-    - the counts reconcile (63 s).
-  - **The negative test fails as it should:** with one line made invalid, the seed stops with exit 1 and "parse
-    counts differ".
-  - **New make targets:** `make ui-seed` and `make ui-stack` (PostgreSQL on 127.0.0.1:55433, nginx on
-    127.0.0.1:8088). `make ui-stack-down` stops both and keeps the data in `UI_SEED_DIR`.
-  - **CI:** the `UI end to end` job now builds the static binaries and runs `make ui-seed` before the Playwright tests.
-  - **Not in 2.0b2a:** the parser's quarantine output is counted, but not yet stored in the quarantine store
-    (`isp_catalog.quarantine_files` and `quarantined_records`). There are no alert rows in `isp_monitor`. Both are
-    2.0b2b, and each needs a path through real code; the choice is stated at its start.
-- **Next:**
-  - **2.0b2b**, after the owner's "go";
-  - then **2.0b3** (the Playwright MCP through its official Docker image; the owner approves the exact command).
+- **2.0b2a (`85201e3`) has green CI** (run 47530827434): every gate job passed, and the crash and outage job (not a
+  gate) passed too.
+  - The UI job seeded 300,001 lines with exactly the local counts.
+  - Playwright then passed 29 of 29.
+- **2.0b2b** is committed and pushed; its CI result is reported in the conversation.
+  - **New dev-only crate `crates/ui-seed`** (binary `isp-ui-seed`). It is never packaged and never built by
+    `build-static`; `make ui-seed` builds it with `cargo`.
+  - **`quarantine`:**
+    - reads `isp-parse --quarantine` output;
+    - writes quarantine files with the store's own writer (`segment_writer::quarantine::write_file`), one file per
+      UTC receive hour, at most 1,000 records each;
+    - registers each file with `catalog::quarantine::register` in its own transaction.
+  - **`alerts`:**
+    - plays a fictional timeline, one poll per minute over the seed's 24 h, through the monitor's own `Lifecycle`;
+    - acknowledges and silences through the same `Lifecycle` calls, recording the actor as `ex-operator (uid 1001)`;
+    - writes with the monitor's own `History`.
+  - **Local result, full size:**
+    - 1,489 quarantine records in 25 files, matching the parser per reason;
+    - `isp-catalog quarantine-export` verified 20 of them;
+    - 10 alert events (5 fired, 2 resolved, 2 acknowledged, 1 silenced) and 3 open: DeviceSilent dev-0007,
+      DiskWarning /data (acknowledged), UnknownSenderSeen (silenced);
+    - about 55 s for the whole seed.
+  - **Negative tests (on scratch copies of the script):**
+    - leaving one tenant's quarantine out fails the seed;
+    - adding one extra alert row fails it.
+    - A third try showed that `isp_monitor.alert_events` refuses DELETE, even for the admin role (append-only).
+  - **Unit tests:** 3, covering argument parsing, the file-per-hour grouping and the time format.
+  - **Fix found by the negative test:** with a small `--lines`, fewer than 20 UNKNOWN_DEVICE records exist. The
+    expected export count is now `min(20, stored)`.
+- **Limits of the seed:**
+  - quarantine records from `isp-parse` have no `raw_archive_ref`, and unknown-device records have an empty
+    tenant;
+  - there are no monitor samples or minute summaries yet (the ops charts need them; they come with the ops pages,
+    2.9);
+  - there are no users, sessions or audit rows (they come with 2.2 and 2.3).
+- **Next:** **2.0b3**, the Playwright MCP through its official Docker image. The owner approves the exact command
+  first.
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;

@@ -74,10 +74,12 @@ test-ui: ## UI end-to-end tests: Playwright in its pinned image against nginx wi
 	@scripts/ui_test.sh
 
 ui-seed: ## Fictional UI data through the real parser, segment writer and catalog into a NEW dir (needs Docker, build-static)
-	@python3 -I scripts/ui_seed.py seed --bin-dir $(E2E_BIN_DIR) --out $(UI_SEED_DIR) --lines $(UI_SEED_LINES)
+	@cargo build --release --locked -p ui-seed
+	@python3 -I scripts/ui_seed.py seed --bin-dir $(E2E_BIN_DIR) --tool target/release/isp-ui-seed --out $(UI_SEED_DIR) --lines $(UI_SEED_LINES)
 
 ui-stack: ## Run the UI stack on 127.0.0.1: PostgreSQL with the seed (made first if missing) and nginx with web/
-	@python3 -I scripts/ui_seed.py stack --bin-dir $(E2E_BIN_DIR) --out $(UI_SEED_DIR) --lines $(UI_SEED_LINES)
+	@cargo build --release --locked -p ui-seed
+	@python3 -I scripts/ui_seed.py stack --bin-dir $(E2E_BIN_DIR) --tool target/release/isp-ui-seed --out $(UI_SEED_DIR) --lines $(UI_SEED_LINES)
 
 ui-stack-down: ## Stop the UI stack; the seed stays in UI_SEED_DIR
 	@python3 -I scripts/ui_seed.py down

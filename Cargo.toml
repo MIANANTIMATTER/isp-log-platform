@@ -16,6 +16,7 @@ members = [
     "crates/replay-tool",
     "crates/segment-service",
     "crates/segment-writer",
+    "crates/ui-seed",
 ]
 # The fuzz crate needs nightly and has its own workspace (see fuzz/Cargo.toml).
 exclude = ["fuzz"]
@@ -45,6 +46,7 @@ parser-core = { path = "crates/parser-core" }
 parser-mikrotik = { path = "crates/parser-mikrotik" }
 segment-writer = { path = "crates/segment-writer" }
 catalog = { path = "crates/catalog" }
+monitor = { path = "crates/monitor" }
 # Segment storage. RUSTSEC-2026-0391 requires zstd >= 0.14.3 (locked in Cargo.lock).
 arrow-array = "=60.2.0"
 arrow-schema = "=60.2.0"

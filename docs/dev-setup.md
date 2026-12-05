@@ -205,7 +205,21 @@ The seed is made on the first run (about a minute) by `scripts/ui_seed.py`. Its 
   - One known mapping is planted: `sub-ex-04417` behind `203.0.113.45:40112` TCP at 09:31:21 UTC.
 - **Real tools:** the lines go through `isp-parse`, `isp-segment` and `isp-catalog` (`migrate`, `add-tenant`,
   `load-inventory`, `reconcile --apply`).
-- **Count checks:** the seed fails if lines ≠ events + quarantined, per reason, or if the catalog's rows ≠ events.
+- **Quarantine and alerts (2.0b2b):** `isp-ui-seed` (`crates/ui-seed`) is a **dev-only** tool. It is never
+  packaged and never built by `make build-static`; `make ui-seed` builds it with `cargo`. It does two things:
+  - It writes the parser's quarantined lines as quarantine-store files, using the store's own writer, and registers
+    them with the catalog's own function.
+  - It plays a fictional 24-hour alert timeline through the monitor's own alert lifecycle and history writer:
+    - a firing `DeviceSilent` for `dev-0007`;
+    - an acknowledged `DiskWarning`;
+    - a silenced `UnknownSenderSeen`;
+    - a resolved `WorkerLag` and a resolved `PipelineDown`.
+- **Count checks:** the seed fails if any of these does not hold:
+  - lines = events + quarantined, per reason;
+  - the catalog's rows = events;
+  - the stored quarantine records = the parsed ones, per reason;
+  - `isp-catalog quarantine-export` verifies the files;
+  - the alert history holds exactly the timeline's transitions and open alerts.
   - `isp-parse` runs in a container that sees the seed as `/seed`, so no dev-machine path enters the data.
 
 The seed goes to `UI_SEED_DIR` (default `~/.cache/isp-ui-stack`, outside the repository). It is never deleted by
