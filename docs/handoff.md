@@ -1,56 +1,57 @@
-# Handoff: Phase 2, part 2.0b2b (the seed's quarantine store and alert history); next 2.0b3
+# Handoff: Phase 2, part 2.0b3 (the Playwright MCP); next 2.1
 
 ## Exact state (5 Dec 2026)
 
-- **2.0b2a (`85201e3`) has green CI** (run 47530827434): every gate job passed, and the crash and outage job (not a
-  gate) passed too.
-  - The UI job seeded 300,001 lines with exactly the local counts.
-  - Playwright then passed 29 of 29.
-- **2.0b2b** is committed and pushed; its CI result is reported in the conversation.
-  - **New dev-only crate `crates/ui-seed`** (binary `isp-ui-seed`). It is never packaged and never built by
-    `build-static`; `make ui-seed` builds it with `cargo`.
-  - **`quarantine`:**
-    - reads `isp-parse --quarantine` output;
-    - writes quarantine files with the store's own writer (`segment_writer::quarantine::write_file`), one file per
-      UTC receive hour, at most 1,000 records each;
-    - registers each file with `catalog::quarantine::register` in its own transaction.
-  - **`alerts`:**
-    - plays a fictional timeline, one poll per minute over the seed's 24 h, through the monitor's own `Lifecycle`;
-    - acknowledges and silences through the same `Lifecycle` calls, recording the actor as `ex-operator (uid 1001)`;
-    - writes with the monitor's own `History`.
-  - **Local result, full size:**
-    - 1,489 quarantine records in 25 files, matching the parser per reason;
-    - `isp-catalog quarantine-export` verified 20 of them;
-    - 10 alert events (5 fired, 2 resolved, 2 acknowledged, 1 silenced) and 3 open: DeviceSilent dev-0007,
-      DiskWarning /data (acknowledged), UnknownSenderSeen (silenced);
-    - about 55 s for the whole seed.
-  - **Negative tests (on scratch copies of the script):**
-    - leaving one tenant's quarantine out fails the seed;
-    - adding one extra alert row fails it.
-    - A third try showed that `isp_monitor.alert_events` refuses DELETE, even for the admin role (append-only).
-  - **Unit tests:** 3, covering argument parsing, the file-per-hour grouping and the time format.
-  - **Fix found by the negative test:** with a small `--lines`, fewer than 20 UNKNOWN_DEVICE records exist. The
-    expected export count is now `min(20, stored)`.
-- **Limits of the seed:**
-  - quarantine records from `isp-parse` have no `raw_archive_ref`, and unknown-device records have an empty
-    tenant;
-  - there are no monitor samples or minute summaries yet (the ops charts need them; they come with the ops pages,
-    2.9);
-  - there are no users, sessions or audit rows (they come with 2.2 and 2.3).
-- **Next:** **2.0b3**, the Playwright MCP through its official Docker image. The owner approves the exact command
-  first.
+- **2.0b2b (`5a327b1`):** the CI result is reported in the conversation. 2.0b3 is pushed only once it is green.
+- **2.0b3 is done.** The Playwright MCP is set up for the agent in Claude Code's local scope (`~/.claude.json`, not
+  in the repository):
+  - the official image `mcr.microsoft.com/playwright/mcp:v0.0.86`, pinned by digest;
+  - the command exactly as the owner approved it, recorded in `docs/dev-setup.md`;
+  - the owner approved steps 1–3, then re-approved the command with one change: the `/home/node` tmpfs belongs to
+    uid 1000. Without it, Chromium aborts at launch.
+- **The boundary:** `make ui-stack` now creates the internal Docker network `isp-ui-mcp`, and nginx joins it as
+  `ui`.
+  - Tested from that network: only `ui:8080` answers. The internet, the gateway, the bridge,
+    `host.docker.internal` and the host's published ports are unreachable.
+  - A probe over MCP's stdio protocol, with the approved command: it opened `http://ui:8080/mockups/overview.html`
+    and saved a screenshot to `~/isp-handoff/mcp-output`. The browser refused `example.com`, the host port and
+    a public internet address.
+- **For the agent:** the MCP's tools appear in Claude Code after `/mcp` reconnects or in a new session.
+  `make ui-stack` must be running first.
+- **Next: 2.1**, after the owner's "go" (see `docs/phase2-design-gate.md` section 7 and the prompt's part list).
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
   - D-05 (router timezone and NTP).
 - **Dev-only tools installed with approval:** fonttools 4.69.1 + brotli 1.2.1 in `~/.local/share/isp-dev/venv`.
 - **Docker images pulled:**
+  - `mcr.microsoft.com/playwright/mcp:v0.0.86` (pinned by digest);
   - `mcr.microsoft.com/playwright:v1.65.2-noble`;
   - `nginxinc/nginx-unprivileged:1.31.7-alpine`;
   - `postgres:18.7` (pinned by digest).
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
+
+**2.0b2 (5 Dec 2026), split in two:**
+- **2.0b2a (`85201e3`, CI green):** `scripts/ui_seed.py` makes the fictional UI seed, about 55 s at full size.
+  - 3 tenants, 20 routers, 300,001 lines over 24 h ending 2026-12-04 10:00 UTC.
+  - The lines go through `isp-parse` (in a container, so the ids say `/seed/...`) and `isp-segment`. `isp-catalog`
+    runs `migrate`, `add-tenant`, `load-inventory` and `reconcile --apply` on the pinned PostgreSQL.
+  - Result: 298,512 events in 192 segments.
+  - New make targets: `make ui-seed`, `make ui-stack` and `make ui-stack-down`. The CI job `UI end to end` runs the
+    seed.
+- **2.0b2b (`5a327b1`):** the dev-only `crates/ui-seed` (`isp-ui-seed`).
+  - **Quarantine:** 1,489 records in 25 files, written by the store's own writer and registered by
+    `catalog::quarantine::register`; `quarantine-export` verified them.
+  - **Alerts:** a fictional 24-hour timeline played through the monitor's own `Lifecycle` and `History`. Result: 10
+    events (5 fired, 2 resolved, 2 acknowledged, 1 silenced) and 3 open.
+  - **Negative tests fail the seed:** a tenant's quarantine left out, and an extra alert row.
+  - `isp_monitor.alert_events` refuses DELETE, even for the admin role.
+  - **Limits:**
+    - no `raw_archive_ref` on records from `isp-parse`;
+    - no monitor samples (they come with 2.9);
+    - no users, sessions or audit (2.2 and 2.3).
 
 **Phase 2 state on 2026-12-04.** Phase 1 closed with CI green on 4b531fb; owner "go" for Phase 2. Part **2.0a**
 (documents only) is done: the prompt is in `docs/spec/PHASE2_PROMPT.md`; the gaps, conflicts and the owner's questions

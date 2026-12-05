@@ -232,6 +232,47 @@ make ui-stack-down                    # stop both; the data stays
 make ui-seed UI_SEED_DIR=/new/dir     # a fresh seed only (the CI job does this)
 ```
 
+### The Playwright MCP, for the agent (part 2.0b3, owner approval 5 Dec 2026)
+
+The agent uses the Playwright MCP to look at and click through the UI while building it. **It is a dev-machine
+tool only.**
+- **Image:** the official `mcr.microsoft.com/playwright/mcp:v0.0.86`, pinned by digest
+  `sha256:2dfc17e08e8db54678ec965ce9ffb4100be0aa68135774d761bac9035ceb6668`. That is `@playwright/mcp` 0.0.86,
+  released 18 Nov 2026, with Playwright 1.66.0-alpha-2026-11-18.
+- **Registration:** in Claude Code's **local** scope for this project (`~/.claude.json`), never in the repository.
+
+The command, exactly as the owner approved it:
+
+```bash
+claude mcp add playwright --scope local -- \
+  docker run -i --rm \
+    --network isp-ui-mcp \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp --tmpfs /home/node:uid=1000,gid=1000,mode=0700 \
+    --shm-size 512m --memory 2g --pids-limit 512 \
+    --volume /home/thispc/isp-handoff/mcp-output:/out --workdir /out \
+    mcr.microsoft.com/playwright/mcp:v0.0.86@sha256:2dfc17e08e8db54678ec965ce9ffb4100be0aa68135774d761bac9035ceb6668 \
+    --isolated --ignore-roots --output-dir /out \
+    --allowed-origins http://ui:8080 --block-service-workers \
+    --viewport-size 1366x768
+```
+
+- **The boundary is the internal Docker network `isp-ui-mcp`**, which `make ui-stack` creates; nginx joins it as
+  `ui`. From that network only `http://ui:8080` answers.
+  - Tested unreachable: the internet, the network's gateway, the default bridge, `host.docker.internal`, and the
+    host's published ports (PostgreSQL and nginx).
+  - `--allowed-origins` is a second limit only; its own documentation says it is not a security boundary.
+  - Without `make ui-stack` the network does not exist, and the MCP's container does not start.
+- **Hardening:** the browser runs headless as the image's `node` user. It has no capabilities and a read-only root,
+  and its profile stays in memory (`--isolated`). Memory and process counts are capped.
+- **The home tmpfs must belong to `node`** (uid 1000 in the image). Mounted root-owned, Chromium's crash handler
+  cannot create its folder, and the browser aborts at launch (`chrome_crashpad_handler: --database is required`,
+  then SIGTRAP). That was found, tested and re-approved on 5 Dec 2026.
+- **Output:** screenshots, page snapshots (`page-*.yml`) and console logs go to `~/isp-handoff/mcp-output`, outside
+  the repository. Nothing from there is committed unless it is reviewed as a fictional baseline and leak-scanned.
+- **Never** point it at the pilot or production, at real data, or with real credentials.
+- **Remove it** with `claude mcp remove playwright -s local`.
+
 - Screenshot baselines are in `web/e2e/tests/__screenshots__/` (fictional data only). They are made in the same
   image that CI uses, so they match there. Retries are 0: a flaky test is a bug, never re-run to get green.
 - `web/e2e/test-results/` and `playwright-report/` are git-ignored; traces and videos are off. CI keeps the failure

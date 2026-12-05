@@ -43,6 +43,9 @@ ADMIN = "isp_ui_admin"
 DATABASE = "isp_log_catalog"
 CONTAINER = "isp-ui-postgres"
 WEB_CONTAINER = "isp-ui-nginx"
+# An internal network for the Playwright MCP (part 2.0b3): its browser can reach nginx as http://ui:8080 and nothing
+# else, no internet, no LAN and no host port. That network, not --allowed-origins, is the boundary.
+MCP_NETWORK = "isp-ui-mcp"
 NGINX = "nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 
 # The same fixed "now" as the mockups (web/mockups/js/app.js), so screenshots and answers never move.
@@ -507,7 +510,13 @@ def stack(args):
                "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                "-v", f"{ROOT / 'web'}:/srv/web:ro",
                "-v", f"{ROOT / 'web/e2e/stack/nginx.conf'}:/etc/nginx/conf.d/default.conf:ro", NGINX)
-    print(f"==> nginx {WEB_CONTAINER}: http://127.0.0.1:{args.web_port}/mockups/ (stop both with make ui-stack-down)")
+    if docker("network", "inspect", MCP_NETWORK, check=False).returncode != 0:
+        docker("network", "create", "--internal", MCP_NETWORK)
+    attached = docker("container", "inspect", "-f", "{{json .NetworkSettings.Networks}}", WEB_CONTAINER).stdout
+    if MCP_NETWORK not in json.loads(attached):
+        docker("network", "connect", "--alias", "ui", MCP_NETWORK, WEB_CONTAINER)
+    print(f"==> nginx {WEB_CONTAINER}: http://127.0.0.1:{args.web_port}/mockups/, and http://ui:8080/ on the internal "
+          f"network {MCP_NETWORK} (stop both with make ui-stack-down)")
 
 
 def down(_args):
