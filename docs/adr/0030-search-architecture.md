@@ -14,6 +14,12 @@
     matches is an error, never a shorter list.
   - **Migration 13:** a segment's events span less than its window, so pruning bounds its index scan by the longest
     window (`docs/schema/catalog-v1.md`).
+  - **2.1b:** `search-core` opens a pruned segment only below the data root and checks its size and footer against
+    the catalog row before reading (item 4). It returns the open file, the footer, and per row group the rows and
+    exact event-time range. A failure is `segment_unavailable` with the reason. The full SHA-256 is a separate call,
+    not made per query (`docs/schema/segment-v1.md`, section 5a).
+    - **Paths:** stricter than item 4. Hidden components (`.inprogress`, `.superseded`) are refused, and so is an
+      absolute symlink even when it points inside the root.
 
 ## Context
 

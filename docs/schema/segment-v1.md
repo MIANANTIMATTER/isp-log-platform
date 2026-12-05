@@ -116,6 +116,46 @@ parser versions, input stream offset ranges, raw log bytes and compressed bytes 
 catalog registers these fields. v2 adds `checkpointed`, which is true when only a writer checkpoint may
 register the segment. A v1 manifest without it reads as false.
 
+## 5a. What search checks before reading a file (part 2.1b)
+
+`search-core` (`crates/search-core/src/segment_file.rs`) opens only segments that catalog pruning returned, and
+checks each one first. A segment that fails any check is reported as unavailable, with the reason. It is never
+skipped silently and never read.
+
+- **Path:** the catalog's relative path, checked before any system call. It must be a plain relative path to a
+  `.parquet` file. These are refused: an absolute path, `.`, `..`, a hidden component (`.inprogress`,
+  `.superseded`), an empty component and control characters.
+- **Opening:** `openat2` from the data root with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`.
+  - The kernel refuses any path, or symlink on it, that leads outside the root. It also refuses an absolute symlink,
+    even one pointing inside the root.
+  - A relative symlink that stays inside the root is followed, and the checks below still apply.
+  - The file is opened non-blocking, so a FIFO is refused at once.
+- **The file:** a regular file of the catalog's size.
+- **The footer:** both magic bytes `PAR1`, an unencrypted footer, at most `max_footer_bytes` (default 16 MiB),
+  read once.
+  - **Footer keys:** `isp.tenant_id`, `isp.event_type`, `isp.window_start_seconds`, `isp.window_minutes`,
+    `isp.late`, `isp.schema_version` and `isp.segment_format_version` must each appear once and equal the catalog
+    row. **These keys are a contract with search:** renaming one needs a format version bump.
+  - **Counts:** the number of rows and row groups must equal the catalog's.
+  - **Codec:** every column chunk uses the catalog's codec (`zstd`).
+  - **Event time:** every row group needs exact `event_time_utc` statistics. Their minimum and maximum over the
+    file must equal the catalog's event-time bounds.
+  - **Column chunks:** each one must lie between the leading magic bytes and the footer. The offsets are checked
+    here because the Parquet library's own `byte_range` panics on a negative offset.
+- **Result:** the open file (later reads use it, not the path), the decoded footer, and per row group its rows,
+  exact event-time range and compressed bytes.
+- **Not per query:** the full SHA-256 (`verify_sha256`), as ADR 0030 decides. A change inside the data that keeps
+  the size and footer is caught only by it; a test shows this. Part 2.2a measures what it would cost per query.
+- **Footer sizes:** measured on the fictional UI seed (192 segments of about 1,500 rows, one row group each),
+  5,149 to 13,084 bytes.
+  - **Growth, measured** with the real writer: about 6.3 KB per row group. One row group of 1,000 rows has a
+    12,830-byte footer; 50 row groups of 1,000 rows have 322,706 bytes.
+  - **Production size, an estimate (not measured):** a 384 MiB file at the default 50,000 rows per row group, at
+    63 to 17.5 bytes per row, has about 130 to 460 row groups. That gives a footer of about 0.8 to 2.9 MB. The
+    16 MiB default leaves at least five times that.
+  - **Opening and checking** took 0.17 ms for one row group and 2.8 ms for 50 (laptop, release build, warm cache).
+    Laptop numbers are not server numbers.
+
 ## 6. Version history
 
 | Version | Step | Change |

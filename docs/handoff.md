@@ -1,41 +1,48 @@
-# Handoff: Phase 2, part 2.1a (catalog pruning); next 2.1b
+# Handoff: Phase 2, part 2.1b (opening pruned segments safely); next 2.2a
 
 ## Exact state (5 Dec 2026)
 
-- **2.0b3 (`079a065`):** the CI result is reported in the conversation. 2.1a is pushed only once it is green.
-- **2.1 was split:** 2.1a is catalog pruning; 2.1b is the row-group metadata.
-- **2.1a** is committed and its CI result is reported in the conversation.
-  - **New crate `crates/search-core`:** `prune()` and `prune_in()`.
-    - **Input:** tenants (1–64), event types (1–16) and an inclusive event-time window.
-    - **Output:** the matching segments from `isp_catalog.searchable_segments`, with path, window, late flag, time
-      bounds, size, rows, row groups and SHA-256. They come from one read-only `REPEATABLE READ` snapshot, whose time
-      is returned.
-    - **Refusals:** more matches than the caller's limit is an error, never a shorter list; `_selftest` and malformed
-      ids are refused before any query.
-  - **Migration 13:** a CHECK that a segment's events span less than its window.
-    - The writer and the reconciler already enforce it, so pruning bounds the index scan to `[from - 15 min, to]`.
-    - It is checked against existing rows when applied: a catalog holding the writer's segments passes. A catalog
-      with one bad row fails and is left unchanged, tested.
-    - `catalog_writer` cannot register a breaking row.
-  - **Measured with EXPLAIN** on 77,760 synthetic catalog rows (3 tenants × 90 days of 5-minute segments), one hour
-    on day 60:
-    - the index `segments_search_idx`, with both bounds in its index condition, and no sequential scan;
-    - 12 segments, 5 buffer blocks;
-    - without the lower bound, 156 blocks.
+- **2.1a (`3265335`):** CI green on every job, reported in the conversation. 2.1b is pushed only after that.
+- **2.1b** is committed and its CI result is reported in the conversation.
+  - **New module `crates/search-core/src/segment_file.rs`:** `DataRoot::open` and `DataRoot::open_segment`.
+    - **Path:** the catalog's relative path is checked before any system call. These are refused: an absolute
+      path, `.`, `..`, a hidden component, an empty component, a control character, and a path not ending in
+      `.parquet`.
+    - **Opening:** `openat2` from the data root, with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, non-blocking.
+    - **Checked against the catalog row:**
+      - a regular file of the catalog's size, with both magic bytes;
+      - a footer of at most 16 MiB (configurable), and its `isp.*` keys: tenant, event type, window, late flag and
+        versions;
+      - rows, row groups and codec;
+      - exact event-time statistics in every row group, whose bounds equal the catalog's;
+      - column chunks inside the file.
+    - **Returns:** the open file (later reads use it, never the path again), the footer, and per row group the
+      rows, exact event-time range and compressed bytes.
+    - **On failure:** `Unavailable` with a `Reason`, for the answer's `segment_unavailable`.
+    - **SHA-256:** `SegmentFile::verify_sha256`, on request only (ADR 0030 item 4). Its cost per query is measured
+      in 2.2a.
+  - **Measured:**
+    - footers grow about 6.3 KB per row group: 12,830 bytes for one, 322,706 for 50;
+    - estimate for a 384 MiB production file: 0.8 to 2.9 MB;
+    - opening and checking take 0.17 ms for one row group and 2.8 ms for 50, on the laptop.
   - **Tests:**
-    - **Unit:** 3, for validation.
-    - **search-core against PostgreSQL:** 10, now part of `make test-integration` and the CI job "catalog integration
-      tests". They cover late arrivals, superseded, uncatalogued and quarantined segments, a segment published
-      during the query, day, month and year boundaries, empty windows and a tenant without data, inclusive bounds,
-      tenants, event types and `_selftest` kept apart, the segment cap, and the EXPLAIN check.
-    - **Catalog:** 1 new test for migration 13.
-    - **Mutation check:** without the lower bound, the EXPLAIN test fails.
-  - **Version 13 in other tests:** the catalog tests now expect 13. `scripts/e2e_deploy.py` reads the newest
-    migration from `migrations/` instead of hard-coding 12. It is not run locally or in CI (the Step 1.12c deploy
-    test).
-- **Open for the owner:** ADRs 0030, 0031 and 0032 are still marked Proposed. 2.1a follows the prompt's 2.1 text and
-  ADR 0030 item 4.
-- **Next: 2.1b**, after the owner's "go": safe paths, the footer checked against the catalog, and row-group metadata.
+    - **Unit:** 2, for the path rules.
+    - **Files, without PostgreSQL** (`tests/files.rs`, part of `make check`): 7. They cover:
+      - the row groups of real writer output, including a late file;
+      - unsafe paths, each naming a real copy of the file;
+      - symlinks leaving the root: absolute, relative, through a directory, and an absolute one pointing inside;
+      - a symlink inside the root, followed and still checked (another tenant's file is refused);
+      - 12 catalog fields that differ from the footer, and the size;
+      - a missing file, a directory, a FIFO (refused at once), a truncated file, a file that is not Parquet, a
+        footer longer than the file, a blanked footer, an encrypted footer and the footer limit;
+      - a changed byte that only the SHA-256 catches.
+    - **Against PostgreSQL:** 1 more, 11 in all. Rows from the real catalog agree with real footers, and a drifted
+      catalog row makes that segment unavailable, and only that one.
+    - **Mutation checks:** without `RESOLVE_BENEATH`, without the path check, or without `O_NONBLOCK`, exactly the
+      matching test fails. The FIFO test fails after its 10-second limit instead of hanging.
+- **Open for the owner:** ADRs 0030, 0031 and 0032 are still marked Proposed. 2.1b follows ADR 0030 item 4 and is
+  stricter in two places, recorded in the ADR: hidden path components are refused, and so are absolute symlinks.
+- **Next: 2.2a** (the lookup index benchmark), after the owner's "go".
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
@@ -49,6 +56,18 @@
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
+
+**2.1a (5 Dec 2026, `3265335`, CI green):** catalog pruning in `crates/search-core`, and migration 13.
+- **`prune()`:** lists the segments of the caller's tenants and event types that overlap an inclusive event-time
+  window.
+  - **Source:** `searchable_segments`, in one read-only `REPEATABLE READ` snapshot whose time is returned.
+  - **Refusals:** more matches than allowed is an error; `_selftest` and malformed ids are refused before any
+    query.
+- **Migration 13:** a segment's events span less than its window, so the index scan is bounded on both sides.
+  - **EXPLAIN** on 77,760 synthetic rows: 5 buffer blocks, against 156 without the lower bound.
+- **Tests:** 3 unit, 10 against PostgreSQL, and 1 catalog test for migration 13.
+- **Version 13 elsewhere:** the catalog tests expect it. `scripts/e2e_deploy.py` reads the newest migration from
+  `migrations/`; that is the Step 1.12c deploy test, not run locally or in CI.
 
 **2.0b3 (5 Dec 2026, `079a065`):** the Playwright MCP for the agent.
 - **Image:** the official `mcr.microsoft.com/playwright/mcp:v0.0.86`, pinned by digest, registered in Claude Code's

@@ -1,4 +1,4 @@
-//! Catalog pruning against a real PostgreSQL (part 2.1a). Run with `make test-integration`. Every test has its own
+//! Catalog pruning (part 2.1a) and opening the pruned segments (part 2.1b) against a real PostgreSQL. Run with `make test-integration`. Every test has its own
 //! database and sandbox. Segments are written by the real segment writer and registered by the real catalog code,
 //! except where a test needs tens of thousands of catalog rows (written by SQL, marked "synthetic").
 
@@ -11,7 +11,9 @@ use common::canonical::v1::{CanonicalEvent, IngestRef};
 use pbjson_types::Timestamp;
 use postgres::types::{FromSql, Type};
 use postgres::{Client, IsolationLevel};
-use search_core::{PruneError, PruneRequest, prune, prune_in};
+use search_core::{
+    DEFAULT_MAX_FOOTER_BYTES, DataRoot, PruneError, PruneRequest, Reason, prune, prune_in,
+};
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 
 const ADMIN: &str = "isp_dev_admin";
@@ -713,5 +715,71 @@ fn the_search_index_is_used_and_the_scan_stays_near_the_window() {
     assert!(
         blocks * 5 < unbounded_blocks,
         "the bound must cut the work: {blocks} vs {unbounded_blocks} blocks"
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn catalogued_segments_open_and_agree_with_their_footers() {
+    let db = TestDb::new("open");
+    db.tenants(&["tenant-a", "tenant-b"]);
+    for (writer, tenant) in [("w1", "tenant-a"), ("w2", "tenant-b")] {
+        let mut events: Vec<_> = (0..300u64)
+            .map(|i| on_time(tenant, i, T0 + i64::try_from(i).expect("small")))
+            .collect();
+        events.push(on_time(tenant, 300, T0 + 1200));
+        events.push(event(tenant, 301, T0 + 120, T0 + 1260));
+        db.write(writer, events, true);
+    }
+    let window = request(&["tenant-a", "tenant-b"], T0 * NS, (T0 + 1200) * NS);
+    let mut reader = db.reader();
+    let found = prune(&mut reader, &window).expect("prune");
+    assert_eq!(
+        found.segments.len(),
+        6,
+        "per tenant: two windows and a late file: {found:?}"
+    );
+    // Rows from the real catalog agree with the real footers: tenant, event type, window, versions, codec, rows.
+    let root = DataRoot::open(&db.root(), DEFAULT_MAX_FOOTER_BYTES).expect("data root");
+    for segment in &found.segments {
+        let file = root.open_segment(segment).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            file.row_groups.iter().map(|g| g.rows).sum::<u64>(),
+            segment.row_count.unsigned_abs()
+        );
+        assert_eq!(
+            file.row_groups.len(),
+            usize::try_from(segment.row_groups).expect("count")
+        );
+        file.verify_sha256().expect("checksum");
+    }
+    // A catalog row that drifts from its file makes that segment unavailable, and only that one.
+    let drifted = found
+        .segments
+        .iter()
+        .find(|s| s.tenant_id == "tenant-a" && !s.is_late && s.window_start_seconds == T0)
+        .expect("segment");
+    db.admin()
+        .execute(
+            "UPDATE isp_catalog.segments SET row_count = row_count + 1 WHERE segment_id::text = $1",
+            &[&drifted.segment_id],
+        )
+        .expect("update");
+    let again = prune(&mut reader, &window).expect("prune");
+    assert_eq!(again.segments.len(), 6);
+    let refused: Vec<_> = again
+        .segments
+        .iter()
+        .filter_map(|s| root.open_segment(s).err())
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].segment_id, drifted.segment_id);
+    assert!(
+        matches!(
+            refused[0].reason,
+            Reason::FooterDiffers { field: "rows", .. }
+        ),
+        "{}",
+        refused[0]
     );
 }

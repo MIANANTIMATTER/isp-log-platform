@@ -70,6 +70,11 @@ times overlap a window, both ends inclusive.
     5 buffer blocks.
   - The same index without the lower bound reads 156 blocks, the tenant's whole history before the window.
 
+**Opening a pruned segment** (part 2.1b): before a file is read, its path is resolved below `storage.data_root`, and
+its size and Parquet footer are checked against this row: tenant, event type, window, late flag, versions, rows, row
+groups, event-time bounds and codec. See `docs/schema/segment-v1.md`, section 5a. A row that disagrees with its file
+makes that segment unavailable. The search reports it and never reads that file.
+
 `catalog_writer` may read, insert and update the two checkpoint tables, and `catalog_auditor` may read them.
 `topic` in both tables is `<name>:<topic id>`, so a recreated topic starts again from offset 0.
 

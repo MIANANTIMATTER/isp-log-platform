@@ -1,14 +1,22 @@
 //! `search-core`: what `isp-search` (ADR 0030) needs below its request layer.
 //!
-//! Part 2.1a is **catalog pruning**: given tenants, event types and an event-time window, list the segments that can
-//! hold matching rows. The list comes only from `isp_catalog.searchable_segments`, so it never holds a quarantined,
-//! superseded, uncatalogued or self-test segment, and it comes from one read-only catalog snapshot whose time is
-//! reported. More matches than the caller allows are refused, never cut short silently.
+//! - **Catalog pruning** (part 2.1a, `prune`): given tenants, event types and an event-time window, list the
+//!   segments that can hold matching rows. The list comes only from `isp_catalog.searchable_segments`, so it never
+//!   holds a quarantined, superseded, uncatalogued or self-test segment, and it comes from one read-only catalog
+//!   snapshot whose time is reported. More matches than the caller allows are refused, never cut short silently.
+//! - **Opening a segment** (part 2.1b, `segment_file`): the catalog's path, resolved by the kernel below the data
+//!   root; the file's size and Parquet footer checked against the catalog row; its row groups with their rows and
+//!   exact event-time ranges. A segment that fails is reported as unavailable, with the reason.
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod prune;
+pub mod segment_file;
 
 pub use prune::{
     LONGEST_WINDOW_NS, MAX_EVENT_TYPES, MAX_SEGMENTS, MAX_TENANTS, PruneError, PruneRequest,
     Pruned, SegmentRef, explain, prune, prune_in,
+};
+pub use segment_file::{
+    DEFAULT_MAX_FOOTER_BYTES, DataRoot, Reason, RowGroupInfo, SegmentFile, Unavailable,
+    check_relative_path,
 };

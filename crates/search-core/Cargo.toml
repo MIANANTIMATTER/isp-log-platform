@@ -1,7 +1,7 @@
 [package]
 name = "search-core"
 version = "0.1.0"
-description = "What isp-search needs below its request layer (ADR 0030). Part 2.1a: catalog pruning."
+description = "What isp-search needs below its request layer (ADR 0030): catalog pruning, safe segment opening."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,11 +12,14 @@ name = "search_core"
 path = "src/lib.rs"
 
 [dependencies]
+parquet.workspace = true
 postgres.workspace = true
+rustix.workspace = true
+segment-writer.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 catalog.workspace = true
 common.workspace = true
 pbjson-types.workspace = true
-segment-writer.workspace = true
 serde_json.workspace = true
