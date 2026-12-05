@@ -9,6 +9,11 @@
   blocks), ADR 0018 (admission flag), ADR 0025 (resource priority), ADR 0028 (self-test tenant)
 - **Changes (when built):** a new crate `search-core` (2.1), a new service `isp-search` (2.3), a migration for a
   search-only database role (2.4a), systemd unit and RPM (2.3b, 2.10a)
+- **Built so far:**
+  - **2.1a:** `search-core` catalog pruning through `searchable_segments`, from one read-only snapshot. Too many
+    matches is an error, never a shorter list.
+  - **Migration 13:** a segment's events span less than its window, so pruning bounds its index scan by the longest
+    window (`docs/schema/catalog-v1.md`).
 
 ## Context
 

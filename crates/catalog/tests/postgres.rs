@@ -231,7 +231,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 12));
+    assert_eq!((again.applied, again.version), (0, 13));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -274,7 +274,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (12, 12));
+    assert_eq!((report.applied, report.version), (13, 13));
 }
 
 #[test]
@@ -1182,7 +1182,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=12 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=13 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);
@@ -1774,4 +1774,67 @@ fn quarantine_listing_export_and_replay_leave_out_the_selftest() {
     let claimed = catalog::quarantine::claim(&mut writer, "NO_PARSER", None, "run1", "e2e", 10)
         .expect("claim");
     assert_eq!(claimed.len(), 2);
+}
+
+/// Migration 13 (part 2.1a): search bounds its index scan by the longest window, so a segment whose events span
+/// its window or more must never be in the catalog.
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_segment_whose_events_outlast_its_window_is_refused() {
+    const MIGRATION: &str = include_str!("../../../migrations/0013_segment_event_span.sql");
+    let db = TestDb::new("span");
+    db.add_tenant();
+    db.publish_registered();
+    let segments = db.count("SELECT count(*) FROM isp_catalog.segments");
+    assert!(segments > 0);
+
+    // Applied to a catalog that already holds segments from the writer (as on the pilot): it passes.
+    let mut admin = db.admin();
+    admin
+        .batch_execute("ALTER TABLE isp_catalog.segments DROP CONSTRAINT segments_event_span_check")
+        .expect("drop to replay");
+    admin
+        .batch_execute(MIGRATION)
+        .expect("existing segments hold");
+
+    // A row that breaks it, added while the constraint is absent: the migration fails and changes nothing.
+    admin
+        .batch_execute(
+            "ALTER TABLE isp_catalog.segments DROP CONSTRAINT segments_event_span_check;
+             UPDATE isp_catalog.segments SET event_time_max_ns = event_time_min_ns + 300000000000
+             WHERE segment_id = (SELECT min(segment_id::text)::uuid FROM isp_catalog.segments)",
+        )
+        .expect("break one row");
+    let mut tx = admin.transaction().expect("tx");
+    let error = tx.batch_execute(MIGRATION).expect_err("must refuse");
+    assert_eq!(error.code().map(|c| c.code()), Some("23514"), "{error}");
+    drop(tx);
+    let constraints: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM pg_constraint WHERE conname = 'segments_event_span_check'",
+            &[],
+        )
+        .expect("constraints")
+        .get(0);
+    assert_eq!(constraints, 0, "the failed migration left nothing behind");
+    admin
+        .batch_execute(
+            "UPDATE isp_catalog.segments SET event_time_max_ns = event_time_min_ns WHERE event_time_max_ns - event_time_min_ns >= 300000000000",
+        )
+        .expect("repair");
+    admin.batch_execute(MIGRATION).expect("re-add");
+
+    // The writer's role cannot register such a segment.
+    let mut writer = db.login("catalog_writer");
+    let error = writer
+        .batch_execute(&format!(
+            "INSERT INTO isp_catalog.segments (tenant_id, event_type, schema_version, segment_format_version,
+                window_start, window_minutes, is_late, event_time_min_ns, event_time_max_ns, relative_path, size_bytes,
+                row_count, row_groups, raw_log_bytes, sha256, codec, zstd_level, writer_id, writer_sequence,
+                parser_versions, idempotency_key)
+             VALUES ('{TENANT}', 'nat_translation', 1, 2, to_timestamp(0), 5, false, 0, 300000000000, 'x/a.parquet',
+                1, 1, 1, 0, repeat('a', 64), 'zstd', 3, 'w9', 1, ARRAY['p@1.0.0'], repeat('b', 64))"
+        ))
+        .expect_err("refused");
+    assert_eq!(error.code().map(|c| c.code()), Some("23514"), "{error}");
 }

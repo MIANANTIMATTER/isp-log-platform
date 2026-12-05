@@ -71,6 +71,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "selftest_tenant",
         sql: include_str!("../../../migrations/0012_selftest_tenant.sql"),
     },
+    Migration {
+        version: 13,
+        name: "segment_event_span",
+        sql: include_str!("../../../migrations/0013_segment_event_span.sql"),
+    },
 ];
 
 const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);

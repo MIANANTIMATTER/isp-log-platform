@@ -41,6 +41,9 @@ import deploy_image  # noqa: E402
 import e2e_pipeline  # noqa: E402
 import e2e_forward as e  # noqa: E402
 
+# The newest catalog migration, as deploy.sh writes it into a bundle's SCHEMA_VERSION.
+NEWEST_MIGRATION = max(int(p.name[:4]) for p in (e.ROOT / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
+
 VERSION = "0.1.0"
 MOUNTS = ["/data/parquet", "/data/quarantine", "/var/lib/kafka", "/var/lib/pgsql", "/srv/log-archive"]
 DEPLOY = ("PATH=/shim:$PATH bash /var/tmp/isp-deploy/deploy.sh --target pilot --version 0.1.0 --local "
@@ -280,7 +283,8 @@ def services(cid):
         "topics_match_the_config": kafka,
         "loopback_only": "[ $(ss -Hltn | awk '$4 ~ /:(9092|9093|5432)$/' | wc -l) -ge 3 ] && "
                          "! ss -Hltn | awk '$4 ~ /:(9092|9093|5432)$/ {print $4}' | grep -Evq '127\\.0\\.0\\.1'",
-        "schema_version_12": query("SELECT max(version) FROM isp_catalog.schema_migrations") + " | grep -qx 12",
+        "schema_version_newest": query("SELECT max(version) FROM isp_catalog.schema_migrations")
+                                 + f" | grep -qx {NEWEST_MIGRATION}",
         "migrator_not_superuser":
             query("SELECT rolsuper FROM pg_roles WHERE rolname = 'isp_log_migrator'") + " | grep -qx f",
         "service_roles_log_in": login("isp_log_writer", "catalog-password") + " && "
@@ -481,7 +485,7 @@ def version_rollback_case(bundle, bin_dir, work):
         if first != 0 or versions() != ["0.1.1"]:
             return {"case": "roll back a version", "passed": False, "deploy_exit": first, "versions": versions(),
                     "output": text[-2500:]}
-        # The refused case: the catalog is at migration 12, the bundle says its newest is 11.
+        # The refused case: the catalog is at the newest migration, the bundle says its newest is 11.
         sh("cp -a /bundle-prev /var/tmp/prev-11 && cp -a /var/tmp/isp-deploy/examples /var/tmp/prev-11/ 2>/dev/null; "
            "cd /var/tmp/prev-11 && echo 11 > SCHEMA_VERSION && find rpms bin VERSION SCHEMA_VERSION -type f -print0 "
            "| sort -z | xargs -0 sha256sum > SHA256SUMS")

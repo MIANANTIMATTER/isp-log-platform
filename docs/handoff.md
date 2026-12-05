@@ -1,24 +1,41 @@
-# Handoff: Phase 2, part 2.0b3 (the Playwright MCP); next 2.1
+# Handoff: Phase 2, part 2.1a (catalog pruning); next 2.1b
 
 ## Exact state (5 Dec 2026)
 
-- **2.0b2b (`5a327b1`):** the CI result is reported in the conversation. 2.0b3 is pushed only once it is green.
-- **2.0b3 is done.** The Playwright MCP is set up for the agent in Claude Code's local scope (`~/.claude.json`, not
-  in the repository):
-  - the official image `mcr.microsoft.com/playwright/mcp:v0.0.86`, pinned by digest;
-  - the command exactly as the owner approved it, recorded in `docs/dev-setup.md`;
-  - the owner approved steps 1–3, then re-approved the command with one change: the `/home/node` tmpfs belongs to
-    uid 1000. Without it, Chromium aborts at launch.
-- **The boundary:** `make ui-stack` now creates the internal Docker network `isp-ui-mcp`, and nginx joins it as
-  `ui`.
-  - Tested from that network: only `ui:8080` answers. The internet, the gateway, the bridge,
-    `host.docker.internal` and the host's published ports are unreachable.
-  - A probe over MCP's stdio protocol, with the approved command: it opened `http://ui:8080/mockups/overview.html`
-    and saved a screenshot to `~/isp-handoff/mcp-output`. The browser refused `example.com`, the host port and
-    a public internet address.
-- **For the agent:** the MCP's tools appear in Claude Code after `/mcp` reconnects or in a new session.
-  `make ui-stack` must be running first.
-- **Next: 2.1**, after the owner's "go" (see `docs/phase2-design-gate.md` section 7 and the prompt's part list).
+- **2.0b3 (`079a065`):** the CI result is reported in the conversation. 2.1a is pushed only once it is green.
+- **2.1 was split:** 2.1a is catalog pruning; 2.1b is the row-group metadata.
+- **2.1a** is committed and its CI result is reported in the conversation.
+  - **New crate `crates/search-core`:** `prune()` and `prune_in()`.
+    - **Input:** tenants (1–64), event types (1–16) and an inclusive event-time window.
+    - **Output:** the matching segments from `isp_catalog.searchable_segments`, with path, window, late flag, time
+      bounds, size, rows, row groups and SHA-256. They come from one read-only `REPEATABLE READ` snapshot, whose time
+      is returned.
+    - **Refusals:** more matches than the caller's limit is an error, never a shorter list; `_selftest` and malformed
+      ids are refused before any query.
+  - **Migration 13:** a CHECK that a segment's events span less than its window.
+    - The writer and the reconciler already enforce it, so pruning bounds the index scan to `[from - 15 min, to]`.
+    - It is checked against existing rows when applied: a catalog holding the writer's segments passes. A catalog
+      with one bad row fails and is left unchanged, tested.
+    - `catalog_writer` cannot register a breaking row.
+  - **Measured with EXPLAIN** on 77,760 synthetic catalog rows (3 tenants × 90 days of 5-minute segments), one hour
+    on day 60:
+    - the index `segments_search_idx`, with both bounds in its index condition, and no sequential scan;
+    - 12 segments, 5 buffer blocks;
+    - without the lower bound, 156 blocks.
+  - **Tests:**
+    - **Unit:** 3, for validation.
+    - **search-core against PostgreSQL:** 10, now part of `make test-integration` and the CI job "catalog integration
+      tests". They cover late arrivals, superseded, uncatalogued and quarantined segments, a segment published
+      during the query, day, month and year boundaries, empty windows and a tenant without data, inclusive bounds,
+      tenants, event types and `_selftest` kept apart, the segment cap, and the EXPLAIN check.
+    - **Catalog:** 1 new test for migration 13.
+    - **Mutation check:** without the lower bound, the EXPLAIN test fails.
+  - **Version 13 in other tests:** the catalog tests now expect 13. `scripts/e2e_deploy.py` reads the newest
+    migration from `migrations/` instead of hard-coding 12. It is not run locally or in CI (the Step 1.12c deploy
+    test).
+- **Open for the owner:** ADRs 0030, 0031 and 0032 are still marked Proposed. 2.1a follows the prompt's 2.1 text and
+  ADR 0030 item 4.
+- **Next: 2.1b**, after the owner's "go": safe paths, the footer checked against the catalog, and row-group metadata.
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
@@ -32,6 +49,15 @@
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
+
+**2.0b3 (5 Dec 2026, `079a065`):** the Playwright MCP for the agent.
+- **Image:** the official `mcr.microsoft.com/playwright/mcp:v0.0.86`, pinned by digest, registered in Claude Code's
+  local scope (`~/.claude.json`, not in the repository). The command is the one the owner approved, re-approved with
+  one fix (the `/home/node` tmpfs belongs to uid 1000; otherwise Chromium aborts at launch).
+- **Boundary:** `make ui-stack` creates the internal Docker network `isp-ui-mcp`; from it only `http://ui:8080`
+  answers.
+- **Probe:** with the approved command, it opened a mockup, saved a screenshot to `~/isp-handoff/mcp-output` and
+  refused outside addresses. Details are in `docs/dev-setup.md`.
 
 **2.0b2 (5 Dec 2026), split in two:**
 - **2.0b2a (`85201e3`, CI green):** `scripts/ui_seed.py` makes the fictional UI seed, about 55 s at full size.

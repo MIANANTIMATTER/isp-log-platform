@@ -43,6 +43,12 @@
 - `relative_path` is relative to `storage.data_root`, so a request can never supply a file path.
 - `status` is `published` or `quarantined`. A quarantined row always has a reason:
   `missing_file`, `size_mismatch`, `manifest_mismatch` or `checksum_mismatch`.
+- **A segment's events span less than its window** (migration 13, part 2.1a):
+  `event_time_max_ns - event_time_min_ns < window_minutes × 60 s`.
+  - The writer and the reconciler already refuse a segment with a row outside its window. The catalog now refuses
+    one as well, even from `catalog_writer`.
+  - Search relies on it. Windows are at most 15 minutes, so a segment that overlaps a window `[from, to]` has
+    `event_time_min_ns` in `[from - 15 min, to]`, and pruning bounds the index scan on both sides.
 
 ## What search can see
 
@@ -51,6 +57,18 @@ Search reads the views `searchable_segments` and `searchable_segment_ip_ranges`,
 filter by the caller's tenant (ADR 0010).
 
 A segment with no row for an IP column **must not be pruned by that column**.
+
+**Pruning** (`crates/search-core`, part 2.1a) lists the segments of the caller's tenants and event types whose event
+times overlap a window, both ends inclusive.
+- **Snapshot:** the list comes from one read-only `REPEATABLE READ` snapshot, and its time is returned. A segment
+  registered after it is in no part of that answer.
+- **Too many matches:** more than the caller's limit is an error (`TooManySegments`), never a shorter list.
+- **The self-test tenant** (`_selftest`) is refused as a request and is not in the views.
+- **The index used** is `segments_search_idx`, bounded on `event_time_min_ns` from both sides; a test proves it with
+  EXPLAIN.
+  - Measured on 77,760 synthetic catalog rows (3 tenants, 90 days of 5-minute segments), one hour on day 60:
+    5 buffer blocks.
+  - The same index without the lower bound reads 156 blocks, the tenant's whole history before the window.
 
 `catalog_writer` may read, insert and update the two checkpoint tables, and `catalog_auditor` may read them.
 `topic` in both tables is `<name>:<topic id>`, so a recreated topic starts again from offset 0.

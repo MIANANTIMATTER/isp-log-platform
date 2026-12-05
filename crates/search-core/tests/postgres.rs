@@ -1,0 +1,717 @@
+//! Catalog pruning against a real PostgreSQL (part 2.1a). Run with `make test-integration`. Every test has its own
+//! database and sandbox. Segments are written by the real segment writer and registered by the real catalog code,
+//! except where a test needs tens of thousands of catalog rows (written by SQL, marked "synthetic").
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use catalog::{CatalogConfig, CatalogSink, ReconcileOptions, migrate, reconcile};
+use common::canonical::v1::{CanonicalEvent, IngestRef};
+use pbjson_types::Timestamp;
+use postgres::types::{FromSql, Type};
+use postgres::{Client, IsolationLevel};
+use search_core::{PruneError, PruneRequest, prune, prune_in};
+use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
+
+const ADMIN: &str = "isp_dev_admin";
+const NAT: &str = "nat_translation";
+const NS: i64 = 1_000_000_000;
+/// 2026-11-18T19:20:00Z, on a 15-minute boundary.
+const T0: i64 = 1_795_029_600;
+
+fn pg_password() -> String {
+    std::env::var("ISP_DEV_PG_PASSWORD").expect("run through make test-integration")
+}
+
+fn pg_port() -> u16 {
+    std::env::var("ISP_TEST_PG_PORT").map_or(55432, |p| p.parse().expect("port"))
+}
+
+struct TestDb {
+    name: String,
+    dir: PathBuf,
+    password_file: PathBuf,
+}
+
+impl TestDb {
+    fn new(test: &str) -> Self {
+        let name = format!("it_search_{test}_{}", std::process::id());
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clean");
+        }
+        fs::create_dir_all(dir.join("data")).expect("sandbox");
+        let password_file = dir.join("password");
+        fs::write(&password_file, format!("{}\n", pg_password())).expect("password");
+        fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let db = Self {
+            name,
+            dir,
+            password_file,
+        };
+        db.config_for("isp_log_catalog", ADMIN)
+            .connect()
+            .expect("admin")
+            .batch_execute(&format!("CREATE DATABASE {}", db.name))
+            .expect("create database");
+        migrate(&mut db.admin()).expect("migrate");
+        db
+    }
+
+    fn config_for(&self, database: &str, user: &str) -> CatalogConfig {
+        CatalogConfig {
+            host: "127.0.0.1".to_owned(),
+            port: pg_port(),
+            database: database.to_owned(),
+            user: user.to_owned(),
+            password_file: self.password_file.clone(),
+            sslmode: "disable".to_owned(),
+            data_root: self.root(),
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    fn admin(&self) -> Client {
+        self.config_for(&self.name, ADMIN).connect().expect("admin")
+    }
+
+    /// A login holding only the given group role.
+    fn login(&self, group: &str) -> Client {
+        let user = format!("it_search_{group}");
+        self.admin()
+            .batch_execute(&format!(
+                "DO $$ BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{user}') THEN
+                        CREATE ROLE {user} LOGIN;
+                    END IF;
+                 END $$;
+                 ALTER ROLE {user} PASSWORD '{}';
+                 GRANT {group} TO {user};",
+                pg_password()
+            ))
+            .expect("login role");
+        self.config_for(&self.name, &user).connect().expect("login")
+    }
+
+    /// Search's role: it can read only the searchable views.
+    fn reader(&self) -> Client {
+        self.login("catalog_reader")
+    }
+
+    fn tenants(&self, ids: &[&str]) {
+        let mut admin = self.admin();
+        for id in ids {
+            admin
+                .execute(
+                    "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ($1)",
+                    &[id],
+                )
+                .expect("tenant");
+        }
+    }
+
+    /// Writes events with the real segment writer. Registered through the real catalog sink, or left on disk only.
+    fn write(&self, writer_id: &str, events: Vec<CanonicalEvent>, registered: bool) {
+        let mut config = SegmentConfig::new(self.root());
+        config.writer_id = writer_id.to_owned();
+        config.allowed_lateness_seconds = 0;
+        let mut writer = SegmentWriter::new(config).expect("writer");
+        if registered {
+            let sink = CatalogSink::new(self.login("catalog_writer"), self.root());
+            writer = writer.with_sink(Box::new(sink));
+        }
+        for event in events {
+            writer.push(event).expect("push");
+        }
+        writer.finish().expect("finish");
+    }
+
+    /// Synthetic catalog rows (no files): one 5-minute segment every `step` seconds from `start`.
+    fn synthetic(&self, tenant: &str, event_type: &str, start: i64, count: i64, step: i64) {
+        self.admin()
+            .execute(
+                "INSERT INTO isp_catalog.segments (tenant_id, event_type, schema_version, segment_format_version,
+                    window_start, window_minutes, is_late, event_time_min_ns, event_time_max_ns, relative_path,
+                    size_bytes, row_count, row_groups, raw_log_bytes, sha256, codec, zstd_level, writer_id,
+                    writer_sequence, parser_versions, idempotency_key)
+                 SELECT $1::text, $2::text, 1, 2, to_timestamp(w), 5, false, w * 1000000000, w * 1000000000 + 299000000000,
+                    format('tenant=%s/event_type=%s/synthetic/%s.parquet', $1, $2, w), 1000, 10, 1, 100,
+                    encode(sha256(convert_to('f' || $1 || $2 || w, 'UTF8')), 'hex'), 'zstd', 3, 'synthetic', w,
+                    ARRAY['synthetic@0.0.0'], encode(sha256(convert_to('k' || $1 || $2 || w, 'UTF8')), 'hex')
+                 FROM generate_series($3::bigint, $3::bigint + ($4::bigint - 1) * $5::bigint, $5::bigint) AS w",
+                &[&tenant, &event_type, &start, &count, &step],
+            )
+            .expect("synthetic segments");
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = self.config_for("isp_log_catalog", ADMIN).connect() {
+            let _ = admin.batch_execute(&format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.name
+            ));
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn base_event() -> CanonicalEvent {
+    let text = include_str!("../../../tests/fixtures/mikrotik/udp-snat-basic.expected.json");
+    let v: serde_json::Value = serde_json::from_str(text).expect("fixture");
+    serde_json::from_value(v["events"][0].clone()).expect("event")
+}
+
+/// One fictional event of `tenant` at `event_time`, received at `receive_time` (seconds).
+fn event(tenant: &str, position: u64, event_time: i64, receive_time: i64) -> CanonicalEvent {
+    let mut e = base_event();
+    e.tenant_id = tenant.to_owned();
+    e.event_time_utc = Some(Timestamp {
+        seconds: event_time,
+        nanos: 0,
+    });
+    e.receive_time_utc = Some(Timestamp {
+        seconds: receive_time,
+        nanos: 0,
+    });
+    e.ingest_ref = Some(IngestRef {
+        stream: format!("test-{tenant}"),
+        position,
+    });
+    e.event_id = format!("test-{tenant}@{position}");
+    e.validation_flags.retain(|f| *f < 5);
+    e
+}
+
+fn on_time(tenant: &str, position: u64, at: i64) -> CanonicalEvent {
+    event(tenant, position, at, at)
+}
+
+fn request(tenants: &[&str], from: i64, to: i64) -> PruneRequest {
+    PruneRequest {
+        tenants: tenants.iter().map(|t| (*t).to_owned()).collect(),
+        event_types: vec![NAT.to_owned()],
+        from_ns: from,
+        to_ns: to,
+        max_segments: 10_000,
+    }
+}
+
+fn paths(client: &mut Client, r: &PruneRequest) -> Vec<String> {
+    prune(client, r)
+        .expect("prune")
+        .segments
+        .into_iter()
+        .map(|s| s.relative_path)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn late_arrivals_are_found_with_their_window() {
+    let db = TestDb::new("late");
+    db.tenants(&["tenant-a"]);
+    db.write(
+        "w1",
+        vec![
+            on_time("tenant-a", 1, T0 + 60),
+            // Advances the watermark past T0's window, which closes (lateness 0).
+            on_time("tenant-a", 2, T0 + 1200),
+            // Belongs to T0's window but arrives after it closed: a late segment.
+            event("tenant-a", 3, T0 + 120, T0 + 1260),
+        ],
+        true,
+    );
+    let mut reader = db.reader();
+    let found = prune(
+        &mut reader,
+        &request(&["tenant-a"], T0 * NS, (T0 + 299) * NS),
+    )
+    .expect("prune");
+    let late: Vec<bool> = found.segments.iter().map(|s| s.is_late).collect();
+    assert_eq!(
+        late.len(),
+        2,
+        "the on-time and the late segment of the window: {found:?}"
+    );
+    assert!(late.contains(&true) && late.contains(&false));
+    assert!(found.segments.iter().all(|s| s.window_start_seconds == T0));
+    let late_one = found.segments.iter().find(|s| s.is_late).expect("late");
+    assert_eq!(
+        (late_one.event_time_min_ns, late_one.event_time_max_ns),
+        ((T0 + 120) * NS, (T0 + 120) * NS)
+    );
+    // The later window is not in it, and is found on its own.
+    let later = prune(
+        &mut reader,
+        &request(&["tenant-a"], (T0 + 1200) * NS, (T0 + 1200) * NS),
+    )
+    .expect("prune");
+    assert_eq!(later.segments.len(), 1);
+    assert!(!later.segments[0].is_late);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn only_catalogued_published_segments_are_returned() {
+    let db = TestDb::new("catalogued");
+    db.tenants(&["tenant-a"]);
+    // Two segments on disk, neither registered yet: uncatalogued.
+    db.write(
+        "w1",
+        vec![
+            on_time("tenant-a", 1, T0 + 10),
+            on_time("tenant-a", 2, T0 + 910),
+        ],
+        false,
+    );
+    let window = request(&["tenant-a"], T0 * NS, (T0 + 1799) * NS);
+    let mut reader = db.reader();
+    assert!(
+        paths(&mut reader, &window).is_empty(),
+        "files the catalog does not list are never returned"
+    );
+
+    // The second is superseded: moved under .superseded/, as the writer's sweep does. Reconcile never registers it.
+    let manifests = list_manifests(&db.root()).expect("list");
+    assert_eq!(manifests.len(), 2);
+    let second = manifests
+        .iter()
+        .find(|m| m.to_string_lossy().contains("T1935"))
+        .expect("second window");
+    let parquet = second.with_file_name(
+        second
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .replace(".manifest.json", ".parquet"),
+    );
+    for file in [second.clone(), parquet] {
+        let relative = file
+            .strip_prefix(db.root())
+            .expect("under root")
+            .to_path_buf();
+        let target = db.root().join(".superseded/run-1").join(relative);
+        fs::create_dir_all(target.parent().expect("parent")).expect("dir");
+        fs::rename(&file, &target).expect("supersede");
+    }
+    let report = reconcile(
+        &mut db.login("catalog_writer"),
+        &db.root(),
+        &ReconcileOptions {
+            apply: true,
+            ..ReconcileOptions::default()
+        },
+    )
+    .expect("reconcile");
+    assert_eq!(report.registered, 1, "{}", report.text());
+
+    let found = paths(&mut reader, &window);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("window_start=20261118T1920"), "{found:?}");
+    assert!(found.iter().all(|p| !p.contains(".superseded")));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_quarantined_segment_leaves_the_list_and_returns_when_restored() {
+    let db = TestDb::new("quarantined");
+    db.tenants(&["tenant-a"]);
+    db.write(
+        "w1",
+        vec![
+            on_time("tenant-a", 1, T0 + 10),
+            on_time("tenant-a", 2, T0 + 910),
+        ],
+        true,
+    );
+    let window = request(&["tenant-a"], T0 * NS, (T0 + 1799) * NS);
+    let mut reader = db.reader();
+    assert_eq!(paths(&mut reader, &window).len(), 2);
+
+    let first = list_manifests(&db.root()).expect("list").remove(0);
+    let parquet = first.with_file_name(
+        first
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .replace(".manifest.json", ".parquet"),
+    );
+    let moved = db.dir.join("moved.parquet");
+    fs::rename(&parquet, &moved).expect("move");
+    let apply = ReconcileOptions {
+        apply: true,
+        ..ReconcileOptions::default()
+    };
+    let mut writer = db.login("catalog_writer");
+    assert_eq!(
+        reconcile(&mut writer, &db.root(), &apply)
+            .expect("apply")
+            .quarantined,
+        1
+    );
+    let left = paths(&mut reader, &window);
+    assert_eq!(
+        left.len(),
+        1,
+        "the missing file's segment is out of search: {left:?}"
+    );
+
+    fs::rename(&moved, &parquet).expect("restore");
+    assert_eq!(
+        reconcile(&mut writer, &db.root(), &apply)
+            .expect("restore")
+            .restored,
+        1
+    );
+    assert_eq!(paths(&mut reader, &window).len(), 2);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_segment_published_during_the_query_is_not_mixed_in() {
+    let db = TestDb::new("snapshot");
+    db.tenants(&["tenant-a"]);
+    db.write("w1", vec![on_time("tenant-a", 1, T0 + 10)], true);
+    let window = request(&["tenant-a"], T0 * NS, (T0 + 3599) * NS);
+
+    let mut reader = db.reader();
+    let mut tx = reader
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .expect("snapshot");
+    let first = prune_in(&mut tx, &window).expect("first");
+    assert_eq!(first.segments.len(), 1);
+
+    // Another writer publishes and registers a segment in the same window while the snapshot is open.
+    db.write("w2", vec![on_time("tenant-a", 2, T0 + 1810)], true);
+
+    let again = prune_in(&mut tx, &window).expect("again");
+    assert_eq!(
+        again, first,
+        "the same snapshot gives the same list and time"
+    );
+    tx.commit().expect("end");
+
+    let fresh = prune(&mut reader, &window).expect("fresh");
+    assert_eq!(fresh.segments.len(), 2, "a new snapshot has it");
+    assert!(fresh.snapshot_micros > first.snapshot_micros);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn windows_across_day_month_and_year_boundaries() {
+    let db = TestDb::new("boundaries");
+    db.tenants(&["tenant-a"]);
+    // 2026-11-30T23:59:30Z | 2026-12-01T00:00:30Z, and 2026-12-31T23:59:30Z | 2027-01-01T00:00:30Z.
+    let (month_end, year_end) = (1_796_083_200_i64, 1_798_761_600_i64);
+    db.write(
+        "w1",
+        vec![
+            on_time("tenant-a", 1, month_end - 30),
+            on_time("tenant-a", 2, month_end + 30),
+            on_time("tenant-a", 3, year_end - 30),
+            on_time("tenant-a", 4, year_end + 30),
+        ],
+        true,
+    );
+    let mut reader = db.reader();
+    let across = paths(
+        &mut reader,
+        &request(&["tenant-a"], (month_end - 60) * NS, (month_end + 60) * NS),
+    );
+    assert_eq!(across.len(), 2, "{across:?}");
+    assert!(
+        across[0].contains("year=2026/month=11/day=30/hour=23"),
+        "{across:?}"
+    );
+    assert!(
+        across[1].contains("year=2026/month=12/day=01/hour=00"),
+        "{across:?}"
+    );
+
+    let new_year = paths(
+        &mut reader,
+        &request(&["tenant-a"], (year_end - 60) * NS, (year_end + 60) * NS),
+    );
+    assert_eq!(new_year.len(), 2, "{new_year:?}");
+    assert!(
+        new_year[0].contains("year=2026/month=12/day=31/hour=23"),
+        "{new_year:?}"
+    );
+    assert!(
+        new_year[1].contains("year=2027/month=01/day=01/hour=00"),
+        "{new_year:?}"
+    );
+
+    // The gap between the two events overlaps neither segment's events: nothing is returned.
+    let gap = paths(
+        &mut reader,
+        &request(&["tenant-a"], (month_end - 29) * NS, (month_end + 29) * NS),
+    );
+    assert!(gap.is_empty(), "{gap:?}");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn empty_windows_and_tenants_without_data_give_empty_lists() {
+    let db = TestDb::new("empty");
+    db.tenants(&["tenant-a", "tenant-quiet"]);
+    db.write("w1", vec![on_time("tenant-a", 1, T0 + 10)], true);
+    let mut reader = db.reader();
+    for (name, r) in [
+        (
+            "tenant with no data",
+            request(&["tenant-quiet"], T0 * NS, (T0 + 3599) * NS),
+        ),
+        (
+            "tenant not in the catalog",
+            request(&["tenant-nobody"], T0 * NS, (T0 + 3599) * NS),
+        ),
+        (
+            "window before the data",
+            request(&["tenant-a"], (T0 - 7200) * NS, (T0 - 1) * NS),
+        ),
+        (
+            "window after the data",
+            request(&["tenant-a"], (T0 + 11) * NS, (T0 + 7200) * NS),
+        ),
+    ] {
+        let found = prune(&mut reader, &r).expect(name);
+        assert!(found.segments.is_empty(), "{name}: {found:?}");
+        assert!(
+            found.snapshot_micros > 0,
+            "{name}: the snapshot is stated even when empty"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn bounds_are_inclusive_and_never_widened() {
+    let db = TestDb::new("bounds");
+    db.tenants(&["tenant-a"]);
+    db.write(
+        "w1",
+        vec![
+            on_time("tenant-a", 1, T0 + 100),
+            on_time("tenant-a", 2, T0 + 200),
+        ],
+        true,
+    );
+    let mut reader = db.reader();
+    let (first, last) = ((T0 + 100) * NS, (T0 + 200) * NS);
+    for (name, from, to, want) in [
+        ("exactly the first event", first, first, 1),
+        ("exactly the last event", last, last, 1),
+        ("ends one nanosecond before", first - 600 * NS, first - 1, 0),
+        ("starts one nanosecond after", last + 1, last + 600 * NS, 0),
+        ("between the events", first + 1, last - 1, 1),
+    ] {
+        let found = prune(&mut reader, &request(&["tenant-a"], from, to)).expect(name);
+        assert_eq!(found.segments.len(), want, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn tenants_event_types_and_the_self_test_are_kept_apart() {
+    let db = TestDb::new("apart");
+    db.tenants(&["tenant-a", "tenant-b", "_selftest"]);
+    db.write(
+        "w1",
+        vec![
+            on_time("tenant-a", 1, T0 + 10),
+            on_time("tenant-b", 1, T0 + 20),
+            on_time("_selftest", 1, T0 + 30),
+        ],
+        true,
+    );
+    db.synthetic("tenant-a", "session", T0, 1, 300);
+    let mut reader = db.reader();
+    let window = |tenants: &[&str]| request(tenants, T0 * NS, (T0 + 299) * NS);
+
+    let only_a = prune(&mut reader, &window(&["tenant-a"])).expect("a");
+    assert_eq!(only_a.segments.len(), 1);
+    assert!(
+        only_a
+            .segments
+            .iter()
+            .all(|s| s.tenant_id == "tenant-a" && s.event_type == NAT)
+    );
+
+    let both = prune(&mut reader, &window(&["tenant-a", "tenant-b"])).expect("both");
+    let tenants: Vec<&str> = both.segments.iter().map(|s| s.tenant_id.as_str()).collect();
+    assert_eq!(
+        tenants,
+        ["tenant-a", "tenant-b"],
+        "ordered by earliest event time"
+    );
+
+    let mut sessions = window(&["tenant-a"]);
+    sessions.event_types = vec!["session".to_owned()];
+    let found = prune(&mut reader, &sessions).expect("sessions");
+    assert_eq!(found.segments.len(), 1);
+    assert_eq!(found.segments[0].event_type, "session");
+
+    // The self-test tenant is refused as a request, and its segments are not in the searchable view at all.
+    assert!(matches!(
+        prune(&mut reader, &window(&["_selftest"])),
+        Err(PruneError::Invalid(_))
+    ));
+    let selftest: i64 = reader
+        .query_one(
+            "SELECT count(*) FROM isp_catalog.searchable_segments WHERE tenant_id = '_selftest'",
+            &[],
+        )
+        .expect("view")
+        .get(0);
+    assert_eq!(selftest, 0);
+    let stored: i64 = db
+        .admin()
+        .query_one(
+            "SELECT count(*) FROM isp_catalog.segments WHERE tenant_id = '_selftest'",
+            &[],
+        )
+        .expect("table")
+        .get(0);
+    assert_eq!(
+        stored, 1,
+        "the self-test segment exists; only search cannot see it"
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn more_segments_than_allowed_is_an_error_never_a_short_list() {
+    let db = TestDb::new("cap");
+    db.tenants(&["tenant-a"]);
+    db.synthetic("tenant-a", NAT, T0, 30, 300);
+    let mut reader = db.reader();
+    let mut r = request(&["tenant-a"], T0 * NS, (T0 + 30 * 300) * NS);
+    r.max_segments = 30;
+    assert_eq!(
+        prune(&mut reader, &r)
+            .expect("exactly the limit")
+            .segments
+            .len(),
+        30
+    );
+    r.max_segments = 29;
+    assert!(matches!(
+        prune(&mut reader, &r),
+        Err(PruneError::TooManySegments { limit: 29 })
+    ));
+}
+
+/// EXPLAIN's `json` column, read as its UTF-8 text.
+struct JsonText(String);
+
+impl<'a> FromSql<'a> for JsonText {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(String::from_utf8(raw.to_vec())?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSON
+    }
+}
+
+/// Finds every plan node in EXPLAIN's JSON.
+fn nodes(plan: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+    if let Some(node) = plan
+        .get("Plan")
+        .or_else(|| plan.get("Node Type").map(|_| plan))
+    {
+        out.push(node.clone());
+        if let Some(children) = node.get("Plans").and_then(|p| p.as_array()) {
+            for child in children {
+                nodes(child, out);
+            }
+        }
+    }
+}
+
+fn index_scan(plan_text: &str) -> (Vec<serde_json::Value>, i64) {
+    let plan: serde_json::Value = serde_json::from_str(plan_text).expect("plan json");
+    let mut all = Vec::new();
+    nodes(&plan[0], &mut all);
+    let blocks = plan[0]["Plan"]["Shared Hit Blocks"].as_i64().unwrap_or(0)
+        + plan[0]["Plan"]["Shared Read Blocks"].as_i64().unwrap_or(0);
+    (all, blocks)
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_search_index_is_used_and_the_scan_stays_near_the_window() {
+    let db = TestDb::new("explain");
+    db.tenants(&["tenant-a", "tenant-b", "tenant-c"]);
+    // Synthetic: 90 days of 5-minute segments for each of three tenants, 77,760 catalog rows.
+    let days90 = 90 * 288;
+    for tenant in ["tenant-a", "tenant-b", "tenant-c"] {
+        db.synthetic(tenant, NAT, T0, days90, 300);
+    }
+    db.admin()
+        .batch_execute("ANALYZE isp_catalog.segments")
+        .expect("analyze");
+    let mut reader = db.reader();
+
+    // One hour on day 60.
+    let from = T0 + 60 * 86_400;
+    let r = request(&["tenant-a"], from * NS, (from + 3599) * NS);
+    let found = prune(&mut reader, &r).expect("prune");
+    assert_eq!(found.segments.len(), 12);
+
+    let plan = search_core::explain(&mut reader, &r).expect("explain");
+    let (all, blocks) = index_scan(&plan);
+    let scans: Vec<&serde_json::Value> = all
+        .iter()
+        .filter(|n| n["Index Name"] == "segments_search_idx")
+        .collect();
+    assert_eq!(scans.len(), 1, "the search index is used: {plan}");
+    let condition = scans[0]["Index Cond"].as_str().unwrap_or_default();
+    assert!(
+        condition.contains("event_time_min_ns >=") && condition.contains("event_time_min_ns <="),
+        "both bounds are in the index condition: {condition}"
+    );
+    assert!(
+        all.iter().all(|n| n["Node Type"] != "Seq Scan"),
+        "no sequential scan of the catalog: {plan}"
+    );
+    // PostgreSQL 18 reports actual rows with decimals.
+    let touched = scans[0]["Actual Rows"].as_f64().unwrap_or(f64::MAX);
+    assert!(
+        touched <= 13.0,
+        "the scan returns about the window's segments, not the tenant's history: {touched}"
+    );
+
+    // The same window without the lower bound (what the index would do without migration 13's guarantee) reads
+    // the tenant's whole history before the window. Measured for the report.
+    let unbounded: String = {
+        let row = db
+            .admin()
+            .query_one(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT segment_id FROM isp_catalog.searchable_segments
+                 WHERE tenant_id = ANY($1) AND event_type = ANY($2) AND event_time_min_ns <= $3
+                   AND event_time_max_ns >= $4",
+                &[&r.tenants, &r.event_types, &r.to_ns, &r.from_ns],
+            )
+            .expect("explain unbounded");
+        row.get::<_, JsonText>(0).0
+    };
+    let (_, unbounded_blocks) = index_scan(&unbounded);
+    eprintln!(
+        "pruning one hour of 77,760 catalog rows: {blocks} buffer blocks with the bound, {unbounded_blocks} without"
+    );
+    assert!(
+        blocks * 5 < unbounded_blocks,
+        "the bound must cut the work: {blocks} vs {unbounded_blocks} blocks"
+    );
+}

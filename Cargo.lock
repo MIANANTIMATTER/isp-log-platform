@@ -2055,6 +2055,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "search-core"
+version = "0.1.0"
+dependencies = [
+ "catalog",
+ "common",
+ "pbjson-types",
+ "postgres",
+ "segment-writer",
+ "serde_json",
+]
+
+[[package]]
 name = "segment-service"
 version = "0.1.0"
 dependencies = [
