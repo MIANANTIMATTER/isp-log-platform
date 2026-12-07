@@ -1,48 +1,47 @@
-# Handoff: Phase 2, part 2.1b (opening pruned segments safely); next 2.2a
+# Handoff: Phase 2, part 2.2a1 (the lookup benchmark's dataset); next 2.2a2
 
-## Exact state (5 Dec 2026)
+## Exact state (8 Dec 2026)
 
-- **2.1a (`3265335`):** CI green on every job, reported in the conversation. 2.1b is pushed only after that.
-- **2.1b** is committed and its CI result is reported in the conversation.
-  - **New module `crates/search-core/src/segment_file.rs`:** `DataRoot::open` and `DataRoot::open_segment`.
-    - **Path:** the catalog's relative path is checked before any system call. These are refused: an absolute
-      path, `.`, `..`, a hidden component, an empty component, a control character, and a path not ending in
-      `.parquet`.
-    - **Opening:** `openat2` from the data root, with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, non-blocking.
-    - **Checked against the catalog row:**
-      - a regular file of the catalog's size, with both magic bytes;
-      - a footer of at most 16 MiB (configurable), and its `isp.*` keys: tenant, event type, window, late flag and
-        versions;
-      - rows, row groups and codec;
-      - exact event-time statistics in every row group, whose bounds equal the catalog's;
-      - column chunks inside the file.
-    - **Returns:** the open file (later reads use it, never the path again), the footer, and per row group the
-      rows, exact event-time range and compressed bytes.
-    - **On failure:** `Unavailable` with a `Reason`, for the answer's `segment_unavailable`.
-    - **SHA-256:** `SegmentFile::verify_sha256`, on request only (ADR 0030 item 4). Its cost per query is measured
-      in 2.2a.
-  - **Measured:**
-    - footers grow about 6.3 KB per row group: 12,830 bytes for one, 322,706 for 50;
-    - estimate for a 384 MiB production file: 0.8 to 2.9 MB;
-    - opening and checking take 0.17 ms for one row group and 2.8 ms for 50, on the laptop.
+- **2.1b (`611fea3`):** CI green on every job (run 47543797596), reported in the conversation.
+- **Security fix (`12b82ad`, pushed with 2.2a1):** serde_json moves from 1.0.154 to 1.0.157.
+  - **Why:** the local `cargo deny` failed on RUSTSEC-2026-0649 and RUSTSEC-2026-0650, both fixed in 1.0.157.
+  - **Exposure:** none. Both paths are compiled only with serde_json's `raw_value` feature, which nothing in the
+    workspace enables, and no code uses `RawValue`.
+  - Nothing is ignored in `deny.toml`.
+- **2.2a was split in three:**
+  - **2.2a1:** the dataset;
+  - **2.2a2:** the benchmark of row-group and page statistics, bloom filters and a sidecar index;
+  - **2.2a3:** the report and ADR 0012's decision, proposed to the owner.
+- **2.2a1** is committed and its CI result is reported in the conversation.
+  - **New dev-only crate `crates/lookup-bench`:** `isp-lookup-bench generate`, run by `make bench-data`.
+    - **Lines:** fictional MikroTik NAT lines in a production shape, from a fixed seed.
+    - **Pipeline:** the real parser through `parser-core`, as `isp-parse` calls it, then the real segment writer
+      with its production settings, one writer per shard.
+    - **Outputs:** `devices.yaml`, `data/`, `probes.jsonl` (sampled lines a lookup must find) and `report.json`.
+    - **Safety:** it refuses an output inside the repository and never writes over a dataset. Never packaged.
+  - **The shape is assumed, and pessimistic where a choice was needed:** router and subscriber skew, 8-address NAT
+    pools, sticky public addresses, ephemeral ports mostly kept, every router spread over every shard, no repeated
+    lines. Details are in `docs/measurements/2026-12-07-lookup-dataset.md`.
+  - **Measured (one 5-minute window at 2 GB/min, 7 Dec 2026):**
+    - 36,510,000 lines, all parsed and all written;
+    - 10 files and 734 row groups, 2.11 GB, which is 57.9 bytes per row;
+    - the busiest tenant alone has 4 files and 464 row groups;
+    - the run took 336 s with 2 writer threads.
+  - **Estimate for 90 days at 2 GB/min:** 946 billion rows, about 19 million row groups, about 259,000 files, and
+    21 to 55 TB.
   - **Tests:**
-    - **Unit:** 2, for the path rules.
-    - **Files, without PostgreSQL** (`tests/files.rs`, part of `make check`): 7. They cover:
-      - the row groups of real writer output, including a late file;
-      - unsafe paths, each naming a real copy of the file;
-      - symlinks leaving the root: absolute, relative, through a directory, and an absolute one pointing inside;
-      - a symlink inside the root, followed and still checked (another tenant's file is refused);
-      - 12 catalog fields that differ from the footer, and the size;
-      - a missing file, a directory, a FIFO (refused at once), a truncated file, a file that is not Parquet, a
-        footer longer than the file, a blanked footer, an encrypted footer and the footer limit;
-      - a changed byte that only the SHA-256 catches.
-    - **Against PostgreSQL:** 1 more, 11 in all. Rows from the real catalog agree with real footers, and a drifted
-      catalog row makes that segment unavailable, and only that one.
-    - **Mutation checks:** without `RESOLVE_BENEATH`, without the path check, or without `O_NONBLOCK`, exactly the
-      matching test fails. The FIFO test fails after its 10-second limit instead of hanging.
-- **Open for the owner:** ADRs 0030, 0031 and 0032 are still marked Proposed. 2.1b follows ADR 0030 item 4 and is
-  stricter in two places, recorded in the ADR: hidden path components are refused, and so are absolute symlinks.
-- **Next: 2.2a** (the lookup index benchmark), after the owner's "go".
+    - **Unit:** 3. A fixed seed gives the same lines; the skew and the fictional ranges are checked; shapes out of
+      range are refused.
+    - **Integration:** 2, part of `make check`. Every line parses into exactly the event it describes. A two-window
+      run reconciles (lines = rows = the manifests' totals) and every probe is in the data.
+  - **Correction:** two search-core test files said 19:20 UTC was "on a 15-minute boundary". It is a 5-minute
+    boundary, which is all those tests use. The comments are fixed.
+- **Data on disk, outside the repository:** `~/isp-bench/lookup-2026-12-07` (2.0 GB, fictional), kept for 2.2a2.
+- **Open for the owner:**
+  - ADRs 0030, 0031 and 0032 are still marked Proposed.
+  - The dataset's shape is an assumption (D-30, D-34). Real pool sizes, subscriber counts or tenant counts can be
+    passed to the generator as parameters.
+- **Next: 2.2a2**, after the owner's "go".
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
@@ -56,6 +55,15 @@
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
+
+**2.1b (5 Dec 2026, `611fea3`, CI green):** a pruned segment is opened only below the data root and checked against
+the catalog.
+- **Path and opening:** the path is checked before any system call, then opened with `openat2` and `RESOLVE_BENEATH`.
+- **Checked against the catalog row:** the size and the footer (the `isp.*` keys, rows, row groups, codec, exact
+  event-time statistics, column chunks inside the file).
+- **Returned:** per row group, the rows, exact event-time range and bytes. The SHA-256 is checked on request.
+- **Tests:** 2 unit, 7 on files and 1 against PostgreSQL, plus three mutation checks.
+- **Footers:** about 6.3 KB per row group.
 
 **2.1a (5 Dec 2026, `3265335`, CI green):** catalog pruning in `crates/search-core`, and migration 13.
 - **`prune()`:** lists the segments of the caller's tenants and event types that overlap an inclusive event-time

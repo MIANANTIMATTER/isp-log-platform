@@ -19,7 +19,7 @@ use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 const ADMIN: &str = "isp_dev_admin";
 const NAT: &str = "nat_translation";
 const NS: i64 = 1_000_000_000;
-/// 2026-11-18T19:20:00Z, on a 15-minute boundary.
+/// 2026-11-18T19:20:00Z, on a 5-minute boundary.
 const T0: i64 = 1_795_029_600;
 
 fn pg_password() -> String {

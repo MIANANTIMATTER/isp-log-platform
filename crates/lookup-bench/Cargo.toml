@@ -1,0 +1,29 @@
+[package]
+name = "lookup-bench"
+version = "0.1.0"
+description = "DEV ONLY: the fictional production-shaped dataset for the lookup-index benchmark (Phase 2 part 2.2a, ADR 0012)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Never packaged and never built by `make build-static`: a development tool for the lookup-index benchmark.
+
+[lib]
+name = "lookup_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-lookup-bench"
+path = "src/main.rs"
+
+[dependencies]
+common.workspace = true
+isp-parse.workspace = true
+jiff.workspace = true
+parser-core.workspace = true
+parser-mikrotik.workspace = true
+pbjson-types.workspace = true
+segment-writer.workspace = true
+serde.workspace = true
+serde_json.workspace = true

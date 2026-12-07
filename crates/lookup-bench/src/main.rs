@@ -1,0 +1,155 @@
+//! `isp-lookup-bench`: **development only.** The fictional, production-shaped dataset for the lookup-index
+//! benchmark (Phase 2 part 2.2a, ADR 0012). See the library documentation and `docs/measurements/`.
+#![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use lookup_bench::{Shape, generate};
+
+const USAGE: &str = "isp-lookup-bench: DEVELOPMENT ONLY, the fictional dataset for the lookup-index benchmark
+
+USAGE:
+  isp-lookup-bench generate --out DIR [--tenants 4] [--routers-per-tenant 5] [--pool-size 8]
+      [--subscribers-per-router 2000] [--router-skew 1.0] [--subscriber-skew 1.0] [--destination-skew 1.0]
+      [--lines-per-second 121700] [--seconds 300] [--start 2026-11-18T19:00:00Z] [--writers 2] [--seed 1]
+      [--probes 1000]
+
+  DIR must be outside the repository; DIR/data must not hold files yet. Writes DIR/devices.yaml, DIR/data/,
+  DIR/probes.jsonl and DIR/report.json, and prints the report.
+
+EXIT CODES:
+  0 ok   1 failed   2 usage";
+
+const OPTIONS: [&str; 15] = [
+    "out",
+    "tenants",
+    "routers-per-tenant",
+    "pool-size",
+    "subscribers-per-router",
+    "router-skew",
+    "subscriber-skew",
+    "destination-skew",
+    "lines-per-second",
+    "seconds",
+    "start",
+    "writers",
+    "seed",
+    "probes",
+    "help",
+];
+
+fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let name = flag
+            .strip_prefix("--")
+            .filter(|n| OPTIONS.contains(n))
+            .ok_or_else(|| format!("unknown option {flag}"))?;
+        let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if map.insert(name.to_owned(), value.clone()).is_some() {
+            return Err(format!("{flag} given twice"));
+        }
+    }
+    Ok(map)
+}
+
+fn value<T: std::str::FromStr>(
+    map: &BTreeMap<String, String>,
+    name: &str,
+    default: T,
+) -> Result<T, String> {
+    map.get(name).map_or(Ok(default), |v| {
+        v.parse()
+            .map_err(|_| format!("--{name}: cannot read {v:?}"))
+    })
+}
+
+fn shape(map: &BTreeMap<String, String>) -> Result<Shape, String> {
+    let d = Shape::default();
+    let start = match map.get("start") {
+        Some(text) => text
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("--start: {e}"))?
+            .as_second(),
+        None => d.start,
+    };
+    Ok(Shape {
+        tenants: value(map, "tenants", d.tenants)?,
+        routers_per_tenant: value(map, "routers-per-tenant", d.routers_per_tenant)?,
+        pool_size: value(map, "pool-size", d.pool_size)?,
+        subscribers_per_router: value(map, "subscribers-per-router", d.subscribers_per_router)?,
+        router_skew: value(map, "router-skew", d.router_skew)?,
+        subscriber_skew: value(map, "subscriber-skew", d.subscriber_skew)?,
+        destination_skew: value(map, "destination-skew", d.destination_skew)?,
+        lines_per_second: value(map, "lines-per-second", d.lines_per_second)?,
+        seconds: value(map, "seconds", d.seconds)?,
+        start,
+        writers: value(map, "writers", d.writers)?,
+        seed: value(map, "seed", d.seed)?,
+    })
+}
+
+/// Refuses an output inside the repository, so the dataset can never be committed.
+fn outside_repository(out: &Path) -> Result<(), String> {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let mut existing = out;
+    while !existing.exists() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| format!("{} has no existing parent", out.display()))?;
+    }
+    let resolved = existing.canonicalize().map_err(|e| e.to_string())?;
+    if resolved.starts_with(&repository) {
+        return Err(format!("{} is inside the repository", out.display()));
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<String, (u8, String)> {
+    let usage = |m: String| (2, m);
+    match args.first().map(String::as_str) {
+        Some("generate") => {}
+        _ => return Err(usage("expected generate".to_owned())),
+    }
+    let map = options(args.get(1..).unwrap_or_default()).map_err(usage)?;
+    let out = PathBuf::from(
+        map.get("out")
+            .ok_or_else(|| usage("--out is required".to_owned()))?,
+    );
+    if !out.is_absolute() {
+        return Err(usage("--out must be an absolute path".to_owned()));
+    }
+    outside_repository(&out).map_err(usage)?;
+    let shape = shape(&map).map_err(usage)?;
+    shape.validate().map_err(usage)?;
+    let probes = value(&map, "probes", 1_000u64).map_err(usage)?;
+    let report = generate(&shape, &out, probes).map_err(|e| (1, e))?;
+    serde_json::to_string_pretty(&report).map_err(|e| (1, e.to_string()))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match run(&args) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err((code, message)) => {
+            eprintln!("error: {message}");
+            if code == 2 {
+                eprintln!("\n{USAGE}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}

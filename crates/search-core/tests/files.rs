@@ -15,7 +15,7 @@ use search_core::{DEFAULT_MAX_FOOTER_BYTES, DataRoot, Reason, SegmentRef};
 use segment_writer::manifest::read_manifest;
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 
-/// 2026-11-18T19:20:00Z, on a 15-minute boundary.
+/// 2026-11-18T19:20:00Z, on a 5-minute boundary.
 const T0: i64 = 1_795_029_600;
 /// Rows in the full window `day_of` writes.
 const FULL: i64 = 2_500;

@@ -344,6 +344,22 @@ make fuzz-smoke FUZZ_SECONDS=60  # seeded from tests/fixtures
 The pinned nightly is used **only** for fuzzing. All production code builds with the stable
 toolchain in `rust-toolchain.toml`. A crash is saved under `fuzz/artifacts/` (git-ignored).
 
+## The lookup benchmark's dataset (Phase 2 part 2.2a, ADR 0012)
+
+```bash
+make bench-data                                   # one 5-minute window at 2 GB/min, into ~/isp-bench/lookup
+make bench-data BENCH_DIR=$HOME/isp-bench/small BENCH_ARGS="--lines-per-second 20000 --seconds 600"
+```
+
+`isp-lookup-bench generate` (`crates/lookup-bench`, development only) writes fictional MikroTik NAT lines in a
+production shape, parses them with the real parser and writes them with the real segment writer at its production
+settings.
+- **Output:** `devices.yaml`, `data/` (the segments), `probes.jsonl` (sampled lines that a lookup must find) and
+  `report.json`.
+- **Location:** it refuses an output inside the repository and never writes over a dataset. It reads no real data,
+  and all its addresses are documentation or benchmark addresses.
+- **Shape:** each parameter and why it was chosen is in `docs/measurements/2026-12-07-lookup-dataset.md`.
+
 ## Docker (dev Kafka and PostgreSQL, ADR 0015)
 
 Docker Desktop on Windows with WSL integration enabled for the `Ubuntu` distro.
