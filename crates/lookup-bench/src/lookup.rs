@@ -1,4 +1,5 @@
-//! Part 2.2a2a: the lookup benchmark's statistics options, run on the dataset of part 2.2a1.
+//! Parts 2.2a2a and 2.2a2b: the lookup benchmark's Parquet options, run on the dataset of part 2.2a1 and on
+//! copies of it with other writer settings (`rewrite`).
 //!
 //! A lookup asks for the rows of one public IP, one port or port block, one protocol and a time ± tolerance, in
 //! one tenant. Catalog pruning (part 2.1a) first keeps the tenant's files whose event times overlap the lookup.
@@ -7,11 +8,23 @@
 //!   whole;
 //! - **page index:** the same row groups, then the column and offset indexes of the four sort columns keep only
 //!   the pages that may match, and only those are read;
+//! - **bloom filters** (on a copy written with them): the row groups the statistics keep, then only those whose
+//!   bloom filters of `public_ip` and `public_port` may hold the lookup's address and port, read whole; a port
+//!   block tests the address only;
+//! - **bloom filters, then the page index;**
 //! - **full scan:** every row group of those files, on a few lookups per kind, as the reference cost.
 //!
 //! Every answer is checked against one full scan of all the data, and every sampled line must be found. Footers
 //! and page indexes are read once per file and kept, as a search service would keep them; their size and read time
-//! are reported apart from the lookups. Bytes are counted at the file, below the Parquet reader.
+//! are reported apart from the lookups. Bloom filters are read per lookup and counted in it. Bytes are counted at
+//! the file, below the Parquet reader.
+//!
+//! With `cold`, some exact lookups run again after each data file is dropped from the page cache with
+//! `posix_fadvise(POSIX_FADV_DONTNEED)`: only these files, no root, no global cache drop. Footers and page indexes
+//! stay in memory. A virtual machine's host may still cache its disk, so this is not a server-disk measurement.
+//!
+//! The full scan also counts the distinct (public IP, port, protocol) keys per row group and per file: the entries
+//! a sidecar index would hold (ADR 0012), measured without building it.
 
 // Lists of row ranges are meant: `vec![0..rows]` is one range covering a row group, not its row numbers.
 #![allow(clippy::single_range_in_vec_init)]
@@ -21,6 +34,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::Ipv4Addr;
 use std::ops::Range;
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +51,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelectionPolicy, RowSelector,
 };
+use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{
     ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
@@ -74,6 +89,9 @@ pub struct LookupOptions {
     pub block: u32,
     /// Seed of the random lookups.
     pub seed: u64,
+    /// Exact lookups that also run with the data files dropped from the page cache first.
+    #[serde(default)]
+    pub cold: usize,
 }
 
 impl Default for LookupOptions {
@@ -84,6 +102,7 @@ impl Default for LookupOptions {
             tolerance_seconds: 60,
             block: 1_024,
             seed: 7,
+            cold: 0,
         }
     }
 }
@@ -110,9 +129,43 @@ pub enum Method {
     RowGroupStats,
     /// Row groups kept by the footer's statistics, then only the pages the page index keeps.
     PageIndex,
+    /// Row groups kept by the footer's statistics and the bloom filters, read whole.
+    Bloom,
+    /// Row groups kept by the footer's statistics and the bloom filters, then only the pages the page index keeps.
+    BloomPageIndex,
 }
 
-const METHODS: [Method; 3] = [Method::FullScan, Method::RowGroupStats, Method::PageIndex];
+impl Method {
+    fn bloom(self) -> bool {
+        matches!(self, Self::Bloom | Self::BloomPageIndex)
+    }
+
+    fn pages(self) -> bool {
+        matches!(self, Self::PageIndex | Self::BloomPageIndex)
+    }
+}
+
+/// The methods to run: the bloom ones only on files written with bloom filters.
+fn methods(bloom: bool) -> Vec<Method> {
+    let mut list = vec![Method::FullScan, Method::RowGroupStats, Method::PageIndex];
+    if bloom {
+        list.extend([Method::Bloom, Method::BloomPageIndex]);
+    }
+    list
+}
+
+/// Whether the data was read from the page cache or with these files dropped from it first.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Cache {
+    /// As it was: after the first lookups, in the page cache.
+    #[default]
+    Warm,
+    /// Dropped from the page cache before each lookup.
+    Cold,
+}
 
 /// One lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,6 +411,8 @@ struct Segment {
     columns: [usize; 4],
     /// Leaf indexes of [`EVENT_ID`].
     event_id: [usize; 2],
+    /// Whether `public_ip` and `public_port` have bloom filters.
+    bloom: bool,
 }
 
 impl Segment {
@@ -395,6 +450,13 @@ pub struct MetadataCost {
     pub pages_per_chunk: Vec<(String, f64)>,
     /// Compressed bytes per row group of the four sort columns, as a mean.
     pub sort_column_bytes_per_row_group: f64,
+    /// Bytes of the bloom filters of `public_ip` and `public_port`, all files.
+    #[serde(default)]
+    pub bloom_bytes: u64,
+    /// Compressed bytes of each sort column's dictionary page per row group, as a mean. A reader of any page of a
+    /// dictionary-encoded column chunk reads its dictionary page too.
+    #[serde(default)]
+    pub dictionary_bytes_per_row_group: Vec<(String, f64)>,
 }
 
 fn open_segments(data: &Path) -> Result<(Vec<Segment>, MetadataCost), String> {
@@ -403,6 +465,7 @@ fn open_segments(data: &Path) -> Result<(Vec<Segment>, MetadataCost), String> {
     let mut chunks = [0u64; 4];
     let mut pages = [0u64; 4];
     let mut sort_bytes = 0u64;
+    let mut dictionary = [0u64; 4];
     for manifest_path in list_manifests(data).map_err(|e| e.to_string())? {
         let m = read_manifest(&manifest_path).map_err(|e| e.to_string())?;
         let path: PathBuf = manifest_path
@@ -453,11 +516,21 @@ fn open_segments(data: &Path) -> Result<(Vec<Segment>, MetadataCost), String> {
         cost.files += 1;
         cost.rows += m.row_count;
         cost.file_bytes += length;
+        let mut bloom = !indexed.row_groups().is_empty();
         for rg in indexed.row_groups() {
             cost.row_groups += 1;
+            for c in &columns[..2] {
+                let chunk = rg.column(*c);
+                bloom &= chunk.bloom_filter_offset().is_some();
+                cost.bloom_bytes +=
+                    u64::try_from(chunk.bloom_filter_length().unwrap_or(0)).unwrap_or(0);
+            }
             for (i, c) in columns.iter().enumerate() {
                 let chunk = rg.column(*c);
                 sort_bytes += u64::try_from(chunk.compressed_size()).unwrap_or(0);
+                if let Some(start) = chunk.dictionary_page_offset() {
+                    dictionary[i] += u64::try_from(chunk.data_page_offset() - start).unwrap_or(0);
+                }
                 cost.page_index_bytes_needed += u64::try_from(
                     chunk.column_index_length().unwrap_or(0)
                         + chunk.offset_index_length().unwrap_or(0),
@@ -484,6 +557,7 @@ fn open_segments(data: &Path) -> Result<(Vec<Segment>, MetadataCost), String> {
                 .map_err(|e| e.to_string())?,
             columns,
             event_id,
+            bloom,
         });
     }
     cost.pages_per_chunk = PREDICATE
@@ -492,6 +566,11 @@ fn open_segments(data: &Path) -> Result<(Vec<Segment>, MetadataCost), String> {
         .map(|(i, name)| ((*name).to_owned(), ratio(pages[i], chunks[i])))
         .collect();
     cost.sort_column_bytes_per_row_group = ratio(sort_bytes, cost.row_groups);
+    cost.dictionary_bytes_per_row_group = PREDICATE
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ((*name).to_owned(), ratio(dictionary[i], cost.row_groups)))
+        .collect();
     Ok((segments, cost))
 }
 
@@ -649,6 +728,44 @@ impl<'a> SortColumns<'a> {
     }
 }
 
+/// Whether the bloom filters of row group `rg` may hold the lookup's address and, for one port, its port. A
+/// missing filter keeps the row group. The filters are read from the file, and counted, on every call.
+fn bloom_may_match(seg: &Segment, rg: usize, q: &Query) -> Result<bool, String> {
+    let meta = seg.footer().row_group(rg);
+    let read = |c: usize| {
+        Sbbf::read_from_column_chunk(meta.column(c), &seg.reader).map_err(|e| e.to_string())
+    };
+    if let Some(filter) = read(seg.columns[0])?
+        && !filter.check(&q.ip[..])
+    {
+        return Ok(false);
+    }
+    if q.ports.0 == q.ports.1 {
+        // The port is UInt16, stored as INT32: the filter holds the INT32 value.
+        let port = i32::try_from(q.ports.0).map_err(|e| e.to_string())?;
+        if let Some(filter) = read(seg.columns[1])?
+            && !filter.check(&port)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Drops the data files from the page cache: these files only.
+fn evict(segments: &[Segment]) -> Result<(), String> {
+    for seg in segments {
+        rustix::fs::fadvise(
+            seg.reader.file.as_fd(),
+            0,
+            None,
+            rustix::fs::Advice::DontNeed,
+        )
+        .map_err(|e| format!("posix_fadvise: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Runs one lookup with one method.
 fn lookup(segments: &[Segment], q: &Query, method: Method) -> Result<Outcome, String> {
     let started = Instant::now();
@@ -668,15 +785,16 @@ fn lookup(segments: &[Segment], q: &Query, method: Method) -> Result<Outcome, St
                     .iter()
                     .zip(q.tests())
                     .all(|(c, test)| chunk_may_match(meta.column(*c).statistics(), test));
-            if !kept {
+            if !kept || (method.bloom() && !bloom_may_match(seg, rg, q)?) {
                 continue;
             }
-            let (ranges, metadata) = match method {
-                Method::FullScan | Method::RowGroupStats => (vec![0..rows], &seg.plain),
-                Method::PageIndex => (
+            let (ranges, metadata) = if method.pages() {
+                (
                     page_ranges(seg, rg, q).unwrap_or_else(|| vec![0..rows]),
                     &seg.paged,
-                ),
+                )
+            } else {
+                (vec![0..rows], &seg.plain)
             };
             if ranges.is_empty() {
                 continue;
@@ -687,10 +805,11 @@ fn lookup(segments: &[Segment], q: &Query, method: Method) -> Result<Outcome, St
             let s = u32::try_from(s).map_err(|e| e.to_string())?;
             out.positions
                 .extend(read_matches(seg, s, rg, &ranges, metadata, q)?);
-            let (bytes, requests) = seg.reader.take();
-            out.bytes += bytes;
-            out.requests += requests;
         }
+        // Bloom filters of row groups that were then skipped count too.
+        let (bytes, requests) = seg.reader.take();
+        out.bytes += bytes;
+        out.requests += requests;
     }
     out.positions.sort_unstable();
     out.seconds = started.elapsed().as_secs_f64();
@@ -702,7 +821,23 @@ struct Oracle {
     positions: Vec<Vec<Position>>,
     probe_found: Vec<bool>,
     rows: u64,
+    keys: DistinctKeys,
     seconds: f64,
+}
+
+/// Distinct (public IP, port, protocol) keys: the entries of a sidecar index per row group or per file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DistinctKeys {
+    /// Rows.
+    pub rows: u64,
+    /// Row groups.
+    pub row_groups: u64,
+    /// Files.
+    pub files: u64,
+    /// Distinct keys of each row group, summed: the entries of an index from key to row group.
+    pub row_group_keys: u64,
+    /// Distinct keys of each file, summed: the entries of an index from key to file.
+    pub file_keys: u64,
 }
 
 /// Reads every row of every segment once and answers all lookups from it.
@@ -725,9 +860,15 @@ fn oracle(segments: &[Segment], queries: &[Query]) -> Result<Oracle, String> {
     let mut positions = vec![Vec::new(); queries.len()];
     let mut probe_found = vec![false; queries.len()];
     let mut rows = 0;
+    let mut keys = DistinctKeys::default();
     for result in per_segment {
-        let (found, scanned) = result?;
+        let (found, scanned, k) = result?;
         rows += scanned;
+        keys.rows += k.rows;
+        keys.row_groups += k.row_groups;
+        keys.files += k.files;
+        keys.row_group_keys += k.row_group_keys;
+        keys.file_keys += k.file_keys;
         for (q, position, is_probe) in found {
             positions[q].push(position);
             probe_found[q] |= is_probe;
@@ -740,11 +881,34 @@ fn oracle(segments: &[Segment], queries: &[Query]) -> Result<Oracle, String> {
         positions,
         probe_found,
         rows,
+        keys,
         seconds: started.elapsed().as_secs_f64(),
     })
 }
 
-type Found = (Vec<(usize, Position, bool)>, u64);
+type Found = (Vec<(usize, Position, bool)>, u64, DistinctKeys);
+
+/// A (public IP, port, protocol) key in 64 bits: the IPv4 address (the last 4 bytes of the stored IPv4-mapped
+/// address, or a hash of an IPv6 one), the port and the protocol.
+fn key(ip: &[u8], port: Option<u32>, protocol: i32) -> u64 {
+    let address = match ip.get(12..16) {
+        Some(v4) if ip[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] => {
+            u64::from(u32::from_be_bytes([v4[0], v4[1], v4[2], v4[3]]))
+        }
+        _ => ip.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+        }),
+    };
+    (address << 32)
+        ^ (u64::from(port.unwrap_or(u32::MAX) & 0xff_ffff) << 8)
+        ^ u64::from(protocol.to_le_bytes()[0])
+}
+
+fn distinct(mut keys: Vec<u64>) -> Vec<u64> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
 
 fn scan_segment(s: usize, seg: &Segment, queries: &[Query]) -> Result<Found, String> {
     let mut by_key: HashMap<([u8; 16], i32), Vec<usize>> = HashMap::new();
@@ -755,6 +919,11 @@ fn scan_segment(s: usize, seg: &Segment, queries: &[Query]) -> Result<Found, Str
     }
     let mut found = Vec::new();
     let mut rows = 0;
+    let mut keys = DistinctKeys {
+        files: 1,
+        ..DistinctKeys::default()
+    };
+    let mut file_keys = Vec::new();
     let s_index = u32::try_from(s).map_err(|e| e.to_string())?;
     let metadata = &seg.plain;
     let mut leaves = seg.columns.to_vec();
@@ -775,6 +944,7 @@ fn scan_segment(s: usize, seg: &Segment, queries: &[Query]) -> Result<Found, Str
         .map_err(|e| e.to_string())?;
         let rg_index = u32::try_from(rg).map_err(|e| e.to_string())?;
         let mut row = 0u32;
+        let mut rg_keys = Vec::new();
         for batch in reader {
             let batch = batch.map_err(|e| e.to_string())?;
             let columns = SortColumns::of(&batch)?;
@@ -788,6 +958,8 @@ fn scan_segment(s: usize, seg: &Segment, queries: &[Query]) -> Result<Found, Str
                 .ok_or("column ingest_position missing or of another type")?;
             for i in 0..batch.num_rows() {
                 if !columns.ip.is_null(i) {
+                    let port = (!columns.port.is_null(i)).then(|| u32::from(columns.port.value(i)));
+                    rg_keys.push(key(columns.ip.value(i), port, columns.protocol.value(i)));
                     let mut key = [0u8; 16];
                     key.copy_from_slice(columns.ip.value(i));
                     if let Some(list) = by_key.get(&(key, columns.protocol.value(i))) {
@@ -806,9 +978,15 @@ fn scan_segment(s: usize, seg: &Segment, queries: &[Query]) -> Result<Found, Str
             }
             rows += batch.num_rows() as u64;
         }
+        let rg_keys = distinct(rg_keys);
+        keys.row_groups += 1;
+        keys.row_group_keys += rg_keys.len() as u64;
+        file_keys.extend(rg_keys);
     }
+    keys.rows = rows;
+    keys.file_keys = distinct(file_keys).len() as u64;
     seg.reader.take();
-    Ok((found, rows))
+    Ok((found, rows, keys))
 }
 
 /// Percentiles of one measure.
@@ -851,6 +1029,9 @@ impl Dist {
 pub struct Summary {
     /// Method.
     pub method: Method,
+    /// Page cache.
+    #[serde(default)]
+    pub cache: Cache,
     /// Kind of lookup.
     pub kind: Kind,
     /// Lookups.
@@ -886,6 +1067,9 @@ pub struct LookupReport {
     pub oracle_rows: u64,
     /// Seconds the full scan took, all files in parallel.
     pub oracle_seconds: f64,
+    /// The entries a sidecar index would hold.
+    #[serde(default)]
+    pub distinct_keys: DistinctKeys,
     /// Results per method and kind.
     pub results: Vec<Summary>,
     /// Answers that differed from the full scan, and sampled lines not found.
@@ -986,9 +1170,21 @@ pub fn run(dir: &Path, options: &LookupOptions) -> Result<LookupReport, String> 
     let (segments, metadata) = open_segments(&dir.join("data"))?;
     let truth = oracle(&segments, &queries)?;
 
+    let bloom = !segments.is_empty() && segments.iter().all(|s| s.bloom);
+    let methods = methods(bloom);
     let mut mismatches = Vec::new();
-    let mut measured: HashMap<(Method, Kind), Vec<Outcome>> = HashMap::new();
+    let mut measured: HashMap<(Method, Kind, Cache), Vec<Outcome>> = HashMap::new();
     let mut full_scans: HashMap<Kind, usize> = HashMap::new();
+    let differs = |i: usize, q: &Query, method: Method, outcome: &Outcome, cache: Cache| {
+        (outcome.positions != truth.positions[i]).then(|| {
+            format!(
+                "{:?} lookup {i} with {method:?} ({cache:?}): {} rows, the full scan found {}",
+                q.kind,
+                outcome.positions.len(),
+                truth.positions[i].len()
+            )
+        })
+    };
     for (i, q) in queries.iter().enumerate() {
         if q.probe.is_some() && !truth.probe_found[i] {
             mismatches.push(format!(
@@ -996,7 +1192,7 @@ pub fn run(dir: &Path, options: &LookupOptions) -> Result<LookupReport, String> 
                 q.kind
             ));
         }
-        for method in METHODS {
+        for &method in &methods {
             if method == Method::FullScan {
                 let done = full_scans.entry(q.kind).or_default();
                 if *done >= options.full_scans {
@@ -1005,27 +1201,41 @@ pub fn run(dir: &Path, options: &LookupOptions) -> Result<LookupReport, String> 
                 *done += 1;
             }
             let outcome = lookup(&segments, q, method)?;
-            if outcome.positions != truth.positions[i] {
-                mismatches.push(format!(
-                    "{:?} lookup {i} with {method:?}: {} rows, the full scan found {}",
-                    q.kind,
-                    outcome.positions.len(),
-                    truth.positions[i].len()
-                ));
-            }
-            measured.entry((method, q.kind)).or_default().push(outcome);
+            mismatches.extend(differs(i, q, method, &outcome, Cache::Warm));
+            measured
+                .entry((method, q.kind, Cache::Warm))
+                .or_default()
+                .push(outcome);
+        }
+    }
+    // The cold pass: the first `cold` exact lookups, each method after the files are dropped from the cache.
+    let exact = queries
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| q.kind == Kind::Exact)
+        .take(options.cold);
+    for (i, q) in exact {
+        for &method in methods.iter().filter(|m| **m != Method::FullScan) {
+            evict(&segments)?;
+            let outcome = lookup(&segments, q, method)?;
+            mismatches.extend(differs(i, q, method, &outcome, Cache::Cold));
+            measured
+                .entry((method, q.kind, Cache::Cold))
+                .or_default()
+                .push(outcome);
         }
     }
     let mut results: Vec<Summary> = measured
         .into_iter()
-        .map(|((method, kind), outcomes)| summarize(method, kind, &outcomes))
+        .map(|((method, kind, cache), outcomes)| summarize(method, kind, cache, &outcomes))
         .collect();
-    results.sort_by_key(|s| (s.kind, s.method));
+    results.sort_by_key(|s| (s.cache, s.kind, s.method));
     let report = LookupReport {
         options: options.clone(),
         metadata,
         oracle_rows: truth.rows,
         oracle_seconds: truth.seconds,
+        distinct_keys: truth.keys,
         results,
         mismatches,
     };
@@ -1041,10 +1251,11 @@ pub fn run(dir: &Path, options: &LookupOptions) -> Result<LookupReport, String> 
     Ok(report)
 }
 
-fn summarize(method: Method, kind: Kind, outcomes: &[Outcome]) -> Summary {
+fn summarize(method: Method, kind: Kind, cache: Cache, outcomes: &[Outcome]) -> Summary {
     let dist = |f: &dyn Fn(&Outcome) -> f64| Dist::of(outcomes.iter().map(f).collect());
     Summary {
         method,
+        cache,
         kind,
         queries: outcomes.len() as u64,
         found: outcomes.iter().filter(|o| !o.positions.is_empty()).count() as u64,

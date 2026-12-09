@@ -39,6 +39,8 @@ UI_SEED_LINES ?= 300000
 # The lookup benchmark's fictional dataset (Phase 2 part 2.2a): large, so outside the repository and never in CI.
 BENCH_DIR ?= $(HOME)/isp-bench/lookup
 LOOKUP_ARGS ?=
+BENCH_COPY ?= $(HOME)/isp-bench/lookup-bloom
+REWRITE_ARGS ?=
 BENCH_ARGS ?=
 E2E_PIPELINE_SECONDS ?= 420
 # Not a CI gate (owner, 3 Dec 2026): they run on every push and every failure is investigated and recorded, but a
@@ -57,7 +59,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check check-vendor test-ui ui-seed ui-stack ui-stack-down bench-data bench-lookup test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
+.PHONY: help venv check check-vendor test-ui ui-seed ui-stack ui-stack-down bench-data bench-lookup bench-rewrite test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -88,6 +90,10 @@ bench-data: ## DEV ONLY: fictional production-shaped data for the lookup benchma
 bench-lookup: ## DEV ONLY: lookups on $(BENCH_DIR), every answer checked against a full scan (LOOKUP_ARGS: options)
 	@cargo build --release --locked -p lookup-bench
 	@target/release/isp-lookup-bench lookup --data $(BENCH_DIR) $(LOOKUP_ARGS)
+
+bench-rewrite: ## DEV ONLY: copy $(BENCH_DIR) to a NEW $(BENCH_COPY) with bloom filters and smaller pages (REWRITE_ARGS)
+	@cargo build --release --locked -p lookup-bench
+	@target/release/isp-lookup-bench rewrite --from $(BENCH_DIR) --to $(BENCH_COPY) $(REWRITE_ARGS)
 
 ui-stack: ## Run the UI stack on 127.0.0.1: PostgreSQL with the seed (made first if missing) and nginx with web/
 	@cargo build --release --locked -p ui-seed

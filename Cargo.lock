@@ -1250,6 +1250,7 @@ dependencies = [
  "parser-core",
  "parser-mikrotik",
  "pbjson-types",
+ "rustix",
  "segment-writer",
  "serde",
  "serde_json",

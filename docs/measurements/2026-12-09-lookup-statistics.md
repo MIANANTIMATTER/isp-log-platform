@@ -27,9 +27,13 @@ the production segment writer writes them; nothing was rewritten.
 - **Checked:** one full scan of all 36.5 million rows answered every lookup first. Every method's rows equal the full
   scan's for all 900 lookups (0 differences), and all 600 sampled lines were found.
 
-## Results (mean, with p50 / p95 where it matters)
+## Results
 
-| Lookup | Method | Row groups read | Pages read | Rows decoded | Bytes read | Read requests | Latency p50 / p95 / p99 |
+Row groups and pages are the median / p95; rows, bytes and read requests are means. (The mean of row groups read
+is 118 for exact and block lookups and 123 for random ones; the full scan's is 218 with a median of 284. Labels
+made explicit in part 2.2a2b; no number changed.)
+
+| Lookup | Method | Row groups read (p50 / p95) | Pages read (p50 / p95) | Rows decoded (mean) | Bytes read (mean) | Read requests (mean) | Latency p50 / p95 / p99 |
 |---|---|---|---|---|---|---|---|
 | exact | full scan | 284 | 3,408 | 10.9 M | 66.3 MB | 6,970 | 356 / 442 / 442 ms |
 | exact | row-group statistics | 130 / 190 | 1,560 / 2,280 | 5.9 M | 35.7 MB | 3,760 | 183 / 287 / 336 ms |

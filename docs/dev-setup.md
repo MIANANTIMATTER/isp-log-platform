@@ -351,6 +351,8 @@ make bench-data                                   # one 5-minute window at 2 GB/
 make bench-data BENCH_DIR=$HOME/isp-bench/small BENCH_ARGS="--lines-per-second 20000 --seconds 600"
 make bench-lookup                                 # lookups on that data (part 2.2a2a), about 4 minutes
 make bench-lookup LOOKUP_ARGS="--queries 50 --tolerance 300"
+make bench-rewrite REWRITE_ARGS="--page-rows 1024"  # a copy with bloom filters and smaller pages (2.2a2b), ~1.5 min
+make bench-lookup BENCH_DIR=$HOME/isp-bench/lookup-bloom LOOKUP_ARGS="--cold 50"
 ```
 
 `isp-lookup-bench generate` (`crates/lookup-bench`, development only) writes fictional MikroTik NAT lines in a
@@ -364,6 +366,13 @@ settings.
 - **Lookups:** `isp-lookup-bench lookup` runs exact, port-block and random lookups with row-group statistics and
   the page index, checks every answer against one full scan, and writes `lookup-report.json` next to the data. It
   fails if any answer differs. Results: `docs/measurements/2026-12-09-lookup-statistics.md`.
+- **Copies with other writer settings:** `isp-lookup-bench rewrite` copies a dataset with the same rows and row
+  groups, adding bloom filters on `public_ip` and `public_port` (`--bloom-fpp`, 0 for none) and at most
+  `--page-rows` rows per data page. Each copy must pass `verify_segment`. `lookup` then also runs the bloom methods.
+- **Cold reads:** `lookup --cold N` runs the first N exact lookups again, each after the dataset's own files are
+  dropped from the page cache with `posix_fadvise(POSIX_FADV_DONTNEED)`. It needs no root and never drops the
+  system's caches. Under WSL2 the Windows host may still cache the virtual disk, so these are not server-disk
+  numbers. Results: `docs/measurements/2026-12-09-lookup-bloom-pages.md`.
 
 ## Docker (dev Kafka and PostgreSQL, ADR 0015)
 
