@@ -368,11 +368,13 @@ settings.
   fails if any answer differs. Results: `docs/measurements/2026-12-09-lookup-statistics.md`.
 - **Copies with other writer settings:** `isp-lookup-bench rewrite` copies a dataset with the same rows and row
   groups, adding bloom filters on `public_ip` and `public_port` (`--bloom-fpp`, 0 for none) and at most
-  `--page-rows` rows per data page. Each copy must pass `verify_segment`. `lookup` then also runs the bloom methods.
+  `--page-rows` rows per data page, and with `--port-delta yes` writes `public_port` delta-encoded without a
+  dictionary. Each copy must pass `verify_segment`. `lookup` then also runs the bloom methods.
 - **Cold reads:** `lookup --cold N` runs the first N exact lookups again, each after the dataset's own files are
   dropped from the page cache with `posix_fadvise(POSIX_FADV_DONTNEED)`. It needs no root and never drops the
   system's caches. Under WSL2 the Windows host may still cache the virtual disk, so these are not server-disk
-  numbers. Results: `docs/measurements/2026-12-09-lookup-bloom-pages.md`.
+  numbers. Results: `docs/measurements/2026-12-09-lookup-bloom-pages.md`; the summary and ADR 0012's proposal:
+  `docs/measurements/2026-12-09-lookup-index-report.md`.
 
 ## Docker (dev Kafka and PostgreSQL, ADR 0015)
 

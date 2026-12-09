@@ -29,10 +29,11 @@ USAGE:
   N exact lookups again, each after the dataset's own files are dropped from the page cache (posix_fadvise; no
   root, no global cache drop).
 
-  isp-lookup-bench rewrite --from DIR --to DIR [--bloom-fpp 0.01] [--page-rows N]
+  isp-lookup-bench rewrite --from DIR --to DIR [--bloom-fpp 0.01] [--page-rows N] [--port-delta yes]
 
   Copies the dataset in DIR with the same rows and row groups, adding bloom filters on public_ip and
-  public_port (--bloom-fpp 0 for none) and at most N rows per data page (default: the library's 20,000).
+  public_port (--bloom-fpp 0 for none), at most N rows per data page (default: the library's 20,000) and,
+  with --port-delta yes, public_port without a dictionary, delta-encoded.
   The copy must be outside the repository and its data/ empty. Writes DIR/rewrite-report.json and prints it.
 
 EXIT CODES:
@@ -48,7 +49,7 @@ const LOOKUP_OPTIONS: [&str; 7] = [
     "cold",
 ];
 
-const REWRITE_OPTIONS: [&str; 4] = ["from", "to", "bloom-fpp", "page-rows"];
+const REWRITE_OPTIONS: [&str; 5] = ["from", "to", "bloom-fpp", "page-rows", "port-delta"];
 
 const OPTIONS: [&str; 15] = [
     "out",
@@ -228,9 +229,15 @@ fn run_rewrite(args: &[String]) -> Result<String, (u8, String)> {
     if page_rows.is_some_and(|n| !(64..=1_000_000).contains(&n)) {
         return Err(usage("--page-rows must be 64 to 1000000".to_owned()));
     }
+    let port_delta = match map.get("port-delta").map(String::as_str) {
+        None | Some("no") => false,
+        Some("yes") => true,
+        Some(other) => return Err(usage(format!("--port-delta: yes or no, not {other:?}"))),
+    };
     let options = RewriteOptions {
         bloom_fpp: (fpp > 0.0).then_some(fpp),
         page_rows,
+        port_delta,
     };
     let report = rewrite(&from, &to, &options).map_err(|e| (1, e))?;
     serde_json::to_string_pretty(&report).map_err(|e| (1, e.to_string()))

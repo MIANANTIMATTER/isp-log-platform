@@ -1,52 +1,51 @@
-# Handoff: Phase 2, part 2.2a2b (bloom filters, smaller pages, cold reads); next 2.2a3
+# Handoff: Phase 2, part 2.2a3 (lookup index report, ADR 0012 proposed); next Part B (BNG)
 
 ## Exact state (9 Dec 2026)
 
-- **2.2a2a (`1ef439f`):** CI green on every job (run 48321841380), reported in the conversation.
-- **2.2a2b (this part)** is committed and its CI result is reported in the conversation.
-  - **New:**
-    - `isp-lookup-bench rewrite` (`make bench-rewrite`, `crates/lookup-bench/src/rewrite.rs`): a copy of a dataset
-      with the same rows and row groups (checked), bloom filters on `public_ip` and `public_port`, and smaller
-      data pages. Each copy passes `verify_segment`.
-    - `lookup` also runs **bloom** and **bloom, then page index** when the files have bloom filters.
-    - `lookup --cold N`: the first N exact lookups again, each after only the dataset's own files are dropped
-      from the page cache (`posix_fadvise`; no root, no global cache drop).
-    - The full scan counts the distinct (IP, port, protocol) keys per row group and per file: the sidecar
-      index's entries, without building it.
-    - The metadata report gives the dictionary page bytes per row group.
-  - **Measured on the 2.2a1 dataset and a copy with 1%-bloom filters and 1,024-row pages:**
-    - **Correctness:** 0 differences from the full scan, on each dataset: 900 lookups with every method, plus 50
-      cold exact lookups with every method.
-    - **Smaller pages with the page index (exact lookup):** 0.27 M rows decoded instead of 2.33 M, and 8.4 MB read
-      instead of 13.1 MB. Warm p95 42 ms instead of 132 ms; with the VM cache dropped, p95 295 ms instead of 681.
-    - **Cost of smaller pages:** files 5.6% bigger, mostly the page index (6 → 74 MB for 2.1 GB).
-    - **Bloom filters:** 26% fewer row groups for exact lookups, none fewer for port blocks, and more bytes read.
-      24 MB for 2.1 GB.
-    - **The sidecar was not built** (owner, 9 Dec 2026: only if the simpler options fail). A key-to-row-group
-      index would hold 0.98 entries per row.
-    - **Rebuild:** a copy of 2.1 GB took 79 s.
-    - **Inferred:** about 7.7 of the 8.4 MB per lookup is `public_port`'s 66 KB dictionary page per row group.
-      The page index must be read selectively or cached (the reader fetches 7.3 MB per file).
-    - **Cold reads on server disks are left for the pilot.** Under WSL2 the Windows host may still cache the
-      disk.
-    - Details: `docs/measurements/2026-12-09-lookup-bloom-pages.md`.
-  - **Tests:** a new integration test.
-    - A small dataset is rewritten with bloom filters and 256-row pages.
-    - Every method, cold and warm, equals the full scan, and finds the same rows as on the original.
-    - Pages per chunk and the page index grow.
-    - Writing a copy over files is refused.
+- **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
+- **2.2a3 (this part)** is committed and its CI result is reported in the conversation.
+  - **The report:** `docs/measurements/2026-12-09-lookup-index-report.md` closes part 2.2a.
+  - **ADR 0012's decision is proposed to the owner, and not accepted.**
+    - **The proposal:**
+      - no sidecar index and no bloom filters;
+      - the Parquet page index, with the writer at 1,024-row pages and `public_port` delta-encoded without a
+        dictionary;
+      - search reads the page index of the four sort columns selectively, caches it, and merges nearby reads;
+      - fallbacks that are never wrong or empty.
+    - **Owner decisions needed:**
+      1. accept or not;
+      2. a checksum of the page-index region in the catalog, since a damaged page index could hide a row;
+      3. the search SLA to measure on the pilot (D-06, proposed: ± 60 s cold at peak p95 ≤ 2 s and p99 ≤ 5 s;
+         ± 3,600 s p95 ≤ 30 s).
+  - **Measured in this part:**
+    - **The proposed writer settings,** on a third copy of the 2.2a1 dataset:
+      - an exact lookup reads 0.43 MB (8.4 MB with the dictionary) and decodes 0.27 M rows;
+      - warm p95 27 ms; p95 312 ms with the dataset dropped from the VM's cache;
+      - files 0.9% bigger;
+      - 0 differences from the full scan.
+    - **The full SHA-256:** 683 MB/s on one core. Per query it would add about 0.8 s and 530 MB per lookup
+      (inferred), which confirms ADR 0030's choice. This was promised in `segment-v1.md` section 5a.
+  - **Code (dev-only):**
+    - `rewrite --port-delta yes`;
+    - the lookup report gives the dictionary page bytes per sort column and the SHA-256 timing.
+    - The integration test checks that the copy has no `public_port` dictionary.
+  - **Docs updated:**
+    - ADR 0012 (rewritten as the proposal); ADR 0030's reference to it;
+    - `docs/open-questions.md` (D-06, D-10) and `docs/schema/segment-v1.md` 5a;
+    - the 2.2a2b measurement; the design gate (rows 2.2a3, B, 2.2b); dev-setup.
 - **Data on disk, outside the repository (fictional):**
-  - `~/isp-bench/lookup-2026-12-07` (2.1 GB), with `lookup-report.json` (2.2a2b's run), `lookup-report-2.2a2a.json`
-    and `lookup-report-metadata.json`;
-  - `~/isp-bench/lookup-2026-12-09-bloom-p1024` (2.2 GB), with `rewrite-report.json` and its reports.
-- **Next: 2.2a3**, after the owner's "go": the report and ADR 0012's decision, proposed to the owner.
-- **Then Part B,** after the owner's "go" following 2.2a3: BNG NAT log support (owner, 9 Dec 2026), before 2.2b
-  and 2.3.
+  - `~/isp-bench/lookup-2026-12-07` (2.1 GB), the original;
+  - `~/isp-bench/lookup-2026-12-09-bloom-p1024` (2.2 GB);
+  - `~/isp-bench/lookup-2026-12-09-p1024-portdelta` (2.1 GB).
+  - Each holds its `lookup-report*.json` and, for copies, `rewrite-report.json`.
+- **Next: Part B (BNG NAT log support)** after the owner's "go" (owner, 9 Dec 2026). It comes before 2.2b and 2.3.
+  Scope, files, risks and acceptance tests are stated before any code. The owner's sample will be read-only at
+  `~/bng.txt`, outside the repository, with counts only.
 - **Open for the owner:**
+  - ADR 0012's three decisions above.
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
   - The dataset's shape is an assumption (D-30, D-34). Real pool sizes, subscriber counts or tenant counts can be
     passed to the generator as parameters.
-  - The search SLA (D-06) has no number yet.
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
@@ -60,6 +59,13 @@
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
+
+**2.2a2b (9 Dec 2026, `a313e05`, CI green):** bloom filters, smaller pages and cold reads on rewritten copies.
+- **Measured, 0 differences from the full scan:**
+  - 1,024-row pages cut the page index's rows decoded from 2.33 M to 0.27 M per exact lookup (warm p95 132 → 42 ms);
+  - bloom filters remove 26% of row groups and none for port blocks;
+  - a key-to-row-group sidecar would hold 0.98 entries per row, so it was not built.
+- **Details:** `docs/measurements/2026-12-09-lookup-bloom-pages.md`.
 
 **2.2a2a (9 Dec 2026, `1ef439f`, CI green):** the lookup harness (`make bench-lookup`).
 - **Lookups:** exact, port-block and random, with row-group statistics and the page index after catalog pruning.

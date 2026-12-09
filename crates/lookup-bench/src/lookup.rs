@@ -413,6 +413,8 @@ struct Segment {
     event_id: [usize; 2],
     /// Whether `public_ip` and `public_port` have bloom filters.
     bloom: bool,
+    /// The file.
+    path: PathBuf,
 }
 
 impl Segment {
@@ -558,6 +560,7 @@ fn open_segments(data: &Path) -> Result<(Vec<Segment>, MetadataCost), String> {
             columns,
             event_id,
             bloom,
+            path,
         });
     }
     cost.pages_per_chunk = PREDICATE
@@ -1070,6 +1073,12 @@ pub struct LookupReport {
     /// The entries a sidecar index would hold.
     #[serde(default)]
     pub distinct_keys: DistinctKeys,
+    /// Bytes hashed with SHA-256, every file once, after the full scan (so from the page cache, one thread).
+    #[serde(default)]
+    pub sha256_bytes: u64,
+    /// Seconds for those hashes: what checking every file's SHA-256 per query would add.
+    #[serde(default)]
+    pub sha256_seconds: f64,
     /// Results per method and kind.
     pub results: Vec<Summary>,
     /// Answers that differed from the full scan, and sampled lines not found.
@@ -1169,6 +1178,13 @@ pub fn run(dir: &Path, options: &LookupOptions) -> Result<LookupReport, String> 
     let queries = queries(&model, &probes, options)?;
     let (segments, metadata) = open_segments(&dir.join("data"))?;
     let truth = oracle(&segments, &queries)?;
+    let started = Instant::now();
+    let mut sha256_bytes = 0;
+    for seg in &segments {
+        segment_writer::manifest::sha256_file(&seg.path).map_err(|e| e.to_string())?;
+        sha256_bytes += seg.reader.length;
+    }
+    let sha256_seconds = started.elapsed().as_secs_f64();
 
     let bloom = !segments.is_empty() && segments.iter().all(|s| s.bloom);
     let methods = methods(bloom);
@@ -1236,6 +1252,8 @@ pub fn run(dir: &Path, options: &LookupOptions) -> Result<LookupReport, String> 
         oracle_rows: truth.rows,
         oracle_seconds: truth.seconds,
         distinct_keys: truth.keys,
+        sha256_bytes,
+        sha256_seconds,
         results,
         mismatches,
     };

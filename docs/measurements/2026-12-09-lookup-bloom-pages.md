@@ -117,7 +117,8 @@ Measured:
 Inferred, not measured:
 - **What the 8.4 MB of a small-page lookup is.** Of the 8.4 MB, about 7.7 MB is likely `public_port`'s 66 KB
   dictionary page, read once in each of 117 row groups. Writing `public_port` without a dictionary would leave
-  about 1 MB per lookup. Not measured; it is a one-line writer setting to measure in part 2.2a3 or 2.2b.
+  about 1 MB per lookup. **Measured in part 2.2a3:** with `public_port` delta-encoded and no dictionary, a lookup
+  reads 0.43 MB (`2026-12-09-lookup-index-report.md`).
 - **Metadata must be cached or read selectively.** The page index of the four sort columns is 0.5 MB per file with
   1,024-row pages. The reader fetches 7.3 MB per file, one range over all columns' page indexes. A search service
   that reads it per lookup instead of keeping it would read about 18 MB for 2.5 files: more than the data. It

@@ -125,6 +125,7 @@ fn a_copy_with_bloom_filters_and_small_pages_finds_the_same_rows() {
         &RewriteOptions {
             bloom_fpp: Some(0.01),
             page_rows: Some(256),
+            port_delta: true,
         },
     )
     .expect("rewrite");
@@ -147,6 +148,17 @@ fn a_copy_with_bloom_filters_and_small_pages_finds_the_same_rows() {
     {
         assert!(a > b, "{name}: {a} pages per chunk, before {b}");
     }
+    // `public_port` lost its dictionary page in the copy.
+    let port_dictionary = |r: &LookupReport| {
+        r.metadata
+            .dictionary_bytes_per_row_group
+            .iter()
+            .find(|(name, _)| name == "public_port")
+            .map(|(_, bytes)| *bytes)
+            .expect("public_port")
+    };
+    assert!(port_dictionary(&before) > 0.0);
+    assert!(port_dictionary(&after).abs() < f64::EPSILON);
     // The original has no bloom filters, so its run has no bloom method.
     assert!(!before.results.iter().any(|s| s.method == Method::Bloom));
     // The sidecar's entries cannot outnumber the rows.
@@ -204,6 +216,7 @@ fn a_copy_with_bloom_filters_and_small_pages_finds_the_same_rows() {
         &RewriteOptions {
             bloom_fpp: None,
             page_rows: None,
+            port_delta: false,
         },
     );
     assert!(

@@ -145,7 +145,9 @@ skipped silently and never read.
 - **Result:** the open file (later reads use it, not the path), the decoded footer, and per row group its rows,
   exact event-time range and compressed bytes.
 - **Not per query:** the full SHA-256 (`verify_sha256`), as ADR 0030 decides. A change inside the data that keeps
-  the size and footer is caught only by it; a test shows this. Part 2.2a measures what it would cost per query.
+  the size and footer is caught only by it; a test shows this. **Measured in part 2.2a3:** the hash runs at 683
+  MB/s on one laptop core (warm). For the 2.5 files a lookup keeps, that is about 0.8 s and 530 MB read per lookup
+  (inferred), against 0.43 MB for the lookup itself (`docs/measurements/2026-12-09-lookup-index-report.md`).
 - **Footer sizes:** measured on the fictional UI seed (192 segments of about 1,500 rows, one row group each),
   5,149 to 13,084 bytes.
   - **Growth, measured** with the real writer: about 6.3 KB per row group. One row group of 1,000 rows has a

@@ -1,34 +1,144 @@
-# ADR 0012: Sidecar lookup index (open, to be benchmarked in Phase 2)
+# ADR 0012: Lookup index: the Parquet page index with small pages, no sidecar file
 
-- **Status:** Proposed (open decision D-10)
-- **Date:** 2026-11-20
+- **Status:** Proposed (open decision D-10). **The decision below is proposed to the owner (9 Dec 2026, part 2.2a3)
+  and is not accepted yet.**
+- **Date:** 2026-11-20; decision proposed 2026-12-09
+- **Evidence:** `docs/measurements/2026-12-09-lookup-index-report.md`. It summarizes
+  `2026-12-07-lookup-dataset.md`, `2026-12-09-lookup-statistics.md` and `2026-12-09-lookup-bloom-pages.md`.
+  Fictional data, measured on the development laptop.
+- **Related:** ADR 0005 (storage and path layout), ADR 0030 (search architecture: the lookup plugs in behind
+  `isp-search`), `docs/schema/segment-v1.md`
 
 ## Context
 
-The primary query is `public_ip + public_port + protocol + time range`. Parquet min/max statistics
-alone are weak for this: a NAT pool of a few addresses with all ports appears in every row group
-(spec 6.3, 7.3). The spec requires a rebuildable sidecar index to narrow candidate files and row
-groups.
+The primary query is `public_ip + public_port + protocol + time range`.
+- **The concern:** Parquet min/max statistics alone are weak for this, because a NAT pool of a few addresses with
+  all ports appears in every row group (spec 6.3, 7.3). The spec therefore asked for a rebuildable sidecar index to
+  narrow the candidate files and row groups.
+- **What the 2026-11-20 version fixed:** a per-segment file `index-<writer>-<sequence>.idx` from
+  `(public_ip, public_port, protocol)` to row groups, with its structure left open for Phase 2.
+- **Its requirements:** rebuildable from the Parquet file alone; versioned; a checksum in the catalog; never the
+  evidence store; a missing or corrupt index degrades to a slower scan, never to wrong results.
 
-## Decision (for now)
+Part 2.2a measured the options on 36.5 million fictional rows: one 5-minute window at 2 GB/min, written by the real
+segment writer. Each copy had the same rows and row groups, and every answer was checked against a full scan.
 
-- A per-segment sidecar index file (`index-<writer>-<sequence>.idx`) maps
-  `(public_ip, public_port, protocol)` (plus a coarse time bucket) to row-group references.
-- Requirements fixed now: rebuildable from the Parquet file alone; versioned format; checksum stored
-  in the catalog; never the evidence store; a missing or corrupt index degrades to a slower scan, not
-  to wrong results.
-- **The structure is open.** Candidates to benchmark in Phase 2 on real cardinality and query mix:
-  sorted sparse index, hash index, Bloom/xor filters per row group, B-tree-like file, or sorting the
-  segment by public endpoint so Parquet statistics become selective.
+| Per exact lookup, ± 60 s (mean) | Row groups | Rows decoded | Bytes | Requests | Warm p95 |
+|---|---|---|---|---|---|
+| Row-group statistics (today's files) | 118 | 5.87 M | 35.7 MB | 3,760 | 261 ms |
+| Page index, today's files (20,000-row pages) | 118 | 2.33 M | 13.1 MB | 1,112 | 132 ms |
+| Page index, 1,024-row pages | 117 | 0.27 M | 8.4 MB | 1,541 | 42 ms |
+| Page index, 1,024-row pages, `public_port` delta-encoded | **117** | **0.27 M** | **0.43 MB** | **1,424** | **27 ms** |
+| Bloom filters, then the page index (1,024-row pages) | 87 | 0.21 M | 10.1 MB | 1,383 | 37 ms |
+
+- **Statistics prune by time only.** Rows are sorted by public endpoint inside each row group, not across the file,
+  so every row group spans the tenant's whole pool.
+- **The page index is selective.** It is already in every file, and it can do better with smaller pages.
+- **Bloom filters remove about a quarter of the row groups,** none for a port block, and they read more bytes.
+- **A sidecar from key to row group would hold 0.98 entries per row** (measured): NAT mappings are almost all
+  distinct. It would be about as long as the four sort columns it indexes. Its size, 14 to 20% of the data, is
+  inferred. It was not built (owner, 9 Dec 2026: only if the simpler options fail the measured need).
+
+## Decision (proposed)
+
+1. **No sidecar index file and no bloom filters.** `index-<writer>-<sequence>.idx` is not written.
+2. **A lookup uses what every segment already holds:**
+   - **files:** catalog pruning by time (2.1a), then the 2.1b checks;
+   - **row groups:** the footer's row-group statistics;
+   - **pages:** the page index (column index and offset index) of `public_ip`, `public_port`, `protocol` and
+     `event_time_utc`;
+   - **data:** only the selected pages.
+   Every row read is tested against the whole predicate, so a pruning step can cost time but cannot add a row.
+3. **The segment writer changes two settings (part 2.2b):**
+   - data pages of at most **1,024 rows** (a writer config value with bounds, default 1,024);
+   - **`public_port` without a dictionary, delta-encoded.**
+   - **Unchanged:** the schema, the column layout and the format version. Readers need nothing new, and files
+     written before keep working, more slowly.
+4. **`isp-search` reads metadata selectively:**
+   - it reads the page index entries of the four sort columns for the row groups kept, by their own byte ranges,
+     never the library's one range over all columns (7.3 MB per file, of which 0.5 MB is needed);
+   - footers and page indexes go in a cache bounded in bytes;
+   - nearby page reads are merged into one request.
+5. **The page index is checked like an index (owner decision needed, see below).**
+   - **The gap:** a damaged min/max in the page index could prune a page that holds a match: a missing row, not a
+     slower answer. Parquet has no checksum over the page index. The 2.1b checks cover the footer, not the page
+     index's contents.
+   - **Why not the full SHA-256 per query (ADR 0030):** it would hash the 2.5 files a lookup keeps, about 530 MB.
+     Hashing is measured at 683 MB/s on one core, warm, so that is about 0.8 s. When cold, it also reads 530 MB
+     from disk, against 0.43 MB for the lookup. The time and bytes per lookup are inferred from those
+     measurements.
+   - **Proposed:**
+     - **At publication:** the SHA-256 of the file's page-index region is recorded in the manifest and the
+       catalog.
+     - **Search:** it checks the region when it first loads a file's page index into its cache. The region is
+       7.3 MB per file, about 11 ms to hash (inferred from the same rate). A mismatch, or a
+       page index that cannot be decoded, means that file is read with row-group statistics only (slower,
+       correct), counted and logged.
+     - **Scrub:** the existing whole-file SHA-256 check (`verify_sha256`) also runs as a periodic job.
+6. **Fallback, never wrong or empty:**
+   - **no page index:** a file without one (or failing step 5) is read with row-group statistics, whole column
+     chunks;
+   - **failed 2.1b checks:** the file is `segment_unavailable` and the answer says so (ADR 0030).
+
+## What part 2.2b builds instead of a sidecar
+
+The spec's 2.2b items, mapped to this decision:
+- **Rebuildable from the Parquet files alone:** the page index is written with each file. There is nothing to
+  rebuild apart from the file.
+- **A corrupt or missing index is detected and search falls back to statistics:**
+  - **how:** step 5 (the region checksum) and step 6;
+  - **tests:** a file without a page index, a file whose page-index region is changed (the checksum must catch
+    it, and the answer must still equal a full scan), and an undecodable page index.
+- **A rebuild command:** not needed for new files.
+  - **Older files:** segments written before 2.2b keep their 20,000-row pages and are searched with their page
+    index (measured: 2.33 M rows per lookup instead of 0.27 M).
+  - **Not proposed:** rewriting published segments. It would replace files the catalog has registered, with new
+    checksums, so it is the owner's decision.
+- **Metrics:** per search, the files, row groups, pages, rows decoded, bytes and read requests; fallbacks by reason;
+  page-index checksum failures; cache size and hits.
+
+## Owner decisions needed
+
+1. **Accept this decision:** no sidecar, no bloom filters, smaller pages and delta-encoded `public_port`.
+2. **Page-index integrity (step 5):** a checksum of the page-index region in the catalog, checked when the page
+   index is loaded. The alternative is relying on the periodic whole-file SHA-256 scrub alone, which leaves a
+   window between scrubs in which a damaged page index could hide a row.
+3. **The search SLA (D-06),** to measure on the pilot. Proposed:
+   - an exact or port-block lookup at the default ± 60 s, cold cache, while ingesting at the pilot's peak: p95 ≤
+     2 s and p99 ≤ 5 s;
+   - at the hard maximum of ± 3,600 s: p95 ≤ 30 s (the default query timeout).
+   - For context, the laptop measured p95 27 ms warm and 312 ms with only the dataset dropped from the VM's
+     cache (± 60 s, the proposed settings).
+
+## What would reopen this decision
+
+- **Cold reads on the pilot's disks miss the SLA.** A lookup makes about 1,400 read requests; on a spinning
+  disk each may be a seek (inferred). The remedies, in this order:
+  1. merge page reads;
+  2. sort each file by public endpoint, not only each row group (ADR 0005's alternative), so statistics keep about
+     one row group per file instead of about 47 (not measured; the writer must then sort a whole window);
+  3. a sidecar.
+- **Wide windows.** A lookup's cost grows with the tenant's rows in the window (inferred): ± 3,600 s reads about 60
+  times what ± 60 s reads.
+- **A tenant far above the benchmark's 30,000 lines per second,** or a real data shape far from the assumed one
+  (D-30, D-34).
 
 ## Alternatives
 
-- **No sidecar; rely on Parquet statistics and page indexes.** Only viable if the segment sort
-  order is by public endpoint; to be benchmarked.
-- **A separate serving database (ClickHouse, OpenSearch).** Only with benchmark justification
-  (spec 14).
+- **A sidecar index (the 2026-11-20 plan):** not built. Its size is measured (0.98 entries per row), and every
+  structure would hold that many keys or approximate them. It adds a second file per segment, its rebuild and its
+  consistency with the data, for information the sorted columns and their page index already hold.
+- **Bloom filters:** measured. They are weak for exact lookups, useless for port blocks, and cost 1.1% of the data
+  plus per-lookup reads.
+- **Row-group statistics alone:** measured. They prune by time only.
+- **Sorting the whole file by public endpoint:** not measured; kept as the next step if the pilot needs it.
+- **A separate serving database (ClickHouse, OpenSearch):** no benchmark justifies it (spec 14).
 
 ## Consequences
 
-- Phase 2 must produce a benchmark report (candidate segments, scanned bytes, p50/p95/p99) before
-  this ADR moves to Accepted.
+- **File size:** files are 0.9% bigger (measured: 2,133.6 MB against 2,114.9 MB). The page index grows from 6 to
+  74 MB per 2.1 GB, and `public_port` without a dictionary saves most of that back. It is never held
+  in memory as a whole; search reads 0.5 MB per file of it.
+- **No new file type:** no index rebuild and no index-to-data consistency problem. ADR 0005's path layout drops
+  `index-*.idx` when this is accepted.
+- **Measured on a laptop, with fictional data.** Pilot measurements (2.10) confirm or reopen it.

@@ -5,7 +5,9 @@
 //! for `raw_message` and `ingest_position`, delta encoding for `ingest_position`), changed only by:
 //! - **bloom filters** on `public_ip` and `public_port`, sized for the rows of a row group and folded to the
 //!   distinct values found;
-//! - **a smaller data page**, in rows.
+//! - **a smaller data page**, in rows;
+//! - **`public_port` without a dictionary,** delta-encoded: its dictionary page is read with every page of the
+//!   column chunk (part 2.2a3).
 //!
 //! Each row group of the copy holds the same rows in the same order as the original, which is checked, so a lookup
 //! on the copy must find the same rows. The copy gets new manifests and must pass `verify_segment`.
@@ -41,6 +43,9 @@ pub struct RewriteOptions {
     pub bloom_fpp: Option<f64>,
     /// At most this many rows per data page; `None` keeps the library default (20,000).
     pub page_rows: Option<usize>,
+    /// `public_port` without a dictionary, delta-encoded.
+    #[serde(default)]
+    pub port_delta: bool,
 }
 
 /// What the copy is.
@@ -126,6 +131,14 @@ fn properties(
                 .set_column_bloom_filter_enabled(ColumnPath::from(column), true)
                 .set_column_bloom_filter_fpp(ColumnPath::from(column), fpp);
         }
+    }
+    if options.port_delta {
+        builder = builder
+            .set_column_dictionary_enabled(ColumnPath::from("public_port"), false)
+            .set_column_encoding(
+                ColumnPath::from("public_port"),
+                Encoding::DELTA_BINARY_PACKED,
+            );
     }
     if let Some(rows) = options.page_rows {
         builder = builder
