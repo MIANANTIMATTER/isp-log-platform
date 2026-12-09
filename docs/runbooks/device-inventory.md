@@ -36,6 +36,7 @@ controlled reload. If the new file is invalid, the running version stays active.
 | Task | Edit |
 |---|---|
 | Add a router | Add a device with its sender IP, `reported_name` and `nat_pools` |
+| Add a BNG | `vendor: bng`, `parser: {parser_id: bng-nat-session, parser_version: "0.1.0"}`, `identity.reported_name` = its header hostname with `identity.reported_name_field: hostname`, and its `timestamp_policy.timezone` with `on_missing_timezone: use_device_timezone` (the session times in its lines have no offset). ADR 0033 |
 | Disable a router | `enabled: false`. Its lines are quarantined as `DEVICE_DISABLED` |
 | Change a NAT pool | `admission.nat_pools` |
 | Change a silence alert | `monitoring.silence_alert_minutes` (1-1440) |

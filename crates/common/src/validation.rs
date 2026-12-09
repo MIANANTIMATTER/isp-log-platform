@@ -564,7 +564,11 @@ fn check_subscriber(r: &mut Report, e: &CanonicalEvent) {
     );
     check_text(r, "subscriber_ref", &e.subscriber_ref);
     if let Some(s) = source
-        && e.subscriber_ref.is_empty() == (s == SubscriberRefSource::PppoeInterface)
+        && e.subscriber_ref.is_empty()
+            == matches!(
+                s,
+                SubscriberRefSource::PppoeInterface | SubscriberRefSource::BngUsername
+            )
     {
         r.add("subscriber_ref", Rule::Inconsistent);
     }

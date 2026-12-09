@@ -1,22 +1,21 @@
-# Handoff: Phase 2, part 2.2a3 (lookup index report, ADR 0012 proposed); next Part B (BNG)
+# Handoff: Phase 2, part B1 (the BNG parser) with the CI changes; next B2
 
 ## Exact state (9 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
-- **2.2a3 (this part)** is committed and its CI result is reported in the conversation.
+- **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
   - **The report:** `docs/measurements/2026-12-09-lookup-index-report.md` closes part 2.2a.
-  - **ADR 0012's decision is proposed to the owner, and not accepted.**
-    - **The proposal:**
+  - **ADR 0012: accepted by the owner on 9 Dec 2026, to be reconfirmed on the pilot** (BNG data and real disks may
+    change it). Recorded in ADR 0012, D-06 and D-10 (docs only, in the B1 push).
+    - **Decided:**
       - no sidecar index and no bloom filters;
       - the Parquet page index, with the writer at 1,024-row pages and `public_port` delta-encoded without a
         dictionary;
       - search reads the page index of the four sort columns selectively, caches it, and merges nearby reads;
-      - fallbacks that are never wrong or empty.
-    - **Owner decisions needed:**
-      1. accept or not;
-      2. a checksum of the page-index region in the catalog, since a damaged page index could hide a row;
-      3. the search SLA to measure on the pilot (D-06, proposed: ± 60 s cold at peak p95 ≤ 2 s and p99 ≤ 5 s;
-         ± 3,600 s p95 ≤ 30 s).
+      - fallbacks that are never wrong or empty;
+      - **the catalog stores a checksum of each file's page-index region**, checked when search loads it;
+      - **the SLA is a pilot target, not a client promise:** ± 60 s cold at peak ingest p95 ≤ 2 s and p99 ≤ 5 s;
+        ± 3,600 s p95 ≤ 30 s. Concurrency stays open (design: 5 concurrent).
   - **Measured in this part:**
     - **The proposed writer settings,** on a third copy of the 2.2a1 dataset:
       - an exact lookup reads 0.43 MB (8.4 MB with the dictionary) and decodes 0.27 M rows;
@@ -38,11 +37,30 @@
   - `~/isp-bench/lookup-2026-12-09-bloom-p1024` (2.2 GB);
   - `~/isp-bench/lookup-2026-12-09-p1024-portdelta` (2.1 GB).
   - Each holds its `lookup-report*.json` and, for copies, `rewrite-report.json`.
-- **Next: Part B (BNG NAT log support)** after the owner's "go" (owner, 9 Dec 2026). It comes before 2.2b and 2.3.
-  Scope, files, risks and acceptance tests are stated before any code. The owner's sample will be read-only at
-  `~/bng.txt`, outside the repository, with counts only.
+- **Next: Part B (BNG NAT log support), statement accepted (owner, 9 Dec 2026).** It comes before 2.2b and 2.3.
+  - **Decisions, in ADR 0033:** BNG identified by the header hostname, overriding D-11 for BNG only, the source IP
+    still checked; the time field read in the device's zone with a 5-minute cross-check against the header time;
+    IPv6 quarantined as `UNSUPPORTED_FORMAT` and counted per vendor (D-41, for the network team); the BNG username
+    seen by investigators only, not even masked for viewers, until the owner decides (stricter than D-14); sessions
+    paired at search time, which must read rows written up to T + a maximum session length (a 2.3b setting, not
+    decided).
+  - **How it runs (owner, 9 Dec 2026, with CI minutes back):** B1, B2 and B3 one at a time. Each is tested locally
+    first, then pushed on its own with its CI result reported (gate and not-gate jobs separately), then a stop for
+    the owner's "go". This replaces "one push at the end".
+  - **B1 (this part, 9 Dec 2026):** the parser. `parser-core` passes the RFC 5424 MSGID, the
+    structured data and the device's zone to parsers, and quarantines a record cut inside its structured data as
+    `TRUNCATED_MESSAGE` (all vendors); the inventory's `identity.reported_name_field` (`tag` by default,
+    `hostname` for BNG; one field per source; archive and audit lookups try both); the new crate `parser-bng`
+    (`bng-nat-session` 0.1.0) registered in the worker and `isp-parse`; `SUBSCRIBER_REF_SOURCE_BNG_USERNAME`;
+    fictional fixtures `tests/fixtures/bng/` from `scripts/gen_bng_fixtures.py`; the fuzz target sends `NAT` lines
+    to the BNG parser; `dev-bng-01` in the example inventory is enabled with the BNG parser. Next: B2 after the
+    owner's "go".
+  - **The real sample** is read in place, outside the repository, with counts only.
+- **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
+  commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
+  and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
+  pushed. Each job builds its own binaries. Path filters stay a proposal.
 - **Open for the owner:**
-  - ADR 0012's three decisions above.
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
   - The dataset's shape is an assumption (D-30, D-34). Real pool sizes, subscriber counts or tenant counts can be
     passed to the generator as parameters.
@@ -408,8 +426,10 @@ Done in 1.10c (ADR 0023):
 - Show any `sudo` or host install command and wait for approval. Pin every tool version.
 - Real logs are read-only and never enter the repo or a report. Use memory-only containers.
 - The leak scan must be empty before every push.
-- Locally: `make check`, the leak scan and the scenarios a change can affect (working rule 3, 30 Nov 2026). CI
-  runs the whole quick profile and the forward suite on every push. The full-size suite runs once, at 1.12e.
+- Local first (owner, 9 Dec 2026): before every push, `make check`, the leak scan and every local suite the change
+  can affect (`make test-pipeline`, `make test-e2e`, `make test-ui`, ...), named with the reason. One push per
+  finished part. CI runs the gate jobs and the not-gate scenarios on every push. The full-size suite runs once,
+  at 1.12e.
 - Do not delete anything, run `cargo clean` or prune Docker unless the owner says so.
 
 ## Commands

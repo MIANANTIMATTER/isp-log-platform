@@ -7,9 +7,11 @@ use common::canonical::v1::{
 use common::validation::{ValidationLimits, validate_event, validate_quarantine};
 use jiff::tz::TimeZone;
 use parser_core::envelope::parse_header;
+use parser_core::time::local_to_utc;
 use parser_core::{
     BodyInput, DeviceContext, DeviceDirectory, DeviceLookup, DuplicateParser, IngestContext,
-    ParseOutcome, Parser, ParserLimits, ParserRegistry, Rejection, SourceInfo, process_record,
+    NameField, ParseOutcome, Parser, ParserLimits, ParserRegistry, Rejection, ReportedNames,
+    SourceInfo, process_record,
 };
 use pbjson_types::Timestamp;
 
@@ -35,6 +37,15 @@ impl Parser for Stub {
             "reject" => return Err(Rejection::new(R::MalformedSyntax, "x".repeat(2000))),
             "mismatch" => return Err(Rejection::new(R::DeviceIdentityMismatch, "name")),
             "invalid" => return Ok(()),
+            // Shows what the adapter was given, so the test can check it.
+            "echo" => {
+                e.vendor_event_code = format!(
+                    "msgid={:?} sd={:?} zone={:?}",
+                    input.msgid,
+                    input.structured_data,
+                    input.timezone.and_then(TimeZone::iana_name)
+                );
+            }
             _ => {}
         }
         e.event_type = EventType::FirewallConnection as i32;
@@ -65,10 +76,10 @@ impl DeviceDirectory for Directory {
                 vendor: d.vendor,
             })
     }
-    fn device(&self, source: &str, name: &str) -> DeviceLookup<'_> {
+    fn device(&self, source: &str, names: ReportedNames<'_>) -> DeviceLookup<'_> {
         match self.0.iter().find(|(a, ..)| *a == source) {
             Some((_, d, false)) => DeviceLookup::Disabled(d),
-            Some((_, d, true)) if d.hostname == name => DeviceLookup::Found(d),
+            Some((_, d, true)) if d.hostname == names.tag => DeviceLookup::Found(d),
             _ => DeviceLookup::Mismatch,
         }
     }
@@ -295,7 +306,110 @@ fn header_forms() {
     .expect("structured data");
     assert_eq!(header.tag, "APP");
     assert_eq!(header.body, "body");
-    assert!(parse_header("<134>1 2026-11-19T00:20:00Z H APP - - [unterminated body").is_none());
+    assert_eq!(header.msgid, Some("ID"));
+    assert_eq!(header.structured_data, Some("[a b=\"x\\]y\"][c d=\"e\"]"));
+    assert!(!header.truncated);
+
+    // The nil values and RFC 3164 carry no MSGID and no structured data.
+    let nil = parse_header("<134>1 2026-11-19T00:20:00Z H APP - - - body").expect("nil");
+    assert_eq!(
+        (nil.msgid, nil.structured_data, nil.body),
+        (None, None, "body")
+    );
+    let old = parse_header(GOOD).expect("rfc 3164");
+    assert_eq!(
+        (old.msgid, old.structured_data, old.truncated),
+        (None, None, false)
+    );
+
+    // Structured data with no message is allowed by RFC 5424.
+    let bare = parse_header("<134>1 2026-11-19T00:20:00Z H APP 1 ID [a b=\"c\"]").expect("bare");
+    assert_eq!((bare.structured_data, bare.body), (Some("[a b=\"c\"]"), ""));
+
+    // A record that ends inside its structured data was cut short: the header is still read, so
+    // the record is attributed to its device and quarantined as truncated.
+    let cut =
+        parse_header("<134>1 2026-11-19T00:20:00Z H APP - - [unterminated body").expect("cut");
+    assert!(cut.truncated);
+    assert_eq!(
+        (cut.structured_data, cut.body),
+        (Some("[unterminated body"), "")
+    );
+    let cut = parse_header("<134>1 2026-11-19T00:20:00Z H APP - - [a b=\"c\\").expect("cut");
+    assert!(cut.truncated);
+    assert!(parse_header("<134>1 2026-11-19T00:20:00Z H APP - - x").is_none());
+}
+
+#[test]
+fn adapters_receive_msgid_structured_data_and_zone() {
+    let e = event(run(
+        "<134>1 2026-11-19T00:20:00Z HOST ROUTER 12 MSG7 [sd a=\"b\"] echo",
+        KARACHI,
+    ));
+    assert_eq!(
+        e.vendor_event_code,
+        "msgid=Some(\"MSG7\") sd=Some(\"[sd a=\\\"b\\\"]\") zone=Some(\"Asia/Karachi\")"
+    );
+    let e = event(run(
+        "<134>1 2026-11-19T00:20:00Z HOST ROUTER - - - echo",
+        NO_ZONE,
+    ));
+    assert_eq!(e.vendor_event_code, "msgid=None sd=None zone=None");
+
+    let raw = "<134>1 2026-11-19T00:20:00Z HOST ROUTER 12 MSG7 [sd a=\"b";
+    let q = quarantined(run(raw, KARACHI));
+    assert_eq!(q.reason(), R::TruncatedMessage);
+    assert_eq!(q.device_id, "dev-karachi");
+    assert_eq!(
+        q.reason_detail,
+        format!("ends_at_byte={} inside structured data", raw.len())
+    );
+    assert_eq!(q.raw_payload, raw.as_bytes());
+}
+
+#[test]
+fn reported_names_pick_the_configured_field() {
+    let header =
+        parse_header("<134>1 2026-11-19T00:20:00Z edge-1 NAT 12 SADD - x").expect("header");
+    let names = ReportedNames::from_header(&header);
+    assert_eq!(names.get(NameField::Tag), "NAT");
+    assert_eq!(names.get(NameField::Hostname), "edge-1");
+    assert_eq!(NameField::default(), NameField::Tag);
+    assert_eq!(ReportedNames::tag_only("R1").get(NameField::Hostname), "");
+}
+
+#[test]
+fn local_times_convert_with_explicit_answers() {
+    let utc = |zone: &str, date, clock| {
+        let tz = TimeZone::get(zone).expect("bundled timezone");
+        local_to_utc("t", &tz, date, clock).map(|t| t.seconds)
+    };
+    let at = |text: &str| {
+        text.parse::<jiff::Timestamp>()
+            .expect("timestamp")
+            .as_second()
+    };
+    // A fixed UTC+5 zone: 15:04:05 local is 10:04:05 UTC.
+    assert_eq!(
+        utc("Asia/Karachi", (2026, 3, 1), (15, 4, 5)),
+        Ok(at("2026-03-01T10:04:05Z"))
+    );
+    // A zone with daylight saving: UTC+2 in summer, UTC+1 in winter.
+    assert_eq!(
+        utc("Europe/Berlin", (2026, 7, 1), (12, 0, 0)),
+        Ok(at("2026-07-01T10:00:00Z"))
+    );
+    assert_eq!(
+        utc("Europe/Berlin", (2026, 1, 15), (12, 0, 0)),
+        Ok(at("2026-01-15T11:00:00Z"))
+    );
+    // 25 Oct 2026, 02:30 happens twice; 29 Mar 2026, 02:30 never happens.
+    let fold = utc("Europe/Berlin", (2026, 10, 25), (2, 30, 0)).expect_err("fold");
+    assert_eq!(fold.reason, R::AmbiguousTimestamp);
+    let gap = utc("Europe/Berlin", (2026, 3, 29), (2, 30, 0)).expect_err("gap");
+    assert_eq!(gap.reason, R::InvalidTimestamp);
+    let impossible = utc("Asia/Karachi", (2026, 2, 30), (0, 0, 0)).expect_err("30 Feb");
+    assert_eq!(impossible.reason, R::InvalidTimestamp);
 }
 
 #[test]

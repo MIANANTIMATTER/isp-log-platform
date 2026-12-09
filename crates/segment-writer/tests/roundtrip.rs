@@ -117,10 +117,11 @@ fn ipv6_event() -> CanonicalEvent {
 
 #[test]
 fn every_golden_event_survives_a_batch_exactly() {
+    // 41 MikroTik and malformed events, 10 BNG session events (ADR 0033).
     let events = fixture_events();
-    assert_eq!(events.len(), 41);
+    assert_eq!(events.len(), 51);
     let batch = encode(&events).expect("encode");
-    assert_eq!(batch.num_rows(), 41);
+    assert_eq!(batch.num_rows(), 51);
     assert_eq!(decode(&batch).expect("decode"), events);
 }
 
@@ -143,17 +144,23 @@ fn every_golden_event_survives_parquet_exactly() {
         writer.push(e.clone()).expect("push");
     }
     let summary = writer.finish().expect("finish");
-    assert_eq!(summary.rows_written, 41);
+    assert_eq!(summary.rows_written, 51);
 
     let mut read = Vec::new();
+    let mut parsers = std::collections::BTreeSet::new();
     for path in list_manifests(&dir).expect("list") {
         let manifest = verify_segment(&path).expect("verify");
         assert_eq!(manifest.segment_format_version, SEGMENT_FORMAT_VERSION);
         assert_eq!(manifest.codec, "zstd");
-        assert_eq!(manifest.parser_versions, ["mikrotik-firewall-nat@0.2.0"]);
+        assert!(!manifest.parser_versions.is_empty());
+        parsers.extend(manifest.parser_versions.clone());
         assert_eq!(manifest.sha256.len(), 64);
         read.extend(read_events(&path.with_file_name(&manifest.file)).expect("read"));
     }
+    assert_eq!(
+        parsers.into_iter().collect::<Vec<_>>(),
+        ["bng-nat-session@0.1.0", "mikrotik-firewall-nat@0.2.0"]
+    );
     let key = |e: &CanonicalEvent| e.event_id.clone();
     events.sort_by_key(key);
     read.sort_by_key(key);

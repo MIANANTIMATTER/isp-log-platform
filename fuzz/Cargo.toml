@@ -14,6 +14,7 @@ cargo-fuzz = true
 common = { path = "../crates/common" }
 jiff = { version = "=0.2.39", default-features = false, features = ["std", "tzdb-bundle-always", "perf-inline"] }
 libfuzzer-sys = "=0.4.13"
+parser-bng = { path = "../crates/parser-bng" }
 parser-core = { path = "../crates/parser-core" }
 parser-mikrotik = { path = "../crates/parser-mikrotik" }
 pbjson-types = "=0.9.0"

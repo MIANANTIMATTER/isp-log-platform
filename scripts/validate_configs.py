@@ -108,6 +108,14 @@ def cross_check_devices(doc: dict) -> list[str]:
     for addr, tenants in by_source.items():
         if len(tenants) > 1:
             errors.append(f"source address {addr} is shared by several tenants {sorted(tenants)} (ADR 0010 forbids)")
+    # Devices sharing a source report their names in the same header field (ADR 0033).
+    fields = defaultdict(set)
+    for d in doc["devices"]:
+        for addr in d["identity"]["source_addresses"]:
+            fields[addr].add(d["identity"].get("reported_name_field", "tag"))
+    for addr, used in sorted(fields.items()):
+        if len(used) > 1:
+            errors.append(f"source address {addr} mixes reported_name_field values {sorted(used)}")
     for d in doc["devices"]:
         if d["identity"]["reported_name"] is None:
             for addr in d["identity"]["source_addresses"]:
@@ -266,6 +274,10 @@ def self_test() -> int:
         ("devices", "admission unknown key", mut(devices, lambda d: d["devices"][0]["admission"].update(foo=1))),
         ("devices", "enabled without NAT pool", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=[]))),
         ("devices", "enabled without name", mut(devices, lambda d: d["devices"][0]["identity"].update(reported_name=None))),
+        ("devices", "unknown name field", mut(devices, lambda d: d["devices"][0]["identity"].update(reported_name_field="app"))),
+        ("devices", "name fields mixed on a source", mut(devices, lambda d: (
+            d["devices"][0]["identity"].update(reported_name_field="hostname"),
+            d["devices"][1]["identity"].update(source_addresses=list(d["devices"][0]["identity"]["source_addresses"]))))),
         ("devices", "NAT pool not a CIDR", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["203.0.113.1"]))),
         ("devices", "NAT pool host bits", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["203.0.113.193/29"]))),
         ("devices", "NAT pool too broad", mut(devices, lambda d: d["devices"][0]["admission"].update(nat_pools=["0.0.0.0/0"]))),

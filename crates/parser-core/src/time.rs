@@ -69,27 +69,43 @@ pub fn resolve_event_time<'a>(
                 i32::from(local_now.year()),
                 u32::try_from(local_now.month()).map_err(|_| invalid(text))?,
             );
-            let date = civil_date(year, month, day).ok_or_else(|| invalid(text))?;
-            let clock = civil_time(hour, minute, second, 0).ok_or_else(|| invalid(text))?;
-            let ambiguous = tz.to_ambiguous_timestamp(date.to_datetime(clock));
-            match ambiguous.offset() {
-                AmbiguousOffset::Unambiguous { .. } => {}
-                AmbiguousOffset::Fold { .. } => {
-                    return Err(Rejection::new(
-                        QuarantineReason::AmbiguousTimestamp,
-                        format!("value={text} local time occurs twice"),
-                    ));
-                }
-                AmbiguousOffset::Gap { .. } => return Err(invalid(text)),
-            }
-            let utc = ambiguous.unambiguous().map_err(|_| invalid(text))?;
+            let event_time = local_to_utc(text, tz, (year, month, day), (hour, minute, second))?;
             Ok(ResolvedTime {
-                event_time: to_timestamp(utc),
+                event_time,
                 source_timezone: tz.iana_name(),
                 inferred: true,
             })
         }
     }
+}
+
+/// Converts a local wall-clock time written without an offset to UTC, in the device's zone.
+/// `text` is the time as written, for the rejection detail.
+///
+/// # Errors
+/// `INVALID_TIMESTAMP` for an impossible date or time, or a local time skipped by a DST change.
+/// `AMBIGUOUS_TIMESTAMP` for a local time that occurs twice (DST change).
+pub fn local_to_utc(
+    text: &str,
+    tz: &TimeZone,
+    (year, month, day): (i32, u32, u32),
+    (hour, minute, second): (u32, u32, u32),
+) -> Result<Timestamp, Rejection> {
+    let date = civil_date(year, month, day).ok_or_else(|| invalid(text))?;
+    let clock = civil_time(hour, minute, second, 0).ok_or_else(|| invalid(text))?;
+    let ambiguous = tz.to_ambiguous_timestamp(date.to_datetime(clock));
+    match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { .. } => {}
+        AmbiguousOffset::Fold { .. } => {
+            return Err(Rejection::new(
+                QuarantineReason::AmbiguousTimestamp,
+                format!("value={text} local time occurs twice"),
+            ));
+        }
+        AmbiguousOffset::Gap { .. } => return Err(invalid(text)),
+    }
+    let utc = ambiguous.unambiguous().map_err(|_| invalid(text))?;
+    Ok(to_timestamp(utc))
 }
 
 fn civil_date(year: i32, month: u32, day: u32) -> Option<Date> {

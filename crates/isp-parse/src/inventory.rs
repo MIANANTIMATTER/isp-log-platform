@@ -11,7 +11,9 @@ use inventory::{PlatformSettings, Snapshot, load_inventory};
 use jiff::tz::TimeZone;
 use parser_core::admission::{AdmissionLimits, AdmissionPolicy};
 use parser_core::envelope::parse_header;
-use parser_core::{DeviceContext, DeviceDirectory, DeviceLookup, SourceInfo};
+use parser_core::{
+    DeviceContext, DeviceDirectory, DeviceLookup, NameField, ReportedNames, SourceInfo,
+};
 use parser_mikrotik::{PARSER_ID, PARSER_VERSION};
 
 use crate::CliError;
@@ -38,7 +40,7 @@ pub enum Scope<'a> {
 /// Device lookup for file input.
 pub struct FileDirectory {
     devices: Vec<Device>,
-    by_name: HashMap<String, usize>,
+    by_name: HashMap<(NameField, String), usize>,
     any_name: bool,
     single_device: bool,
     tenant_id: String,
@@ -115,22 +117,23 @@ impl FileDirectory {
         let same_vendor = selected.iter().all(|d| d.context.vendor == first_vendor);
 
         let mut devices: Vec<Device> = Vec::with_capacity(selected.len());
-        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut by_name: HashMap<(NameField, String), usize> = HashMap::new();
         for d in selected {
             let index = devices.len();
             if let Some(name) = &d.reported_name {
-                match by_name.get(name).copied() {
+                let key = (d.reported_name_field, name.clone());
+                match by_name.get(&key).copied() {
                     Some(other) if d.enabled => {
                         if devices.get(other).is_some_and(|device| device.enabled) {
                             return Err(config(format!(
                                 "two enabled devices report the name {name}"
                             )));
                         }
-                        by_name.insert(name.clone(), index);
+                        by_name.insert(key, index);
                     }
                     Some(_) => {}
                     None => {
-                        by_name.insert(name.clone(), index);
+                        by_name.insert(key, index);
                     }
                 }
             }
@@ -175,9 +178,26 @@ impl FileDirectory {
         std::str::from_utf8(raw)
             .ok()
             .and_then(parse_header)
-            .and_then(|header| self.by_name.get(header.tag))
-            .and_then(|index| self.devices.get(*index))
+            .and_then(|header| self.find(ReportedNames::from_header(&header)))
+            .and_then(|index| self.devices.get(index))
             .map_or(ARCHIVE_SOURCE, |device| device.source_address.as_str())
+    }
+
+    /// The device a record's names point to, each device on its own name field (ADR 0033). A tag
+    /// and a hostname that name two different devices match neither.
+    fn find(&self, names: ReportedNames<'_>) -> Option<usize> {
+        let find = |field| {
+            let name = names.get(field);
+            (!name.is_empty())
+                .then(|| self.by_name.get(&(field, name.to_owned())))
+                .flatten()
+                .copied()
+        };
+        match (find(NameField::Tag), find(NameField::Hostname)) {
+            (Some(a), Some(b)) if a != b => None,
+            (Some(index), _) | (None, Some(index)) => Some(index),
+            (None, None) => None,
+        }
     }
 }
 
@@ -190,7 +210,7 @@ impl DeviceDirectory for FileDirectory {
         })
     }
 
-    fn device(&self, _source_address: &str, reported_name: &str) -> DeviceLookup<'_> {
+    fn device(&self, _source_address: &str, names: ReportedNames<'_>) -> DeviceLookup<'_> {
         if self.any_name
             && let Some(device) = self.devices.first()
         {
@@ -201,11 +221,7 @@ impl DeviceDirectory for FileDirectory {
         {
             return DeviceLookup::Disabled(&first.context);
         }
-        match self
-            .by_name
-            .get(reported_name)
-            .and_then(|index| self.devices.get(*index))
-        {
+        match self.find(names).and_then(|index| self.devices.get(index)) {
             Some(device) if device.enabled => DeviceLookup::Found(&device.context),
             Some(device) => DeviceLookup::Disabled(&device.context),
             // With one chosen device, another name is a contradiction. In a tenant's mixed minute

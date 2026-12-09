@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use common::envelope::{decode_envelope, parse_ingest_id};
 use inventory::{PlatformSettings, Snapshot, load_inventory};
+use parser_core::ReportedNames;
 use parser_core::admission::AdmissionLimits;
 use parser_core::envelope::parse_header;
 use sha2::{Digest, Sha256};
@@ -203,12 +204,13 @@ fn line_hash(line: &[u8]) -> u128 {
     u128::from_le_bytes(head)
 }
 
-fn header_tag(line: &[u8]) -> Option<&str> {
+/// The tag and hostname a line reports, read from its valid UTF-8 start.
+fn header_names(line: &[u8]) -> Option<ReportedNames<'_>> {
     let text = match std::str::from_utf8(line) {
         Ok(text) => text,
         Err(e) => std::str::from_utf8(line.get(..e.valid_up_to())?).ok()?,
     };
-    parse_header(text).map(|h| h.tag)
+    parse_header(text).map(|h| ReportedNames::from_header(&h))
 }
 
 #[derive(Default)]
@@ -454,7 +456,7 @@ pub fn audit(
                 if !envelope.device_id.is_empty() && !devices.contains(&envelope.device_id) {
                     report.envelope_identity_mismatch += 1;
                 }
-                let named = header_tag(line).and_then(|tag| snapshot.device_by_name(tag));
+                let named = header_names(line).and_then(|names| snapshot.device_by_names(names));
                 if named.is_some_and(|d| !devices.contains(&d.context.device_id)) {
                     report.reported_name_mismatch += 1;
                 }
@@ -631,7 +633,7 @@ mod tests {
     #[test]
     fn a_bad_byte_after_the_header_keeps_the_tag() {
         assert_eq!(
-            header_tag(b"Nov  1 00:00:00 relay EXAMPLE-R1: text \xff tail"),
+            header_names(b"Nov  1 00:00:00 relay EXAMPLE-R1: text \xff tail").map(|n| n.tag),
             Some("EXAMPLE-R1")
         );
     }

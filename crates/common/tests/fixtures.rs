@@ -99,8 +99,9 @@ fn every_expected_fixture_loads_and_satisfies_schema_rules() {
         files.len(),
         reasons.len()
     );
-    assert_eq!(n_events, 41, "golden event count changed");
-    assert_eq!(n_quarantined, 17, "golden quarantine count changed");
+    // MikroTik and malformed: 41 events and 17 quarantined; BNG (ADR 0033): 10 and 14.
+    assert_eq!(n_events, 51, "golden event count changed");
+    assert_eq!(n_quarantined, 31, "golden quarantine count changed");
     assert!(
         failures.is_empty(),
         "fixture rule violations:\n{}",

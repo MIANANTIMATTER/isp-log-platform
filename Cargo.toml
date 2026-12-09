@@ -12,6 +12,7 @@ members = [
     "crates/kafka-io",
     "crates/lookup-bench",
     "crates/monitor",
+    "crates/parser-bng",
     "crates/parser-core",
     "crates/parser-mikrotik",
     "crates/replay-tool",
@@ -45,6 +46,7 @@ inventory = { path = "crates/inventory" }
 isp-parse = { path = "crates/isp-parse" }
 kafka-io = { path = "crates/kafka-io" }
 parser-core = { path = "crates/parser-core" }
+parser-bng = { path = "crates/parser-bng" }
 parser-mikrotik = { path = "crates/parser-mikrotik" }
 segment-writer = { path = "crates/segment-writer" }
 catalog = { path = "crates/catalog" }

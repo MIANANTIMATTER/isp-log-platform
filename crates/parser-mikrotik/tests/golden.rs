@@ -35,11 +35,17 @@ fn golden_fixtures_are_reproduced_exactly() {
     let validation = ValidationLimits::default();
     let manifest = support::load_manifest();
     let root = support::fixtures_root();
-    assert_eq!(manifest.fixtures.len(), 37);
+    // BNG fixtures have their own golden test in parser-bng (ADR 0033).
+    let fixtures: Vec<_> = manifest
+        .fixtures
+        .iter()
+        .filter(|f| !f.id.starts_with("bng/"))
+        .collect();
+    assert_eq!(fixtures.len(), 37);
 
     let mut failures = Vec::new();
     let (mut events, mut quarantined, mut lines) = (0, 0, 0);
-    for fixture in &manifest.fixtures {
+    for fixture in fixtures {
         let data = std::fs::read(root.join(&fixture.input)).expect("read input");
         let text = std::fs::read_to_string(root.join(&fixture.expected)).expect("read expected");
         let expected: Expected = serde_json::from_str(&text).expect("expected JSON");

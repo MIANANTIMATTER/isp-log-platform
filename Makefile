@@ -181,7 +181,7 @@ test-rpm: ## Build the RPMs, then install and remove them in a fresh Rocky 9 con
 test-deploy: ## deploy.sh stages 0 to 4 and 7 on fresh Rocky 9 containers; builds the artifact image (online) once (Step 1.12c)
 	@python3 scripts/e2e_deploy.py --bin-dir $(E2E_BIN_DIR)
 
-fuzz-smoke: ## Fuzz the parser for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
+fuzz-smoke: ## Fuzz the MikroTik and BNG parsers for FUZZ_SECONDS, seeded from the fixtures (needs nightly + cargo-fuzz)
 	@mkdir -p $(FUZZ_CORPUS)
 	@find tests/fixtures -name '*.log' -exec cp -t $(FUZZ_CORPUS) {} +
 	@cargo +$(FUZZ_TOOLCHAIN) fuzz run parse_record $(FUZZ_CORPUS) -- -max_total_time=$(FUZZ_SECONDS) -max_len=16384 -rss_limit_mb=2048 -timeout=5 -print_final_stats=1

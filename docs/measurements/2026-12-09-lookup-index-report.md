@@ -112,7 +112,7 @@ page-index region instead: 7.3 MB per file, checked when a file's page index is 
   - Neither can be kept for 90 days in memory, so search caches recent files by a byte budget and reads others
     selectively.
 
-## Recommendation (ADR 0012, proposed to the owner)
+## Recommendation (ADR 0012: accepted by the owner on 9 Dec 2026, to be reconfirmed on the pilot)
 
 1. **No sidecar index and no bloom filters.**
 2. **The writer:** pages of at most 1,024 rows, and `public_port` delta-encoded without a dictionary.

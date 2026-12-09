@@ -7,6 +7,7 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch cancels the older run (owner, 9 Dec 2026).
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -268,11 +269,22 @@ jobs:
           echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
           sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
 
-      - name: Install pinned toolchains and cargo-fuzz
+      - name: Install pinned toolchains
         run: |
           rustup toolchain install
           rustup toolchain install "${FUZZ_TOOLCHAIN}" --profile minimal
-          cargo install --locked "cargo-fuzz@${CARGO_FUZZ_VERSION}"
+
+      # The fuzz crate is its own workspace (fuzz/, built with the pinned nightly). The cache holds its
+      # dependencies and the installed cargo-fuzz, keyed by fuzz/Cargo.lock and the nightly's name; the fuzz target
+      # itself is always rebuilt.
+      - name: Rust cache (fuzz workspace and cargo-fuzz)
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: fuzz -> target
+          key: ${{ env.FUZZ_TOOLCHAIN }}-cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}
+
+      - name: Install cargo-fuzz (skipped when the cache already holds this version)
+        run: cargo install --locked "cargo-fuzz@${CARGO_FUZZ_VERSION}"
 
       - name: Fuzz for 60 seconds
         run: make fuzz-smoke FUZZ_SECONDS=60 FUZZ_TOOLCHAIN="${FUZZ_TOOLCHAIN}"

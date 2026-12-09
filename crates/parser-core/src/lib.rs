@@ -116,12 +116,59 @@ pub enum DeviceLookup<'a> {
     Unknown,
 }
 
+/// Which header field carries a device's reported name (ADR 0010, ADR 0033).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NameField {
+    /// The tag (RFC 3164) or APP-NAME (RFC 5424). MikroTik reports its router name here (D-11).
+    #[default]
+    Tag,
+    /// The header hostname. A BNG writes the APP-NAME `NAT` on every device, so it is identified
+    /// by its hostname instead (owner, 9 Dec 2026). The source address is still checked first.
+    Hostname,
+}
+
+/// The names a record reports in its header. Untrusted claims, checked against the inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportedNames<'a> {
+    /// Tag or APP-NAME.
+    pub tag: &'a str,
+    /// Header hostname.
+    pub hostname: &'a str,
+}
+
+impl<'a> ReportedNames<'a> {
+    /// Names from a parsed header.
+    #[must_use]
+    pub fn from_header(header: &envelope::SyslogHeader<'a>) -> Self {
+        Self {
+            tag: header.tag,
+            hostname: header.hostname,
+        }
+    }
+
+    /// Only a tag, as in a record whose hostname is not known.
+    #[must_use]
+    pub fn tag_only(tag: &'a str) -> Self {
+        Self { tag, hostname: "" }
+    }
+
+    /// The name in the given field.
+    #[must_use]
+    pub fn get(&self, field: NameField) -> &'a str {
+        match field {
+            NameField::Tag => self.tag,
+            NameField::Hostname => self.hostname,
+        }
+    }
+}
+
 /// Device inventory, as seen by the pipeline.
 pub trait DeviceDirectory: Send + Sync {
     /// Looks up a sender address. `None` means it is not in the inventory.
     fn source(&self, source_address: &str) -> Option<SourceInfo<'_>>;
-    /// Matches a known source and the router name it reported.
-    fn device(&self, source_address: &str, reported_name: &str) -> DeviceLookup<'_>;
+    /// Matches a known source and the names its record reported. Each device is matched on its own
+    /// name field ([`NameField`]).
+    fn device(&self, source_address: &str, names: ReportedNames<'_>) -> DeviceLookup<'_>;
     /// The only device behind this source, if there is exactly one. It lets a line in a format
     /// we cannot read yet still be attributed to its device.
     fn sole_device(&self, _source_address: &str) -> Option<DeviceLookup<'_>> {
@@ -155,6 +202,12 @@ pub struct BodyInput<'a> {
     pub body: &'a str,
     /// Router name reported in the header.
     pub tag: &'a str,
+    /// RFC 5424 MSGID, if any.
+    pub msgid: Option<&'a str>,
+    /// RFC 5424 structured data exactly as written, if any.
+    pub structured_data: Option<&'a str>,
+    /// The device's configured time zone, for times written in the body without an offset.
+    pub timezone: Option<&'a TimeZone>,
     /// Length in bytes of the complete raw record.
     pub raw_len: usize,
 }
@@ -420,6 +473,20 @@ pub fn process_record(
     registry: &ParserRegistry,
     limits: &ParserLimits,
 ) -> ParseOutcome {
+    match process_inner(raw, ingest, directory, registry, limits) {
+        Ok((event, _)) => ParseOutcome::Event(event),
+        Err(quarantined) => quarantined,
+    }
+}
+
+/// [`process_record`], also returning the device an accepted event was matched to.
+fn process_inner<'d>(
+    raw: &[u8],
+    ingest: &IngestContext<'_>,
+    directory: &'d dyn DeviceDirectory,
+    registry: &ParserRegistry,
+    limits: &ParserLimits,
+) -> Result<(Box<CanonicalEvent>, &'d DeviceContext), ParseOutcome> {
     let unresolved = Owner {
         tenant_id: "",
         vendor: Vendor::Unspecified,
@@ -430,22 +497,23 @@ pub fn process_record(
             QuarantineReason::InvalidEnvelope,
             "source address or receive time is missing or invalid",
         );
-        return quarantine(raw, ingest, limits, unresolved, rejection);
+        return Err(quarantine(raw, ingest, limits, unresolved, rejection));
     }
     let Some(source) = directory.source(ingest.source_address) else {
         let rejection = Rejection::new(
             QuarantineReason::UnknownDevice,
             format!("source={}", ingest.source_address),
         );
-        return quarantine(raw, ingest, limits, unresolved, rejection);
+        return Err(quarantine(raw, ingest, limits, unresolved, rejection));
     };
     let known = Owner {
         tenant_id: source.tenant_id,
         vendor: source.vendor,
         device: None,
     };
-    let reject =
-        |owner: Owner<'_>, rejection: Rejection| quarantine(raw, ingest, limits, owner, rejection);
+    let reject = |owner: Owner<'_>, rejection: Rejection| {
+        Err(quarantine(raw, ingest, limits, owner, rejection))
+    };
 
     if raw.is_empty() {
         return reject(
@@ -474,7 +542,13 @@ pub fn process_record(
                 vendor: device.vendor,
                 device: Some(device),
             };
-            quarantine(raw, ingest, limits, owner, Rejection::new(reason, detail))
+            Err(quarantine(
+                raw,
+                ingest,
+                limits,
+                owner,
+                Rejection::new(reason, detail),
+            ))
         };
         match directory.sole_device(ingest.source_address) {
             Some(DeviceLookup::Disabled(device)) => {
@@ -496,7 +570,8 @@ pub fn process_record(
         );
     };
 
-    let device = match directory.device(ingest.source_address, header.tag) {
+    let device = match directory.device(ingest.source_address, ReportedNames::from_header(&header))
+    {
         DeviceLookup::Found(device) => device,
         DeviceLookup::Disabled(device) => {
             let owner = Owner {
@@ -548,6 +623,14 @@ pub fn process_record(
             return reject(owner, Rejection::new(QuarantineReason::NoParser, detail));
         }
     };
+    if header.truncated {
+        // The record ends inside its structured data, so it was cut short on the way.
+        let detail = format!("ends_at_byte={} inside structured data", raw.len());
+        return reject(
+            owner,
+            Rejection::new(QuarantineReason::TruncatedMessage, detail),
+        );
+    }
 
     let time = match resolve_event_time(
         &header.time,
@@ -613,6 +696,9 @@ pub fn process_record(
     let input = BodyInput {
         body,
         tag: header.tag,
+        msgid: header.msgid,
+        structured_data: header.structured_data,
+        timezone: device.timezone.as_ref(),
         raw_len: raw.len(),
     };
     if let Err(rejection) = parser.parse_body(&input, &mut event) {
@@ -640,7 +726,7 @@ pub fn process_record(
             Rejection::new(first.rule.quarantine_reason(), detail),
         );
     }
-    ParseOutcome::Event(Box::new(event))
+    Ok((Box::new(event), device))
 }
 
 /// Processes one raw record and applies the content admission checks (layer L5) to it.
@@ -655,23 +741,10 @@ pub fn process_admitted(
     limits: &ParserLimits,
     admission: &AdmissionLimits,
 ) -> ParseOutcome {
-    let event = match process_record(raw, ingest, directory, registry, limits) {
-        ParseOutcome::Event(event) => event,
-        quarantined @ ParseOutcome::Quarantine(_) => return quarantined,
-    };
-    match directory.device(ingest.source_address, &event.syslog_tag) {
-        DeviceLookup::Found(device) => admission::admit(event, ingest, device, limits, admission),
-        // Only reachable if a directory answers differently for the same question.
-        _ => {
-            let owner = Owner {
-                tenant_id: "",
-                vendor: Vendor::Unspecified,
-                device: None,
-            };
-            let detail = format!("reported_name={}", event.syslog_tag);
-            let rejection = Rejection::new(QuarantineReason::DeviceIdentityMismatch, detail);
-            quarantine(raw, ingest, limits, owner, rejection)
-        }
+    // The admission checks use the device the record was matched to, never a second lookup.
+    match process_inner(raw, ingest, directory, registry, limits) {
+        Ok((event, device)) => admission::admit(event, ingest, device, limits, admission),
+        Err(quarantined) => quarantined,
     }
 }
 

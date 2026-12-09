@@ -64,7 +64,8 @@ message CanonicalEvent {
   reserved "syslog_hostname";
   // Tag / app-name field of the syslog header, exactly as reported (an untrusted claim). For
   // MikroTik this is the operator-assigned router name (e.g. "EXAMPLE-SITEA-R36"), which must
-  // match device inventory `identity.reported_name` (ADR 0010).
+  // match device inventory `identity.reported_name` (ADR 0010). For a BNG it is the APP-NAME
+  // "NAT"; the device is matched on its header hostname instead (ADR 0033).
   string syslog_tag = 27;
 
   // ---- Classification -----------------------------------------------------------------------
@@ -349,6 +350,9 @@ enum SubscriberRefSource {
   SUBSCRIBER_REF_SOURCE_NONE = 1;
   // Taken from a PPPoE dynamic interface name "<pppoe-NAME>".
   SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE = 2;
+  // The USERNAME field of a BNG NAT session record (ADR 0033). Investigators only; not shown to
+  // viewers even masked, until the owner decides.
+  SUBSCRIBER_REF_SOURCE_BNG_USERNAME = 3;
 }
 
 enum ParseStatus {

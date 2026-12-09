@@ -10,6 +10,7 @@ use std::time::Instant;
 use common::canonical::v1::IngestEnvelope;
 use common::envelope::ENVELOPE_VERSION;
 use inventory::{InventoryHandle, PlatformSettings};
+use parser_core::ReportedNames;
 use parser_core::admission::{AdmissionLimits, AdmissionMode};
 use parser_core::envelope::parse_header;
 use pbjson_types::Timestamp;
@@ -99,7 +100,7 @@ pub fn run(
         let source = std::str::from_utf8(&line)
             .ok()
             .and_then(parse_header)
-            .and_then(|h| snapshot.device_by_name(h.tag))
+            .and_then(|h| snapshot.device_by_names(ReportedNames::from_header(&h)))
             .and_then(|d| d.source_addresses.first().cloned())
             .unwrap_or_else(|| UNKNOWN_SOURCE.to_owned());
         let envelope = IngestEnvelope {

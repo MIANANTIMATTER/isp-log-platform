@@ -10,7 +10,7 @@ use inventory::{
 };
 use monitor::checks::monitored_devices;
 use parser_core::admission::AdmissionLimits;
-use parser_core::{DeviceDirectory, DeviceLookup};
+use parser_core::{DeviceDirectory, DeviceLookup, ReportedNames};
 
 const OPERATOR: &str = include_str!("../../../configs/devices.example.yaml");
 const SELFTEST: &str =
@@ -54,7 +54,9 @@ fn the_worker_and_the_monitor_agree_on_the_inventory_and_the_selftest() {
     assert!(!watched.iter().any(|d| d.device_id == SELFTEST_ID));
     // The worker still parses the self-test line: the device is found and enabled.
     assert!(matches!(
-        handle.snapshot().device("198.51.100.254", "ISP-SELFTEST"),
+        handle
+            .snapshot()
+            .device("198.51.100.254", ReportedNames::tag_only("ISP-SELFTEST")),
         DeviceLookup::Found(_)
     ));
     let _ = std::fs::remove_dir_all(&dir);

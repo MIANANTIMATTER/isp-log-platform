@@ -1,0 +1,279 @@
+{
+  "events": [],
+  "quarantined": [
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@0",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_TRUNCATED_MESSAGE",
+      "reason_detail": "ends_at_byte=185 inside structured data",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiA=",
+      "raw_length": "185",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "0"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@186",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_TRUNCATED_MESSAGE",
+      "reason_detail": "time field cut short",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0nMjAyNi0xMS0xOSAwMDox",
+      "raw_length": "321",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "186"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@508",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_UNSUPPORTED_FORMAT",
+      "reason_detail": "app_name is not NAT",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBFWEFNUExFREFFTU9OQVAgNDI0MiBFWEFNUExFTVNHMSAtIGEgZmljdGlvbmFsIGxpbmUgZnJvbSBhbm90aGVyIGFwcGxpY2F0aW9u",
+      "raw_length": "123",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "508"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@632",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "reason": "QUARANTINE_REASON_MISSING_SYSLOG_HEADER",
+      "reason_detail": "no RFC 3164 or RFC 5424 header",
+      "raw_payload": "U0RFTCBmaWN0aW9uYWwgbGluZSB3aXRoIG5vIHN5c2xvZyBoZWFkZXIgdGltZT0nMjAyNi0xMS0xOSAwMDoxNzowMCcu",
+      "raw_length": "69",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "632"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@702",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_UNSUPPORTED_FORMAT",
+      "reason_detail": "field=IATYP address type is not IPv4",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NiIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjIwMDE6ZGI4OjoxMCIgSURBRERSPSIyMDAxOmRiODoxOjoyMCIgSVNQT1JUPSI0MDAwMSIgSURQT1JUPSI0NDMiIFhBVFlQPSJJUHY2IiBYU0FERFI9IjIwMDE6ZGI4OjI6OjMwIiBYREFERFI9IjIwMDE6ZGI4OjE6OjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0nMjAyNi0xMS0xOSAwMDoxNzowMCcu",
+      "raw_length": "330",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "702"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@1033",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_UNSUPPORTED_FORMAT",
+      "reason_detail": "field=PROTO protocol is not TCP, UDP or ICMP",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNDciIFNTVUJJWD0iMCIgSUFUWVA9IklQdjQiIFVTRVJOQU1FPSJ1c2VyLkV4YW1wbGUwMSIgSVNBRERSPSIxMDAuNjQuMTIuMzQiIElEQUREUj0iMTk4LjUxLjEwMC4yMCIgSVNQT1JUPSI0MDAwMSIgSURQT1JUPSI0NDMiIFhBVFlQPSJJUHY0IiBYU0FERFI9IjIwMy4wLjExMy4xMzAiIFhEQUREUj0iMTk4LjUxLjEwMC4yMCIgWFNQT1JUPSIxMDI0IiBYRFBPUlQ9IjQ0MyJdIHRpbWU9JzIwMjYtMTEtMTkgMDA6MTc6MDAnLg==",
+      "raw_length": "328",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "1033"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@1362",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_INVALID_IP_ADDRESS",
+      "reason_detail": "field=ISADDR",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xLjMwMCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0nMjAyNi0xMS0xOSAwMDoxNzowMCcu",
+      "raw_length": "327",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "1362"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@1690",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_INVALID_PORT",
+      "reason_detail": "field=XSPORT",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjcwMDAwIiBYRFBPUlQ9IjQ0MyJdIHRpbWU9JzIwMjYtMTEtMTkgMDA6MTc6MDAnLg==",
+      "raw_length": "328",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "1690"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@2019",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_MALFORMED_SYNTAX",
+      "reason_detail": "missing field=USERNAME",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgSVNBRERSPSIxMDAuNjQuMTIuMzQiIElEQUREUj0iMTk4LjUxLjEwMC4yMCIgSVNQT1JUPSI0MDAwMSIgSURQT1JUPSI0NDMiIFhBVFlQPSJJUHY0IiBYU0FERFI9IjIwMy4wLjExMy4xMzAiIFhEQUREUj0iMTk4LjUxLjEwMC4yMCIgWFNQT1JUPSIxMDI0IiBYRFBPUlQ9IjQ0MyJdIHRpbWU9JzIwMjYtMTEtMTkgMDA6MTc6MDAnLg==",
+      "raw_length": "301",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "2019"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@2321",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_MALFORMED_SYNTAX",
+      "reason_detail": "duplicate field=PROTO",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgUFJPVE89IjYiIFNTVUJJWD0iMCIgSUFUWVA9IklQdjQiIFVTRVJOQU1FPSJ1c2VyLkV4YW1wbGUwMSIgSVNBRERSPSIxMDAuNjQuMTIuMzQiIElEQUREUj0iMTk4LjUxLjEwMC4yMCIgSVNQT1JUPSI0MDAwMSIgSURQT1JUPSI0NDMiIFhBVFlQPSJJUHY0IiBYU0FERFI9IjIwMy4wLjExMy4xMzAiIFhEQUREUj0iMTk4LjUxLjEwMC4yMCIgWFNQT1JUPSIxMDI0IiBYRFBPUlQ9IjQ0MyJdIHRpbWU9JzIwMjYtMTEtMTkgMDA6MTc6MDAnLg==",
+      "raw_length": "337",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "2321"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@2659",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "reason": "QUARANTINE_REASON_DEVICE_IDENTITY_MISMATCH",
+      "reason_detail": "source=192.0.2.23 reported_name=NAT",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy05OSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0nMjAyNi0xMS0xOSAwMDoxNzowMCcu",
+      "raw_length": "327",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "2659"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@2987",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_INVALID_TIMESTAMP",
+      "reason_detail": "field=time differs from the header time by -18000 s",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0nMjAyNi0xMS0xOCAxOToxNzowMCcu",
+      "raw_length": "327",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "2987"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@3315",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_UNSUPPORTED_FORMAT",
+      "reason_detail": "msgid is not SADD or SDEL",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTVVBEIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0nMjAyNi0xMS0xOSAwMDoxNzowMCcu",
+      "raw_length": "327",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "3315"
+      }
+    },
+    {
+      "quarantine_id": "fixture:bng/unparsed.log@3643",
+      "tenant_id": "tenant-example",
+      "schema_version": 1,
+      "receive_time_utc": "2026-11-18T19:20:01Z",
+      "device_id": "dev-bng-01",
+      "source_address": "192.0.2.23",
+      "collector_id": "collector-dev-01",
+      "vendor": "VENDOR_BNG",
+      "parser_id": "bng-nat-session",
+      "parser_version": "0.1.0",
+      "reason": "QUARANTINE_REASON_MALFORMED_SYNTAX",
+      "reason_detail": "no time field",
+      "raw_payload": "PDEzND4xIDIwMjYtMTEtMThUMTk6MTc6MDAuNTAwWiBleGFtcGxlLWJuZy0wMSBOQVQgNDI0MiBTREVMIFtuc2VzcyBUUklHPSJFWE1QIiBQUk9UTz0iNiIgU1NVQklYPSIwIiBJQVRZUD0iSVB2NCIgVVNFUk5BTUU9InVzZXIuRXhhbXBsZTAxIiBJU0FERFI9IjEwMC42NC4xMi4zNCIgSURBRERSPSIxOTguNTEuMTAwLjIwIiBJU1BPUlQ9IjQwMDAxIiBJRFBPUlQ9IjQ0MyIgWEFUWVA9IklQdjQiIFhTQUREUj0iMjAzLjAuMTEzLjEzMCIgWERBRERSPSIxOTguNTEuMTAwLjIwIiBYU1BPUlQ9IjEwMjQiIFhEUE9SVD0iNDQzIl0gdGltZT0yMDI2LTExLTE5IDAwOjE3OjAwLg==",
+      "raw_length": "325",
+      "ingest_ref": {
+        "stream": "fixture:bng/unparsed.log",
+        "position": "3643"
+      }
+    }
+  ]
+}

@@ -50,6 +50,14 @@ pub struct SyslogHeader<'a> {
     pub topics: Option<&'a str>,
     /// Tag or RFC 5424 APP-NAME, as reported.
     pub tag: &'a str,
+    /// RFC 5424 MSGID. `None` for RFC 3164 and for the nil value `-`.
+    pub msgid: Option<&'a str>,
+    /// RFC 5424 structured data exactly as written, brackets included. `None` for RFC 3164 and
+    /// for the nil value `-`.
+    pub structured_data: Option<&'a str>,
+    /// True when the record ends inside its structured data (no closing `]`): it was cut short.
+    /// `structured_data` then holds the unterminated rest and `body` is empty.
+    pub truncated: bool,
     /// Message after the header.
     pub body: &'a str,
 }
@@ -76,7 +84,7 @@ fn token<'a>(c: &mut Cursor<'a>) -> Option<&'a str> {
     (!t.is_empty()).then_some(t)
 }
 
-fn parse_rfc5424(text: &str) -> Option<SyslogHeader<'_>> {
+fn parse_rfc5424<'a>(text: &'a str) -> Option<SyslogHeader<'a>> {
     let mut c = Cursor::new(text);
     let pri = parse_pri(&mut c)?;
     if !c.eat("1 ") {
@@ -90,40 +98,71 @@ fn parse_rfc5424(text: &str) -> Option<SyslogHeader<'_>> {
     c.eat(" ").then_some(())?;
     token(&mut c)?; // PROCID
     c.eat(" ").then_some(())?;
-    token(&mut c)?; // MSGID
+    let msgid = token(&mut c)?;
     c.eat(" ").then_some(())?;
-    skip_structured_data(&mut c)?;
-    c.eat(" ").then_some(())?;
-    let body = c.rest();
-    Some(SyslogHeader {
+    let header = |structured_data: Option<&'a str>, truncated: bool, body: &'a str| SyslogHeader {
         pri: Some(pri),
         time: HeaderTime::Rfc5424 { text: time },
         hostname,
         topics: None,
         tag,
+        msgid: (msgid != "-").then_some(msgid),
+        structured_data,
+        truncated,
         body: body.strip_prefix('\u{feff}').unwrap_or(body),
-    })
+    };
+    let start = c.rest();
+    match read_structured_data(&mut c)? {
+        StructuredData::Nil => {
+            c.eat(" ").then_some(())?;
+            Some(header(None, false, c.rest()))
+        }
+        // RFC 5424 allows a record with structured data and no message.
+        StructuredData::Elements(text) if c.rest().is_empty() => {
+            Some(header(Some(text), false, ""))
+        }
+        StructuredData::Elements(text) => {
+            c.eat(" ").then_some(())?;
+            Some(header(Some(text), false, c.rest()))
+        }
+        StructuredData::Unterminated => Some(header(Some(start), true, "")),
+    }
 }
 
-fn skip_structured_data(c: &mut Cursor<'_>) -> Option<()> {
+enum StructuredData<'a> {
+    /// `-`.
+    Nil,
+    /// One or more complete `[...]` elements, exactly as written.
+    Elements(&'a str),
+    /// An element opened with `[` and never closed before the end of the record.
+    Unterminated,
+}
+
+fn read_structured_data<'a>(c: &mut Cursor<'a>) -> Option<StructuredData<'a>> {
     if c.eat("-") {
-        return Some(());
+        return Some(StructuredData::Nil);
     }
+    let start = c.rest();
     let mut elements = 0;
     while c.rest().starts_with('[') {
         let bytes = c.rest().as_bytes();
         let mut i = 1;
         loop {
-            match bytes.get(i)? {
-                b'\\' => i += 2,
-                b']' => break,
-                _ => i += 1,
+            match bytes.get(i) {
+                None => return Some(StructuredData::Unterminated),
+                Some(b'\\') => i += 2,
+                Some(b']') => break,
+                Some(_) => i += 1,
             }
         }
         c.advance(i + 1).then_some(())?;
         elements += 1;
     }
-    (elements > 0).then_some(())
+    if elements == 0 {
+        return None;
+    }
+    let text = start.get(..start.len() - c.rest().len())?;
+    Some(StructuredData::Elements(text))
 }
 
 fn month_number(name: &str) -> Option<u32> {
@@ -211,6 +250,9 @@ fn parse_rfc3164(text: &str) -> Option<SyslogHeader<'_>> {
         hostname,
         topics,
         tag,
+        msgid: None,
+        structured_data: None,
+        truncated: false,
         body,
     })
 }

@@ -11,7 +11,7 @@ use inventory::{
     SELFTEST_FILE, SELFTEST_ID, load_inventory,
 };
 use parser_core::admission::AdmissionLimits;
-use parser_core::{DeviceDirectory, DeviceLookup};
+use parser_core::{DeviceDirectory, DeviceLookup, ReportedNames};
 
 const OPERATOR: &str = include_str!("../../../configs/devices.example.yaml");
 const SELFTEST: &str =
@@ -214,7 +214,7 @@ fn the_selftest_device_is_kept_out_of_counts_allowlists_and_reports() {
     let snapshot = handle.snapshot();
     // The worker still finds it, enabled, so its line is parsed.
     assert!(matches!(
-        snapshot.device(ADDRESS, "ISP-SELFTEST"),
+        snapshot.device(ADDRESS, ReportedNames::tag_only("ISP-SELFTEST")),
         DeviceLookup::Found(_)
     ));
     let metrics = DeviceMetrics::new(snapshot.clone());

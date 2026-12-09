@@ -66,7 +66,7 @@ requirements of network and NAT fields depend on the event model (section 2.1).
 | `model` | string | no | yes | from inventory | `CCR2116-12G-4S+` |
 | `source_address` | string | yes | no | canonical IP of the sending device (transport peer, or as recorded by the log archive) | `192.0.2.12` |
 | `collector_id` | string | yes | no | from platform config | `collector-dev-01` |
-| `syslog_tag` | string | no | yes | header tag / RFC 5424 APP-NAME **as reported**: the operator-assigned router name; must match inventory `reported_name` | `EXAMPLE-BRAS-R6` |
+| `syslog_tag` | string | no | yes | header tag / RFC 5424 APP-NAME **as reported**: the operator-assigned router name; must match inventory `reported_name` (a BNG writes `NAT` here and is matched on its header hostname, ADR 0033) | `EXAMPLE-BRAS-R6` |
 
 Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-assigned label that is not needed (D-11). It stays in `raw_message`.
 
@@ -120,7 +120,7 @@ Field 26 (`syslog_hostname`) is reserved: the header hostname is an operator-ass
 
 | Field | Type | Req | Absent allowed | Validation | Example |
 |---|---|---|---|---|---|
-| `subscriber_ref` | string | no | yes | PPPoE name from `<pppoe-NAME>`: NAME trimmed, **case preserved**; set **iff** source is `PPPOE_INTERFACE` | `xanoxy.141` |
+| `subscriber_ref` | string | no | yes | PPPoE name from `<pppoe-NAME>`: NAME trimmed, **case preserved**; or a BNG session's `USERNAME` (ADR 0033: investigators only, not shown to viewers even masked). Set **iff** source is `PPPOE_INTERFACE` or `BNG_USERNAME` | `xanoxy.141` |
 | `subscriber_ref_source` | enum | yes | no | `NONE` when there is no subscriber hint (the interface is then the only hint) | `SUBSCRIBER_REF_SOURCE_PPPOE_INTERFACE` |
 
 ### Traffic

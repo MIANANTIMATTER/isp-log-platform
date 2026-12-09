@@ -420,6 +420,12 @@ fn session_rules() {
     for (mutate, want) in cases {
         assert_rejected(session, *mutate, *want);
     }
+
+    // A BNG session record names its subscriber by the USERNAME field (ADR 0033).
+    let mut bng = session();
+    bng.subscriber_ref = "user.Example01".into();
+    bng.subscriber_ref_source = SubscriberRefSource::BngUsername as i32;
+    assert_valid(&bng);
 }
 
 #[test]
@@ -479,6 +485,13 @@ fn subscriber_traffic_provenance_and_quality_rules() {
         ),
         (
             |e| e.subscriber_ref_source = SubscriberRefSource::None as i32,
+            ("subscriber_ref", Rule::Inconsistent),
+        ),
+        (
+            |e| {
+                e.subscriber_ref_source = SubscriberRefSource::BngUsername as i32;
+                e.subscriber_ref.clear();
+            },
             ("subscriber_ref", Rule::Inconsistent),
         ),
         (

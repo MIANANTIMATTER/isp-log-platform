@@ -417,8 +417,10 @@ fn every_fixture_line_is_accounted_for() {
         "2026-11-18T19:20:01Z",
     ]);
     assert!(o.status.success(), "{o:?}");
+    // 37 MikroTik and malformed files with 58 lines; 2 BNG files with 24 lines (ADR 0033). Measure
+    // mode reads every line as MikroTik, so the BNG lines are quarantined there, never dropped.
     assert!(
-        stdout(&o).contains("files=37 lines_read=58"),
+        stdout(&o).contains("files=39 lines_read=82"),
         "{}",
         stdout(&o)
     );

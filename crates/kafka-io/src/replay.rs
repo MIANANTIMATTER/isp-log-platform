@@ -16,6 +16,7 @@ use isp_parse::input::{
 };
 use isp_parse::inventory::ARCHIVE_SOURCE;
 use jiff::tz::TimeZone;
+use parser_core::ReportedNames;
 use parser_core::admission::AdmissionLimits;
 use parser_core::envelope::parse_header;
 use pbjson_types::Timestamp;
@@ -156,7 +157,7 @@ pub fn replay(
         let device = std::str::from_utf8(line)
             .ok()
             .and_then(parse_header)
-            .and_then(|h| snapshot.device_by_name(h.tag))
+            .and_then(|h| snapshot.device_by_names(ReportedNames::from_header(&h)))
             .filter(|d| d.context.tenant_id == tenant);
         let (device_id, tenant_id, source, buckets) =
             device.map_or(("", "", ARCHIVE_SOURCE, 1), |d| {

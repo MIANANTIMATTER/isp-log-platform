@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use common::canonical::v1::Vendor;
-use parser_core::{DeviceDirectory, DeviceLookup, SourceInfo};
+use parser_core::{DeviceDirectory, DeviceLookup, NameField, ReportedNames, SourceInfo};
 
 use crate::load::{Device, Inventory};
 
@@ -17,7 +17,7 @@ struct SourceEntry {
 pub struct Snapshot {
     inventory: Inventory,
     sources: HashMap<String, SourceEntry>,
-    names: HashMap<String, usize>,
+    names: HashMap<(NameField, String), usize>,
 }
 
 impl Snapshot {
@@ -25,7 +25,7 @@ impl Snapshot {
     #[must_use]
     pub fn new(inventory: Inventory) -> Self {
         let mut sources: HashMap<String, SourceEntry> = HashMap::new();
-        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut names: HashMap<(NameField, String), usize> = HashMap::new();
         for (index, device) in inventory.devices.iter().enumerate() {
             for address in &device.source_addresses {
                 let entry = sources
@@ -41,13 +41,14 @@ impl Snapshot {
                 entry.devices.push(index);
             }
             if let Some(name) = &device.reported_name {
+                let key = (device.reported_name_field, name.clone());
                 // An enabled device always wins the name over a disabled one.
                 let replace = names
-                    .get(name)
+                    .get(&key)
                     .and_then(|i| inventory.devices.get(*i))
                     .is_none_or(|d| !d.enabled && device.enabled);
                 if replace {
-                    names.insert(name.clone(), index);
+                    names.insert(key, index);
                 }
             }
         }
@@ -73,12 +74,29 @@ impl Snapshot {
         }
     }
 
-    /// The device that reports this router name, if any.
+    /// The device that reports this router name in its tag, if any.
     #[must_use]
     pub fn device_by_name(&self, name: &str) -> Option<&Device> {
-        self.names
-            .get(name)
-            .and_then(|index| self.inventory.devices.get(*index))
+        self.device_by_names(ReportedNames::tag_only(name))
+    }
+
+    /// The device named by a record's header, each device on its own name field (ADR 0033). A
+    /// record whose tag and hostname name two different devices matches neither.
+    #[must_use]
+    pub fn device_by_names(&self, names: ReportedNames<'_>) -> Option<&Device> {
+        let find = |field| {
+            let name = names.get(field);
+            (!name.is_empty())
+                .then(|| self.names.get(&(field, name.to_owned())))
+                .flatten()
+                .copied()
+        };
+        let index = match (find(NameField::Tag), find(NameField::Hostname)) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(index), _) | (None, Some(index)) => index,
+            (None, None) => return None,
+        };
+        self.inventory.devices.get(index)
     }
 
     fn lookup(device: &Device) -> DeviceLookup<'_> {
@@ -98,7 +116,7 @@ impl DeviceDirectory for Snapshot {
         })
     }
 
-    fn device(&self, source_address: &str, reported_name: &str) -> DeviceLookup<'_> {
+    fn device(&self, source_address: &str, names: ReportedNames<'_>) -> DeviceLookup<'_> {
         let Some(entry) = self.sources.get(source_address) else {
             return DeviceLookup::Unknown;
         };
@@ -108,7 +126,11 @@ impl DeviceDirectory for Snapshot {
                 .iter()
                 .filter_map(|index| self.inventory.devices.get(*index))
         };
-        let named = || behind().filter(|d| d.reported_name.as_deref() == Some(reported_name));
+        // Each device is matched on its own field: the tag for MikroTik, the hostname for BNG.
+        let named = || {
+            behind()
+                .filter(|d| d.reported_name.as_deref() == Some(names.get(d.reported_name_field)))
+        };
         if let Some(device) = named().find(|d| d.enabled).or_else(|| named().next()) {
             return Self::lookup(device);
         }
@@ -168,8 +190,8 @@ impl DeviceDirectory for ArchiveDirectory<'_> {
         })
     }
 
-    fn device(&self, _source_address: &str, reported_name: &str) -> DeviceLookup<'_> {
-        match self.snapshot.device_by_name(reported_name) {
+    fn device(&self, _source_address: &str, names: ReportedNames<'_>) -> DeviceLookup<'_> {
+        match self.snapshot.device_by_names(names) {
             Some(device) if device.context.tenant_id == self.tenant_id => Snapshot::lookup(device),
             _ => DeviceLookup::Unknown,
         }

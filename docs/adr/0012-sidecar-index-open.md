@@ -1,8 +1,8 @@
 # ADR 0012: Lookup index: the Parquet page index with small pages, no sidecar file
 
-- **Status:** Proposed (open decision D-10). **The decision below is proposed to the owner (9 Dec 2026, part 2.2a3)
-  and is not accepted yet.**
-- **Date:** 2026-11-20; decision proposed 2026-12-09
+- **Status:** **Accepted** by the owner on 9 Dec 2026 (D-10), **to be reconfirmed on the pilot**: BNG NAT data and
+  real disks may change it.
+- **Date:** 2026-11-20; decision proposed and accepted 2026-12-09 (part 2.2a3)
 - **Evidence:** `docs/measurements/2026-12-09-lookup-index-report.md`. It summarizes
   `2026-12-07-lookup-dataset.md`, `2026-12-09-lookup-statistics.md` and `2026-12-09-lookup-bloom-pages.md`.
   Fictional data, measured on the development laptop.
@@ -39,7 +39,7 @@ segment writer. Each copy had the same rows and row groups, and every answer was
   distinct. It would be about as long as the four sort columns it indexes. Its size, 14 to 20% of the data, is
   inferred. It was not built (owner, 9 Dec 2026: only if the simpler options fail the measured need).
 
-## Decision (proposed)
+## Decision (accepted 9 Dec 2026; reconfirmed on the pilot)
 
 1. **No sidecar index file and no bloom filters.** `index-<writer>-<sequence>.idx` is not written.
 2. **A lookup uses what every segment already holds:**
@@ -59,7 +59,7 @@ segment writer. Each copy had the same rows and row groups, and every answer was
      never the library's one range over all columns (7.3 MB per file, of which 0.5 MB is needed);
    - footers and page indexes go in a cache bounded in bytes;
    - nearby page reads are merged into one request.
-5. **The page index is checked like an index (owner decision needed, see below).**
+5. **The page index is checked like an index (owner, 9 Dec 2026: yes).**
    - **The gap:** a damaged min/max in the page index could prune a page that holds a match: a missing row, not a
      slower answer. Parquet has no checksum over the page index. The 2.1b checks cover the footer, not the page
      index's contents.
@@ -67,7 +67,7 @@ segment writer. Each copy had the same rows and row groups, and every answer was
      Hashing is measured at 683 MB/s on one core, warm, so that is about 0.8 s. When cold, it also reads 530 MB
      from disk, against 0.43 MB for the lookup. The time and bytes per lookup are inferred from those
      measurements.
-   - **Proposed:**
+   - **Decided:**
      - **At publication:** the SHA-256 of the file's page-index region is recorded in the manifest and the
        catalog.
      - **Search:** it checks the region when it first loads a file's page index into its cache. The region is
@@ -97,18 +97,19 @@ The spec's 2.2b items, mapped to this decision:
 - **Metrics:** per search, the files, row groups, pages, rows decoded, bytes and read requests; fallbacks by reason;
   page-index checksum failures; cache size and hits.
 
-## Owner decisions needed
+## Owner decisions (9 Dec 2026)
 
-1. **Accept this decision:** no sidecar, no bloom filters, smaller pages and delta-encoded `public_port`.
-2. **Page-index integrity (step 5):** a checksum of the page-index region in the catalog, checked when the page
-   index is loaded. The alternative is relying on the periodic whole-file SHA-256 scrub alone, which leaves a
-   window between scrubs in which a damaged page index could hide a row.
-3. **The search SLA (D-06),** to measure on the pilot. Proposed:
+1. **Accepted as proposed:** no sidecar, no bloom filters, 1,024-row pages and delta-encoded `public_port`, read
+   through the page index. **To be reconfirmed on the pilot:** BNG NAT data and real disks may change it.
+2. **Page-index integrity: yes.** The catalog stores a checksum of each file's page-index region, and search
+   checks it when it loads that page index (step 5). The periodic whole-file SHA-256 scrub stays as well.
+3. **The search SLA is a pilot target, not a promise to clients (D-06):**
    - an exact or port-block lookup at the default ± 60 s, cold cache, while ingesting at the pilot's peak: p95 ≤
      2 s and p99 ≤ 5 s;
    - at the hard maximum of ± 3,600 s: p95 ≤ 30 s (the default query timeout).
+   - **Concurrency stays open.** The design assumes 5 concurrent searches.
    - For context, the laptop measured p95 27 ms warm and 312 ms with only the dataset dropped from the VM's
-     cache (± 60 s, the proposed settings).
+     cache (± 60 s, these settings).
 
 ## What would reopen this decision
 

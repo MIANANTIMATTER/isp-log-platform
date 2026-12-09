@@ -957,6 +957,7 @@ dependencies = [
  "jiff",
  "kafka-io",
  "mimalloc",
+ "parser-bng",
  "parser-core",
  "parser-mikrotik",
  "pbjson-types",
@@ -990,6 +991,7 @@ dependencies = [
  "common",
  "inventory",
  "jiff",
+ "parser-bng",
  "parser-core",
  "parser-mikrotik",
  "pbjson-types",
@@ -1526,6 +1528,20 @@ dependencies = [
  "seq-macro",
  "twox-hash",
  "zstd",
+]
+
+[[package]]
+name = "parser-bng"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "inventory",
+ "jiff",
+ "parser-core",
+ "pbjson-types",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
 ]
 
 [[package]]

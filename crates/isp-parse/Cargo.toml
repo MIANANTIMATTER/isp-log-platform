@@ -20,6 +20,7 @@ inventory.workspace = true
 common.workspace = true
 jiff.workspace = true
 parser-core.workspace = true
+parser-bng.workspace = true
 parser-mikrotik.workspace = true
 pbjson-types.workspace = true
 serde.workspace = true

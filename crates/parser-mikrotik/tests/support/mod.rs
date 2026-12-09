@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use common::canonical::v1::Vendor;
 use jiff::tz::TimeZone;
-use parser_core::{DeviceContext, DeviceDirectory, DeviceLookup, ParserRegistry, SourceInfo};
+use parser_core::{
+    DeviceContext, DeviceDirectory, DeviceLookup, ParserRegistry, ReportedNames, SourceInfo,
+};
 use parser_mikrotik::MikrotikParser;
 use pbjson_types::Timestamp;
 use serde::Deserialize;
@@ -83,7 +85,7 @@ impl DeviceDirectory for Directory {
         })
     }
 
-    fn device(&self, source_address: &str, reported_name: &str) -> DeviceLookup<'_> {
+    fn device(&self, source_address: &str, names: ReportedNames<'_>) -> DeviceLookup<'_> {
         let at_source: Vec<&Entry> = self
             .entries
             .iter()
@@ -96,7 +98,7 @@ impl DeviceDirectory for Directory {
         }
         at_source
             .iter()
-            .find(|e| e.enabled && e.reported_name.as_deref() == Some(reported_name))
+            .find(|e| e.enabled && e.reported_name.as_deref() == Some(names.tag))
             .map_or(DeviceLookup::Mismatch, |e| DeviceLookup::Found(&e.context))
     }
 }

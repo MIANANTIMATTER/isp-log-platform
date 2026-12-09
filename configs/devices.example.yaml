@@ -392,23 +392,28 @@ devices:
     enabled: true
     config_version: 1
 
-  # Placeholders for the mixed-vendor topology. Disabled until real anonymized samples exist and a
-  # parser adapter is written (spec 15, Phase 3). Do NOT invent BNG/Cisco/Huawei log syntax.
+  # BNG NAT sessions (ADR 0033). The line format comes from one real sample, read for counts only;
+  # everything here is fictional. A BNG writes the APP-NAME "NAT" on every device, so it is
+  # identified by its header hostname (reported_name_field: hostname); its source address is still
+  # checked first. The zone reads the session times written without an offset in each line.
   - device_id: dev-bng-01
     tenant_id: tenant-example
-    hostname: EXAMPLE-BNG-01
-    display_name: BNG (placeholder, platform to be confirmed)
+    hostname: example-bng-01
+    display_name: BNG 01 (example)
     vendor: bng
-    model: null
+    model: null                     # platform to be confirmed (D-01)
     firmware: null
-    parser: null
+    parser:
+      parser_id: bng-nat-session
+      parser_version: "0.1.0"
     identity:
       source_addresses: [192.0.2.23]
       tls_identity: null
-      reported_name: null
+      reported_name: example-bng-01
+      reported_name_field: hostname
     admission:
-      nat_pools: []
-      subscriber_ranges: []
+      nat_pools: [203.0.113.128/28]
+      subscriber_ranges: [100.64.0.0/10]
       clock_skew_tolerance_seconds: 300
       expected_eps_max: null
       shared_nat_pool_group: null
@@ -416,9 +421,9 @@ devices:
       protocol: udp                 # pending D-03
       port: 514
     timestamp_policy:
-      format: unknown
-      timezone: null
-      on_missing_timezone: quarantine
+      format: rfc5424
+      timezone: Asia/Karachi        # D-05 default; the BNG's own zone is to be confirmed
+      on_missing_timezone: use_device_timezone
       year_source: receive_time
     monitoring:
       silence_alert_minutes: null
@@ -427,9 +432,11 @@ devices:
       expected_min_eps: null
       muted_until: null
     expected_subscribers: 400
-    enabled: false
+    enabled: true
     config_version: 1
 
+  # Placeholders for the mixed-vendor topology. Disabled until real anonymized samples exist and a
+  # parser adapter is written (spec 15, Phase 3). Do NOT invent Cisco/Huawei log syntax.
   - device_id: dev-cisco-01
     tenant_id: tenant-example
     hostname: EXAMPLE-CISCO-01

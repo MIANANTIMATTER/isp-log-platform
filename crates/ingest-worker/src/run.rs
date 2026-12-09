@@ -23,6 +23,7 @@ use kafka_io::consumer::read_ranges;
 use kafka_io::metadata::topic_ids;
 use kafka_io::metrics_http::{Endpoints, Status, sum_lag};
 use kafka_io::{metrics_http, stream_id};
+use parser_bng::BngParser;
 use parser_core::ParserRegistry;
 use parser_mikrotik::MikrotikParser;
 use prost::Message as _;
@@ -162,9 +163,14 @@ type TxProducer = ThreadedProducer<DefaultProducerContext>;
 /// Fails if a parser is registered twice.
 pub fn registry() -> Result<ParserRegistry, WorkerError> {
     let mut registry = ParserRegistry::new();
-    registry
-        .register(Box::new(MikrotikParser))
-        .map_err(|e| WorkerError::Config(e.to_string()))?;
+    for parser in [
+        Box::new(MikrotikParser) as Box<dyn parser_core::Parser>,
+        Box::new(BngParser),
+    ] {
+        registry
+            .register(parser)
+            .map_err(|e| WorkerError::Config(e.to_string()))?;
+    }
     Ok(registry)
 }
 

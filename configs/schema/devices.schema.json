@@ -82,7 +82,11 @@
               "items": { "anyOf": [{ "$ref": "#/definitions/ipv4" }, { "$ref": "#/definitions/ipv6" }] }
             },
             "tls_identity": { "type": ["string", "null"], "maxLength": 256 },
-            "reported_name": { "$ref": "#/definitions/nullable_hostname" }
+            "reported_name": { "$ref": "#/definitions/nullable_hostname" },
+            "reported_name_field": {
+              "description": "Which header field carries reported_name: the tag or APP-NAME (default; MikroTik, D-11) or the header hostname (BNG, ADR 0033). Devices sharing a source use the same field.",
+              "enum": ["tag", "hostname"]
+            }
           }
         },
         "admission": {

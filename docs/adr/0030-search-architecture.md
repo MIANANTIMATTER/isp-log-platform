@@ -5,7 +5,7 @@
 - **Decided by:** not yet. Settled by the owner already: one Rocky Linux 9 server, `isp-search` in Rust is the only
   reader of Parquet, `isp-api` in Go is the only thing the browser reaches, read-only access, search never starves
   ingestion (`docs/spec/PHASE2_PROMPT.md`)
-- **Related:** ADR 0006 (catalog), ADR 0012 (lookup index; decision proposed in 2.2a3, not accepted), ADR 0016 (sessions and port
+- **Related:** ADR 0006 (catalog), ADR 0012 (lookup index; accepted 9 Dec 2026, to be reconfirmed on the pilot), ADR 0016 (sessions and port
   blocks), ADR 0018 (admission flag), ADR 0025 (resource priority), ADR 0028 (self-test tenant)
 - **Changes (when built):** a new crate `search-core` (2.1), a new service `isp-search` (2.3), a migration for a
   search-only database role (2.4a), systemd unit and RPM (2.3b, 2.10a)

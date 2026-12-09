@@ -19,6 +19,7 @@ use std::time::{Instant, SystemTime};
 
 use ::inventory::DeviceMetrics;
 use jiff::tz::TimeZone;
+use parser_bng::BngParser;
 use parser_core::admission::{AdmissionLimits, AdmissionMode};
 use parser_core::{
     IngestContext, ParseOutcome, ParserLimits, ParserRegistry, process_admitted, process_oversized,
@@ -250,9 +251,14 @@ impl Pipeline<'_> {
 pub fn run(args: &Args) -> Result<Report, CliError> {
     let directory = directory(args)?;
     let mut registry = ParserRegistry::new();
-    registry
-        .register(Box::new(MikrotikParser))
-        .map_err(|e| CliError::Config(e.to_string()))?;
+    for parser in [
+        Box::new(MikrotikParser) as Box<dyn parser_core::Parser>,
+        Box::new(BngParser),
+    ] {
+        registry
+            .register(parser)
+            .map_err(|e| CliError::Config(e.to_string()))?;
+    }
     let zone = TimeZone::get(&args.archive_timezone)
         .map_err(|_| CliError::Usage("unknown archive timezone".to_owned()))?;
     let files = collect_files(&args.inputs)?;

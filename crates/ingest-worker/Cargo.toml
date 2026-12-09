@@ -26,6 +26,7 @@ jiff.workspace = true
 kafka-io.workspace = true
 mimalloc = { workspace = true, optional = true }
 parser-core.workspace = true
+parser-bng.workspace = true
 parser-mikrotik.workspace = true
 pbjson-types.workspace = true
 prost.workspace = true

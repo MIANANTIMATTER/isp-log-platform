@@ -795,11 +795,11 @@ fn writer_registers_every_segment_after_publication() {
     );
     assert_eq!(
         db.count("SELECT sum(row_count)::bigint FROM isp_catalog.segments"),
-        41
+        51 // 41 MikroTik and malformed events, 10 BNG session events (ADR 0033)
     );
     assert_eq!(
         db.count("SELECT sum(row_count)::bigint FROM isp_catalog.segment_input_ranges"),
-        41
+        51
     );
     let mut admin = db.admin();
     for path in manifests {

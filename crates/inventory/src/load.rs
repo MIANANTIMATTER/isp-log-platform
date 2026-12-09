@@ -6,8 +6,8 @@ use std::path::Path;
 
 use common::canonical::v1::Vendor;
 use jiff::tz::TimeZone;
-use parser_core::DeviceContext;
 use parser_core::admission::{AdmissionPolicy, IpNetwork};
+use parser_core::{DeviceContext, NameField};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -90,6 +90,8 @@ struct IdentityDoc {
     source_addresses: Vec<String>,
     tls_identity: Option<String>,
     reported_name: Option<String>,
+    #[serde(default)]
+    reported_name_field: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,8 +166,11 @@ pub struct Device {
     pub source_addresses: Vec<String>,
     /// Certificate identity, if TLS is used.
     pub tls_identity: Option<String>,
-    /// Router name in the log tag. `None` only for a device with no parser yet.
+    /// Router name in the log tag, or the header hostname (see `reported_name_field`). `None` only
+    /// for a device with no parser yet.
     pub reported_name: Option<String>,
+    /// Which header field carries `reported_name` (ADR 0033). `Tag` unless configured.
+    pub reported_name_field: NameField,
     /// Alert threshold only. Traffic is never dropped because of rate.
     pub expected_eps_max: Option<u64>,
     /// Group that may share NAT pools.
@@ -351,6 +356,15 @@ fn build_device(
             )));
         }
     }
+    let reported_name_field = match doc.identity.reported_name_field.as_deref() {
+        None | Some("tag") => NameField::Tag,
+        Some("hostname") => NameField::Hostname,
+        Some(other) => {
+            return Err(invalid(format!(
+                "{id}: unknown reported_name_field {other}"
+            )));
+        }
+    };
     let (parser_id, parser_version) = doc.parser.map_or((String::new(), String::new()), |p| {
         (p.parser_id, p.parser_version)
     });
@@ -376,6 +390,7 @@ fn build_device(
         source_addresses: doc.identity.source_addresses,
         tls_identity: doc.identity.tls_identity,
         reported_name: doc.identity.reported_name,
+        reported_name_field,
         expected_eps_max: doc.admission.expected_eps_max,
         shared_nat_pool_group: doc.admission.shared_nat_pool_group,
         transport_protocol: doc.transport.protocol,
@@ -418,6 +433,16 @@ fn cross_check(inventory: &Inventory) -> Result<(), InventoryError> {
             )));
         }
         if devices.len() > 1 {
+            // One field per source, so a record's names can only match one way (ADR 0033).
+            if let Some(d) = devices
+                .iter()
+                .find(|d| d.reported_name_field != devices[0].reported_name_field)
+            {
+                return Err(invalid(format!(
+                    "{}: shares source {address} with {} but uses another reported_name_field",
+                    d.context.device_id, devices[0].context.device_id
+                )));
+            }
             if let Some(d) = devices.iter().find(|d| d.reported_name.is_none()) {
                 return Err(invalid(format!(
                     "{}: shares source {address}, so it needs a reported_name",

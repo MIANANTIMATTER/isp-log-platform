@@ -57,6 +57,11 @@ REQUIRED_CASES = {
     "device-identity-mismatch",
     # vendors
     "cisco", "huawei",
+    # BNG NAT sessions (ADR 0033)
+    "bng-sadd", "bng-sdel", "bng-pair", "bng-sdel-before-sadd", "bng-sdel-without-sadd",
+    "bng-sadd-without-sdel", "bng-icmp", "bng-port-reuse", "bng-cgnat-inside", "bng-username-chars",
+    "bng-timezone", "bng-identity-hostname", "bng-truncated", "bng-garbled", "bng-ipv6-flagged",
+    "bng-time-cross-check",
 }
 
 # Ranges that may appear in committed files.
