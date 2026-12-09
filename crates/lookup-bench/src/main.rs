@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use lookup_bench::lookup::{self, LookupOptions};
 use lookup_bench::{Shape, generate};
 
 const USAGE: &str = "isp-lookup-bench: DEVELOPMENT ONLY, the fictional dataset for the lookup-index benchmark
@@ -19,8 +20,24 @@ USAGE:
   DIR must be outside the repository; DIR/data must not hold files yet. Writes DIR/devices.yaml, DIR/data/,
   DIR/probes.jsonl and DIR/report.json, and prints the report.
 
+  isp-lookup-bench lookup --data DIR [--queries 300] [--full-scans 10] [--tolerance 60] [--block 1024]
+      [--lookup-seed 7]
+
+  Runs exact, port-block and random lookups on the dataset in DIR with row-group statistics and the page
+  index, checks every answer against a full scan, writes DIR/lookup-report.json and prints it. Fails if any
+  answer differs from the full scan.
+
 EXIT CODES:
   0 ok   1 failed   2 usage";
+
+const LOOKUP_OPTIONS: [&str; 6] = [
+    "data",
+    "queries",
+    "full-scans",
+    "tolerance",
+    "block",
+    "lookup-seed",
+];
 
 const OPTIONS: [&str; 15] = [
     "out",
@@ -40,13 +57,13 @@ const OPTIONS: [&str; 15] = [
     "help",
 ];
 
-fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
+fn options(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, String>, String> {
     let mut map = BTreeMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let name = flag
             .strip_prefix("--")
-            .filter(|n| OPTIONS.contains(n))
+            .filter(|n| allowed.contains(n))
             .ok_or_else(|| format!("unknown option {flag}"))?;
         let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
         if map.insert(name.to_owned(), value.clone()).is_some() {
@@ -115,9 +132,10 @@ fn run(args: &[String]) -> Result<String, (u8, String)> {
     let usage = |m: String| (2, m);
     match args.first().map(String::as_str) {
         Some("generate") => {}
-        _ => return Err(usage("expected generate".to_owned())),
+        Some("lookup") => return run_lookup(args.get(1..).unwrap_or_default()),
+        _ => return Err(usage("expected generate or lookup".to_owned())),
     }
-    let map = options(args.get(1..).unwrap_or_default()).map_err(usage)?;
+    let map = options(args.get(1..).unwrap_or_default(), &OPTIONS).map_err(usage)?;
     let out = PathBuf::from(
         map.get("out")
             .ok_or_else(|| usage("--out is required".to_owned()))?,
@@ -130,6 +148,37 @@ fn run(args: &[String]) -> Result<String, (u8, String)> {
     shape.validate().map_err(usage)?;
     let probes = value(&map, "probes", 1_000u64).map_err(usage)?;
     let report = generate(&shape, &out, probes).map_err(|e| (1, e))?;
+    serde_json::to_string_pretty(&report).map_err(|e| (1, e.to_string()))
+}
+
+fn run_lookup(args: &[String]) -> Result<String, (u8, String)> {
+    let usage = |m: String| (2, m);
+    let map = options(args, &LOOKUP_OPTIONS).map_err(usage)?;
+    let data = PathBuf::from(
+        map.get("data")
+            .ok_or_else(|| usage("--data is required".to_owned()))?,
+    );
+    if !data.is_absolute() {
+        return Err(usage("--data must be an absolute path".to_owned()));
+    }
+    outside_repository(&data).map_err(usage)?;
+    let d = LookupOptions::default();
+    let options = LookupOptions {
+        queries: value(&map, "queries", d.queries).map_err(usage)?,
+        full_scans: value(&map, "full-scans", d.full_scans).map_err(usage)?,
+        tolerance_seconds: value(&map, "tolerance", d.tolerance_seconds).map_err(usage)?,
+        block: value(&map, "block", d.block).map_err(usage)?,
+        seed: value(&map, "lookup-seed", d.seed).map_err(usage)?,
+    };
+    if options.queries == 0 || !(0..=3_600).contains(&options.tolerance_seconds) {
+        return Err(usage(
+            "--queries must be at least 1 and --tolerance 0 to 3600".to_owned(),
+        ));
+    }
+    if !(1..=65_536).contains(&options.block) {
+        return Err(usage("--block must be 1 to 65536".to_owned()));
+    }
+    let report = lookup::run(&data, &options).map_err(|e| (1, e))?;
     serde_json::to_string_pretty(&report).map_err(|e| (1, e.to_string()))
 }
 

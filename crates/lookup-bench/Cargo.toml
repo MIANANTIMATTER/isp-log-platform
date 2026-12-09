@@ -18,11 +18,14 @@ name = "isp-lookup-bench"
 path = "src/main.rs"
 
 [dependencies]
+arrow-array.workspace = true
+bytes.workspace = true
 common.workspace = true
 isp-parse.workspace = true
 jiff.workspace = true
 parser-core.workspace = true
 parser-mikrotik.workspace = true
+parquet.workspace = true
 pbjson-types.workspace = true
 segment-writer.workspace = true
 serde.workspace = true

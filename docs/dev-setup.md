@@ -349,6 +349,8 @@ toolchain in `rust-toolchain.toml`. A crash is saved under `fuzz/artifacts/` (gi
 ```bash
 make bench-data                                   # one 5-minute window at 2 GB/min, into ~/isp-bench/lookup
 make bench-data BENCH_DIR=$HOME/isp-bench/small BENCH_ARGS="--lines-per-second 20000 --seconds 600"
+make bench-lookup                                 # lookups on that data (part 2.2a2a), about 4 minutes
+make bench-lookup LOOKUP_ARGS="--queries 50 --tolerance 300"
 ```
 
 `isp-lookup-bench generate` (`crates/lookup-bench`, development only) writes fictional MikroTik NAT lines in a
@@ -359,6 +361,9 @@ settings.
 - **Location:** it refuses an output inside the repository and never writes over a dataset. It reads no real data,
   and all its addresses are documentation or benchmark addresses.
 - **Shape:** each parameter and why it was chosen is in `docs/measurements/2026-12-07-lookup-dataset.md`.
+- **Lookups:** `isp-lookup-bench lookup` runs exact, port-block and random lookups with row-group statistics and
+  the page index, checks every answer against one full scan, and writes `lookup-report.json` next to the data. It
+  fails if any answer differs. Results: `docs/measurements/2026-12-09-lookup-statistics.md`.
 
 ## Docker (dev Kafka and PostgreSQL, ADR 0015)
 

@@ -1,47 +1,36 @@
-# Handoff: Phase 2, part 2.2a1 (the lookup benchmark's dataset); next 2.2a2
+# Handoff: Phase 2, part 2.2a2a (lookups with Parquet statistics and the page index); next 2.2a2b
 
-## Exact state (8 Dec 2026)
+## Exact state (9 Dec 2026)
 
-- **2.1b (`611fea3`):** CI green on every job (run 47543797596), reported in the conversation.
-- **Security fix (`12b82ad`, pushed with 2.2a1):** serde_json moves from 1.0.154 to 1.0.157.
-  - **Why:** the local `cargo deny` failed on RUSTSEC-2026-0649 and RUSTSEC-2026-0650, both fixed in 1.0.157.
-  - **Exposure:** none. Both paths are compiled only with serde_json's `raw_value` feature, which nothing in the
-    workspace enables, and no code uses `RawValue`.
-  - Nothing is ignored in `deny.toml`.
-- **2.2a was split in three:**
-  - **2.2a1:** the dataset;
-  - **2.2a2:** the benchmark of row-group and page statistics, bloom filters and a sidecar index;
-  - **2.2a3:** the report and ADR 0012's decision, proposed to the owner.
-- **2.2a1** is committed and its CI result is reported in the conversation.
-  - **New dev-only crate `crates/lookup-bench`:** `isp-lookup-bench generate`, run by `make bench-data`.
-    - **Lines:** fictional MikroTik NAT lines in a production shape, from a fixed seed.
-    - **Pipeline:** the real parser through `parser-core`, as `isp-parse` calls it, then the real segment writer
-      with its production settings, one writer per shard.
-    - **Outputs:** `devices.yaml`, `data/`, `probes.jsonl` (sampled lines a lookup must find) and `report.json`.
-    - **Safety:** it refuses an output inside the repository and never writes over a dataset. Never packaged.
-  - **The shape is assumed, and pessimistic where a choice was needed:** router and subscriber skew, 8-address NAT
-    pools, sticky public addresses, ephemeral ports mostly kept, every router spread over every shard, no repeated
-    lines. Details are in `docs/measurements/2026-12-07-lookup-dataset.md`.
-  - **Measured (one 5-minute window at 2 GB/min, 7 Dec 2026):**
-    - 36,510,000 lines, all parsed and all written;
-    - 10 files and 734 row groups, 2.11 GB, which is 57.9 bytes per row;
-    - the busiest tenant alone has 4 files and 464 row groups;
-    - the run took 336 s with 2 writer threads.
-  - **Estimate for 90 days at 2 GB/min:** 946 billion rows, about 19 million row groups, about 259,000 files, and
-    21 to 55 TB.
-  - **Tests:**
-    - **Unit:** 3. A fixed seed gives the same lines; the skew and the fictional ranges are checked; shapes out of
-      range are refused.
-    - **Integration:** 2, part of `make check`. Every line parses into exactly the event it describes. A two-window
-      run reconciles (lines = rows = the manifests' totals) and every probe is in the data.
-  - **Correction:** two search-core test files said 19:20 UTC was "on a 15-minute boundary". It is a 5-minute
-    boundary, which is all those tests use. The comments are fixed.
-- **Data on disk, outside the repository:** `~/isp-bench/lookup-2026-12-07` (2.0 GB, fictional), kept for 2.2a2.
+- **2.2a1 (`c3d9a55`) and the serde_json security fix (`12b82ad`):** CI green on every job (run 47899052100),
+  reported in the conversation.
+- **2.2a2 was split in two:**
+  - **2.2a2a (this part):** the benchmark harness, the full-scan check, row-group statistics and the page index;
+  - **2.2a2b:** bloom filters, smaller data pages and the sidecar index, on the same data and lookups;
+  - then **2.2a3:** the report and ADR 0012's decision, proposed to the owner.
+- **2.2a2a** is committed and its CI result is reported in the conversation.
+  - **New:** `isp-lookup-bench lookup` (`make bench-lookup`), `crates/lookup-bench/src/lookup.rs`.
+    - **Lookups:** 300 exact, 300 port-block (1,024 ports) and 300 random, each ± 60 s, from the sampled lines.
+    - **Methods,** after the catalog's file pruning: full scan (10 per kind), row-group statistics, page index.
+    - **Counted:** files, row groups, pages, rows decoded, bytes and read requests at the file, latency.
+    - **Checked:** one full scan of all rows answers every lookup; any difference, or a sampled line not found,
+      fails the run.
+  - **Measured on the 2.2a1 dataset (laptop, warm cache):** 0 differences in 900 lookups.
+    - **Row-group statistics:** 130 row groups, 35.7 MB, p50 183 ms per exact lookup. They prune by time, not by
+      address (inferred: rows are sorted only inside each row group, which holds all of the tenant's routers).
+    - **Page index:** 2.3 M rows instead of 5.9 M, 13.1 MB, p50 69 ms, p95 156 ms. Limited by 3 pages of up to
+      20,000 rows per column chunk (the library default).
+    - **A port block and a miss cost the same as an exact hit.**
+    - Details: `docs/measurements/2026-12-09-lookup-statistics.md`.
+  - **Tests:** 3 unit (range intersection, row selection, min/max tests) and 2 integration (a small generated
+    dataset where every method equals the full scan for all three kinds; an empty directory is refused).
+- **Data on disk, outside the repository:** `~/isp-bench/lookup-2026-12-07` (2.0 GB, fictional) with its
+  `lookup-report.json`, kept for 2.2a2b.
 - **Open for the owner:**
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
   - The dataset's shape is an assumption (D-30, D-34). Real pool sizes, subscriber counts or tenant counts can be
     passed to the generator as parameters.
-- **Next: 2.2a2**, after the owner's "go".
+- **Next: 2.2a2b**, after the owner's "go".
 - **Still open for the owner:**
   - the number of users (designed for 10 accounts and 5 concurrent);
   - the production TLS certificate source;
@@ -55,6 +44,14 @@
 - **Mockup screenshots:** in `~/isp-handoff/phase-2.0a3/screenshots/`, never committed.
 
 ## History of Phase 2 so far
+
+**2.2a1 (8 Dec 2026, `c3d9a55`, CI green):** the lookup benchmark's fictional dataset (`make bench-data`).
+- **How:** fictional MikroTik NAT lines in a production shape, through the real parser and the real segment writer
+  at production settings, with sampled lines that a lookup must find.
+- **Measured:** one 5-minute window at 2 GB/min is 36,510,000 rows in 10 files and 734 row groups, 57.9 bytes per
+  row. Estimate for 90 days: 946 billion rows, about 19 million row groups, 21 to 55 TB.
+- **With it, `12b82ad`:** serde_json 1.0.154 → 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (not exposed:
+  the `raw_value` feature is off).
 
 **2.1b (5 Dec 2026, `611fea3`, CI green):** a pruned segment is opened only below the data root and checked against
 the catalog.
