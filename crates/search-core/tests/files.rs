@@ -116,6 +116,11 @@ fn catalog_row(root: &Path, manifest: &Path) -> SegmentRef {
         row_groups: i32::try_from(m.row_groups).expect("row groups"),
         sha256: m.sha256,
         codec: m.codec,
+        page_index: m.page_index.map(|r| search_core::prune::PageIndexRef {
+            offset: i64::try_from(r.offset).expect("offset"),
+            length: i64::try_from(r.length).expect("length"),
+            sha256: r.sha256,
+        }),
     }
 }
 

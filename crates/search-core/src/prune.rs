@@ -25,7 +25,8 @@ pub const MAX_SEGMENTS: u32 = 1_000_000;
 const PRUNE_SQL: &str =
     "SELECT segment_id::text, tenant_id, event_type, relative_path, schema_version,
         segment_format_version, extract(epoch FROM window_start)::bigint, window_minutes, is_late,
-        event_time_min_ns, event_time_max_ns, size_bytes, row_count, row_groups, sha256, codec
+        event_time_min_ns, event_time_max_ns, size_bytes, row_count, row_groups, sha256, codec,
+        page_index_offset, page_index_length, page_index_sha256
     FROM isp_catalog.searchable_segments
     WHERE tenant_id = ANY($1) AND event_type = ANY($2)
       AND event_time_min_ns >= $3 AND event_time_min_ns <= $4
@@ -83,6 +84,20 @@ pub struct SegmentRef {
     pub sha256: String,
     /// Compression codec.
     pub codec: String,
+    /// The page-index region and its SHA-256 (ADR 0012, step 5); `None` for a segment written before part 2.2b,
+    /// which is then read with row-group statistics only (owner, 10 Dec 2026, decision B).
+    pub page_index: Option<PageIndexRef>,
+}
+
+/// Where a segment's page index is and what its bytes hash to, as the catalog recorded it at publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageIndexRef {
+    /// First byte of the region in the file.
+    pub offset: i64,
+    /// Length of the region in bytes.
+    pub length: i64,
+    /// SHA-256 of the region, lowercase hex.
+    pub sha256: String,
 }
 
 /// The answer.
@@ -246,6 +261,15 @@ pub fn prune_in(
             row_groups: row.get(13),
             sha256: row.get(14),
             codec: row.get(15),
+            page_index: match (row.get(16), row.get(17), row.get(18)) {
+                (Some(offset), Some(length), Some(sha256)) => Some(PageIndexRef {
+                    offset,
+                    length,
+                    sha256,
+                }),
+                // The catalog keeps all three or none (migration 14).
+                _ => None,
+            },
         })
         .collect();
     Ok(Pruned {

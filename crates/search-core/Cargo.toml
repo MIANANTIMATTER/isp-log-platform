@@ -12,6 +12,7 @@ name = "search_core"
 path = "src/lib.rs"
 
 [dependencies]
+bytes.workspace = true
 common.workspace = true
 parquet.workspace = true
 postgres.workspace = true

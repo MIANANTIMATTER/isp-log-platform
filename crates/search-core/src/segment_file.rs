@@ -320,7 +320,7 @@ pub fn check_relative_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn unavailable(segment: &SegmentRef, reason: Reason) -> Unavailable {
+pub(crate) fn unavailable(segment: &SegmentRef, reason: Reason) -> Unavailable {
     Unavailable {
         segment_id: segment.segment_id.clone(),
         relative_path: segment.relative_path.clone(),

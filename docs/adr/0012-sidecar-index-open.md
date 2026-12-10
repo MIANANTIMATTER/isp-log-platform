@@ -136,6 +136,34 @@ The spec's 2.2b items, mapped to this decision:
    - For context, the laptop measured p95 27 ms warm and 312 ms with only the dataset dropped from the VM's
      cache (± 60 s, these settings).
 
+### Built in part 2.2b2a (10 Dec 2026): the checked page-index loader
+
+- **Catalog:** migration 15 adds the region's three columns to `searchable_segments`; pruning returns them
+  (`SegmentRef.page_index`).
+- **Loading** (`search-core`, `page_index.rs`), in this order; any failure is a fallback to row-group statistics,
+  counted by reason:
+  1. no region hash in the catalog: `no_region_hash` (decision B);
+  2. no column or offset index for a sort column of some row group: `no_page_index`;
+  3. the footer's region is not the catalog's: `region_differs`;
+  4. the region is above `max_region_bytes` (default 64 MiB): `region_too_large`;
+  5. the region is read once and hashed; a different SHA-256: `checksum_differs`;
+  6. only the four sort columns' column and offset indexes are decoded, from those bytes (a read outside the
+     checked region is refused), and checked for shape (pages in order from row 0, one min/max per page):
+     `undecodable`.
+  A read error makes the segment unavailable, as in part 2.1b.
+- **The cache:** one shared cache, bounded in bytes (default 256 MiB), least recently used out first. It keeps checked
+  page indexes and fallbacks, keyed by catalog id and the file's SHA-256. It counts hits, loads, checked loads,
+  fallbacks by reason, evictions, results larger than the limit, entries and bytes; part 2.2b3 exposes them as
+  metrics.
+- **Step 4's "by their own byte ranges":** the region is read whole once per file, because its hash covers all of it
+  (step 5; about 7.3 MB and 11 ms per production file, inferred in 2.2a3). Only the sort columns' entries are
+  decoded and kept, and later lookups use the cache.
+- **Tests:** a new segment gives a checked index of the sort columns only; a segment without a region hash falls back
+  even though its file has a page index; a changed byte in the region, a region that hashes right but cannot be
+  decoded, a region other than the catalog's, a region above the limit and a file without a column index each fall
+  back with their reason; the cache answers again, counts every outcome, stays within its limit and does not keep a
+  result larger than it; with PostgreSQL, every pruned segment's region checks out.
+
 ## Owner decision (10 Dec 2026)
 
 **B: segments without a page-index checksum are searched with row-group statistics only,** never with their

@@ -752,6 +752,13 @@ fn catalogued_segments_open_and_agree_with_their_footers() {
             usize::try_from(segment.row_groups).expect("count")
         );
         file.verify_sha256().expect("checksum");
+        // Part 2.2b2a: the region the catalog recorded at publication checks out against the file.
+        assert!(
+            segment.page_index.is_some(),
+            "the searchable view gives the region"
+        );
+        let state = search_core::page_index::load(&file, 64 * 1024 * 1024).expect("load");
+        assert_eq!(state.fallback(), None, "{}", segment.relative_path);
     }
     // A catalog row that drifts from its file makes that segment unavailable, and only that one.
     let drifted = found

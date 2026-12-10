@@ -157,6 +157,10 @@ skipped silently and never read.
     here because the Parquet library's own `byte_range` panics on a negative offset.
 - **Result:** the open file (later reads use it, not the path), the decoded footer, and per row group its rows,
   exact event-time range and compressed bytes.
+- **The page index (part 2.2b2a, ADR 0012):** before a lookup uses a segment's page index, the region the catalog
+  recorded must be where the footer puts it, its bytes must hash to the catalog's SHA-256, and the sort columns'
+  entries must decode and fit the row groups. Otherwise the segment is read with row-group statistics, and the
+  reason is counted. A segment without a recorded region (written before part 2.2b) is always read that way.
 - **Not per query:** the full SHA-256 (`verify_sha256`), as ADR 0030 decides. A change inside the data that keeps
   the size and footer is caught only by it; a test shows this. **Measured in part 2.2a3:** the hash runs at 683
   MB/s on one laptop core (warm). For the 2.5 files a lookup keeps, that is about 0.8 s and 530 MB read per lookup
