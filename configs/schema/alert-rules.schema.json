@@ -93,7 +93,8 @@
               "quarantine_spike",
               "nat_pool_mismatch",
               "unknown_sender",
-              "offsets_unstable"
+              "offsets_unstable",
+              "vendor_unparsed"
             ]
           },
           "where": {

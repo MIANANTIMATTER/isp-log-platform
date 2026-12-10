@@ -453,6 +453,10 @@ struct BatchCounts {
     without_id: u64,
     bytes_out: u64,
     reasons: BTreeMap<i32, u64>,
+    /// Events per vendor number.
+    vendor_events: BTreeMap<i32, u64>,
+    /// Quarantined records per vendor number and reason.
+    vendor_reasons: BTreeMap<(i32, i32), u64>,
     /// Time to begin the transaction and hand every record to the producer.
     send: Duration,
     /// Time for the whole transaction, sends included.
@@ -499,12 +503,17 @@ fn write_transaction(
                 send(producer, &k.normalized_topic, partition, payload)?;
                 counts.events += 1;
                 counts.bytes_out += payload.len() as u64;
+                *counts.vendor_events.entry(item.vendor).or_default() += 1;
             }
             Output::Quarantine(payload, reason) => {
                 send(producer, &k.quarantine_topic, partition, payload)?;
                 counts.quarantined += 1;
                 counts.bytes_out += payload.len() as u64;
                 *counts.reasons.entry(*reason).or_default() += 1;
+                *counts
+                    .vendor_reasons
+                    .entry((item.vendor, *reason))
+                    .or_default() += 1;
             }
         }
     }
@@ -586,6 +595,12 @@ fn finish(
         .fetch_add(counts.without_id, Ordering::Relaxed);
     for (reason, count) in counts.reasons {
         metrics.add_reason(reason, count);
+    }
+    for (vendor, count) in counts.vendor_events {
+        metrics.add_vendor_events(vendor, count);
+    }
+    for ((vendor, reason), count) in counts.vendor_reasons {
+        metrics.add_vendor_reason(vendor, reason, count);
     }
     metrics.batches.fetch_add(1, Ordering::Relaxed);
     metrics

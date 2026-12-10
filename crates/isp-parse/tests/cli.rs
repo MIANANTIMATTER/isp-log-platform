@@ -447,3 +447,122 @@ fn invalid_usage_is_rejected() {
     assert!(run(&["--help"]).status.success());
     assert!(run(&["--version"]).status.success());
 }
+
+const BNG: &str = include_str!("../../../tests/fixtures/bng/session-pairs.log");
+
+#[test]
+fn measure_reads_bng_lines_with_its_parser_and_shows_no_values() {
+    // Part B2 (ADR 0033): the counts-only command for a BNG sample.
+    let sb = Sandbox::new("measure-bng");
+    let input = sb.root.join("bng.log");
+    fs::write(&input, BNG).expect("write");
+    let o = run(&[
+        "--measure",
+        "--vendor",
+        "bng",
+        "--input",
+        text(&input),
+        "--receive-time",
+        "2026-11-18T19:20:01Z",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let out = stdout(&o);
+    for want in [
+        "files=1 lines_read=10 parsed=10 quarantined=0 reconciled=true",
+        "protocols: ICMP=2 TCP=5 UDP=3",
+        "session time minus header time:",
+        "2  CREATE  1 to 5 min before",
+        "5  DELETE  within 1 s",
+        "events with a subscriber reference: 9 (values not shown)",
+    ] {
+        assert!(out.contains(want), "missing {want:?}\n{out}");
+    }
+    // The fictional values never reach the summary: addresses, ports, hostname, usernames.
+    for value in [
+        "100.64.",
+        "203.0.113.",
+        "198.51.100.",
+        "example-bng",
+        "40001",
+        "user.",
+    ] {
+        assert!(!out.contains(value), "{value} in summary\n{out}");
+    }
+    // Without --vendor the same lines go to the MikroTik parser, which does not read them.
+    let o = run(&[
+        "--measure",
+        "--input",
+        text(&input),
+        "--receive-time",
+        "2026-11-18T19:20:01Z",
+    ]);
+    assert!(
+        stdout(&o).contains("parsed=0 quarantined=10"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn crlf_lines_are_counted_and_stripped_only_on_request() {
+    let sb = Sandbox::new("measure-crlf");
+    let input = sb.root.join("bng-crlf.log");
+    fs::write(&input, BNG.replace('\n', "\r\n")).expect("write");
+    let base = [
+        "--measure",
+        "--vendor",
+        "bng",
+        "--input",
+        text(&input),
+        "--receive-time",
+        "2026-11-18T19:20:01Z",
+    ];
+    let o = run(&base);
+    let out = stdout(&o);
+    assert!(
+        out.contains("parsed=0 quarantined=10 reconciled=true"),
+        "{out}"
+    );
+    assert!(out.contains("lines ending in CR LF: 10"), "{out}");
+    let o = run(&[&base[..], &["--strip-cr"]].concat());
+    let out = stdout(&o);
+    assert!(
+        out.contains("parsed=10 quarantined=0 reconciled=true"),
+        "{out}"
+    );
+    assert!(out.contains("lines ending in CR LF: 10"), "{out}");
+    // A file without CR reports none.
+    assert!(
+        !stdout(&run(&[
+            "--measure",
+            "--input",
+            text(&sb.minute("00", R6.as_bytes())),
+        ]))
+        .contains("CR LF")
+    );
+}
+
+#[test]
+fn vendor_and_strip_cr_are_for_measure_only() {
+    for extra in [&["--vendor", "bng"][..], &["--strip-cr"][..]] {
+        let o = run(&[
+            &[
+                "--tenant",
+                "t-1",
+                "--input",
+                "x",
+                "--out",
+                "a",
+                "--quarantine",
+                "b",
+            ][..],
+            extra,
+        ]
+        .concat());
+        assert_eq!(o.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("only for --measure"));
+    }
+    let o = run(&["--measure", "--vendor", "cisco", "--input", "x"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--vendor must be mikrotik or bng"));
+}

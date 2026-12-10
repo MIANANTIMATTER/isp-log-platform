@@ -47,6 +47,7 @@ and treats a drop as a restart. Gauges are current values.
 | Accepted or committed | `isp_forward_kafka_acknowledged_total` | `isp_worker_records_total`, `isp_worker_batches_total` | `isp_writer_rows_committed_total`, `isp_writer_checkpoints_total` |
 | Parsed | — | `isp_worker_events_total` | — |
 | Quarantined | `isp_forward_invalid_frames_total` (frames kept for quarantine) | `isp_worker_quarantined_total`, `isp_worker_quarantine_reason_total{reason}` | `isp_writer_invalid_records_total` |
+| Per vendor (ADR 0033) | — | `isp_worker_vendor_records_total{vendor,outcome}` (`event` or `quarantined`; `UNSPECIFIED`: no device matched), `isp_worker_vendor_quarantine_reason_total{vendor,reason}` | — |
 | Dropped repeats | `isp_forward_retries_suppressed_total` | `isp_worker_repeated_ids_total` | `isp_writer_replay_overlap_rows_total` |
 | Segments | — | — | `isp_writer_segments_published_total`, `isp_writer_segments_committed_total` |
 | Bytes in | `isp_forward_bytes_received_total` | `isp_worker_bytes_received_total` | `isp_writer_bytes_consumed_total` |
@@ -108,7 +109,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 - **The rules file** starts as a copy of `configs/alert-rules.example.yaml`. It is checked against
   `configs/schema/alert-rules.schema.json` at start. An invalid file, or one that names an unknown check, stops
   the start with a clear error.
-- **Each rule names one of nine built-in checks.** There is no expression language.
+- **Each rule names one of ten built-in checks.** There is no expression language.
 - **Device settings:** the device rules read each device's threshold, severity, groups and mute from the
   monitor's own copy of the inventory (spec section 2.1).
 
@@ -122,6 +123,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 | `quarantine_spike` | Worker `isp_worker_quarantined_total` and `isp_worker_events_total` | More than `above` percent of the window's records were quarantined, once the window holds `min_records` |
 | `nat_pool_mismatch` | Worker `admission_quarantined_total` and `admission_would_quarantine_total` with reason `nat_pool_mismatch` | A device had more than `above` such records in the window, quarantined or flagged in monitor mode |
 | `offsets_unstable` | Worker `isp_worker_committed_offsets_failing_seconds` | The worker has failed to read its committed offsets for more than `above_minutes` (a stuck transactional offset commit; see the ingest runbook, section 7) |
+| `vendor_unparsed` | Worker `isp_worker_vendor_records_total{vendor,outcome}` | More than `above` percent of one vendor's records in the window were quarantined, once that vendor's window holds `min_records`; records of unknown devices (`UNSPECIFIED`) are left to `unknown_sender`. `QuarantineSpike` suppresses it in the shipped rules (ADR 0033) |
 | `unknown_sender` | Forward lines from senders with `device_id="unknown"` and untracked senders; worker lines with `device_id="unknown"` | More than `above` lines in the window matched no inventory device |
 
 | Metric | Meaning |

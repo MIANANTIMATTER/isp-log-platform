@@ -38,10 +38,13 @@ pub enum Check {
     /// The ingest worker has failed to read its committed offsets for too long (a stuck transactional offset
     /// commit, ADR 0021, 2 Dec 2026).
     OffsetsUnstable,
+    /// Too large a share of one vendor's records is quarantined (ADR 0033 decision 6): for example a BNG
+    /// firmware change, while the other vendors keep the overall share low.
+    VendorUnparsed,
 }
 
 /// Every built-in check.
-pub const CHECKS: [Check; 9] = [
+pub const CHECKS: [Check; 10] = [
     Check::DeviceSilent,
     Check::DeviceAllQuarantined,
     Check::ServiceNotReady,
@@ -51,6 +54,7 @@ pub const CHECKS: [Check; 9] = [
     Check::NatPoolMismatch,
     Check::UnknownSender,
     Check::OffsetsUnstable,
+    Check::VendorUnparsed,
 ];
 
 impl Check {
@@ -67,6 +71,7 @@ impl Check {
             Self::NatPoolMismatch => "nat_pool_mismatch",
             Self::UnknownSender => "unknown_sender",
             Self::OffsetsUnstable => "offsets_unstable",
+            Self::VendorUnparsed => "vendor_unparsed",
         }
     }
 
@@ -86,7 +91,9 @@ impl Check {
             Self::DeviceSilent | Self::DeviceAllQuarantined | Self::NatPoolMismatch => {
                 (false, false, true)
             }
-            Self::QuarantineSpike | Self::UnknownSender => (false, false, false),
+            Self::QuarantineSpike | Self::UnknownSender | Self::VendorUnparsed => {
+                (false, false, false)
+            }
         }
     }
 }
@@ -303,7 +310,9 @@ impl Rule {
             }
         }
         match check {
-            Check::DiskUsedPercent | Check::QuarantineSpike if !percent(c.above) => {
+            Check::DiskUsedPercent | Check::QuarantineSpike | Check::VendorUnparsed
+                if !percent(c.above) =>
+            {
                 refuse(format!(
                     "{} needs condition.above, a percent from 0 to 100",
                     check.name()
@@ -332,10 +341,14 @@ impl Rule {
                     check.name()
                 ))
             }
-            _ if c.min_records.is_some() && check != Check::QuarantineSpike => refuse(format!(
-                "condition.min_records is only for quarantine_spike, not {}",
-                check.name()
-            )),
+            _ if c.min_records.is_some()
+                && !matches!(check, Check::QuarantineSpike | Check::VendorUnparsed) =>
+            {
+                refuse(format!(
+                    "condition.min_records is only for quarantine_spike and vendor_unparsed, not {}",
+                    check.name()
+                ))
+            }
             _ => Ok(()),
         }
     }

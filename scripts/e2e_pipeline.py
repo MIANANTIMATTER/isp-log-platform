@@ -51,7 +51,8 @@ REQUIRED_METRICS = {
                   "isp_worker_quarantined_total", "isp_worker_quarantine_reason_total", "isp_worker_batches_total",
                   "isp_worker_bytes_received_total", "isp_worker_bytes_produced_total",
                   "isp_worker_consumer_lag_records", "isp_worker_ready", "isp_device_lines_total",
-                  "isp_device_last_seen_timestamp_seconds", "isp_worker_committed_offsets_failing_seconds"),
+                  "isp_device_last_seen_timestamp_seconds", "isp_worker_committed_offsets_failing_seconds",
+                  "isp_worker_vendor_records_total"),
     WRITER_PORT: ("isp_writer_rows_received_total", "isp_writer_rows_committed_total",
                   "isp_writer_segments_published_total", "isp_writer_segments_committed_total",
                   "isp_writer_bytes_consumed_total", "isp_writer_bytes_committed_total",
@@ -769,6 +770,12 @@ def check_endpoints(p, report):
         problems.append(f"monitor firing pipeline_down={p.firing('pipeline_down')}")
     forward = p.http(FORWARD_PORT, "/metrics")[1]
     worker = p.http(WORKER_PORT, "/metrics")[1]
+    # Part B2 (ADR 0033): every record is counted under one vendor, so the per-vendor counts add up to the totals.
+    # The run is finished, so no commit moves the counters between the two readings.
+    for outcome, total in (("event", "isp_worker_events_total"), ("quarantined", "isp_worker_quarantined_total")):
+        per_vendor = gauge_sum(worker, "isp_worker_vendor_records_total", f'outcome="{outcome}"')
+        if per_vendor != gauge_sum(worker, total) or (outcome == "event" and not per_vendor):
+            problems.append(f"worker {outcome} per vendor {per_vendor} != {total} {gauge_sum(worker, total)}")
     writers = [p.http(WRITER_PORT + shard, "/metrics")[1] for shard in range(SHARDS)]
     raw = report["raw_records"]
     moved = {

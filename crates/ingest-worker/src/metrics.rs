@@ -3,9 +3,37 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use common::canonical::v1::QuarantineReason;
+use common::canonical::v1::{QuarantineReason, Vendor};
 
 const REASONS: usize = 32;
+/// Vendor slots: the five numbered vendors and `OTHER`, where any unknown number is counted too.
+const VENDORS: usize = 6;
+const OTHER_VENDOR: usize = VENDORS - 1;
+
+fn vendor_index(vendor: i32) -> usize {
+    match usize::try_from(vendor) {
+        Ok(index) if index < OTHER_VENDOR => index,
+        _ => OTHER_VENDOR,
+    }
+}
+
+fn vendor_name(index: usize) -> &'static str {
+    let number = if index == OTHER_VENDOR {
+        Vendor::Other as i32
+    } else {
+        i32::try_from(index).unwrap_or(Vendor::Other as i32)
+    };
+    Vendor::try_from(number).map_or("OTHER", |v| v.as_str_name().trim_start_matches("VENDOR_"))
+}
+
+fn reason_name(index: usize) -> &'static str {
+    i32::try_from(index)
+        .ok()
+        .and_then(|i| QuarantineReason::try_from(i).ok())
+        .map_or("OTHER", |r| {
+            r.as_str_name().trim_start_matches("QUARANTINE_REASON_")
+        })
+}
 
 /// Counters for every stage.
 #[derive(Default)]
@@ -45,6 +73,11 @@ pub struct Metrics {
     pub wait_micros: AtomicU64,
     /// Quarantined records by reason number.
     pub reasons: [AtomicU64; REASONS],
+    /// Events per vendor slot (ADR 0033 decision 6).
+    pub vendor_events: [AtomicU64; VENDORS],
+    /// Quarantined records per vendor slot and reason number. A record whose device is unknown has no vendor
+    /// (`UNSPECIFIED`). Labels hold enum names only, never a value from a line.
+    pub vendor_reasons: [[AtomicU64; REASONS]; VENDORS],
     /// Since when, in milliseconds since the epoch, reading the committed offsets has failed without a success
     /// in between; 0 while it works (2 Dec 2026, ADR 0021: a stuck transactional offset commit shows here).
     pub offsets_failing_since_ms: AtomicU64,
@@ -63,6 +96,25 @@ impl Metrics {
     pub fn add_reason(&self, reason: i32, count: u64) {
         let index = usize::try_from(reason).unwrap_or(0).min(REASONS - 1);
         if let Some(counter) = self.reasons.get(index) {
+            counter.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts events of one vendor.
+    pub fn add_vendor_events(&self, vendor: i32, count: u64) {
+        if let Some(counter) = self.vendor_events.get(vendor_index(vendor)) {
+            counter.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts quarantined records of one vendor and reason.
+    pub fn add_vendor_reason(&self, vendor: i32, reason: i32, count: u64) {
+        let reason = usize::try_from(reason).unwrap_or(0).min(REASONS - 1);
+        if let Some(counter) = self
+            .vendor_reasons
+            .get(vendor_index(vendor))
+            .and_then(|reasons| reasons.get(reason))
+        {
             counter.fetch_add(count, Ordering::Relaxed);
         }
     }
@@ -196,18 +248,59 @@ impl Metrics {
             if value == 0 {
                 continue;
             }
-            let name = i32::try_from(index)
-                .ok()
-                .and_then(|i| QuarantineReason::try_from(i).ok())
-                .map_or("OTHER", |r| {
-                    r.as_str_name().trim_start_matches("QUARANTINE_REASON_")
-                });
+            let name = reason_name(index);
             let _ = writeln!(
                 out,
                 "isp_worker_quarantine_reason_total{{reason=\"{name}\"}} {value}"
             );
         }
+        self.render_vendors(&mut out);
         out
+    }
+
+    /// Per-vendor counts. A vendor's two outcome series appear, zero included, once it has any record, so a
+    /// share can be computed from its first record on; reasons appear once they are not zero.
+    fn render_vendors(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# HELP isp_worker_vendor_records_total Records written per vendor and outcome; UNSPECIFIED: no device \
+             matched\n# TYPE isp_worker_vendor_records_total counter"
+        );
+        let mut reasons = String::new();
+        for (index, (events, quarantined)) in self
+            .vendor_events
+            .iter()
+            .zip(&self.vendor_reasons)
+            .enumerate()
+        {
+            let events = events.load(Ordering::Relaxed);
+            let mut total = 0;
+            let vendor = vendor_name(index);
+            for (reason, counter) in quarantined.iter().enumerate() {
+                let value = counter.load(Ordering::Relaxed);
+                if value > 0 {
+                    total += value;
+                    let _ = writeln!(
+                        reasons,
+                        "isp_worker_vendor_quarantine_reason_total{{vendor=\"{vendor}\",reason=\"{}\"}} {value}",
+                        reason_name(reason)
+                    );
+                }
+            }
+            if events + total > 0 {
+                let _ = writeln!(
+                    out,
+                    "isp_worker_vendor_records_total{{vendor=\"{vendor}\",outcome=\"event\"}} {events}\n\
+                     isp_worker_vendor_records_total{{vendor=\"{vendor}\",outcome=\"quarantined\"}} {total}"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP isp_worker_vendor_quarantine_reason_total Quarantined records per vendor and reason\n\
+             # TYPE isp_worker_vendor_quarantine_reason_total counter"
+        );
+        out.push_str(&reasons);
     }
 }
 
@@ -221,6 +314,54 @@ mod tests {
         metrics.add_reason(QuarantineReason::NoParser as i32, 3);
         let text = metrics.render(0, false);
         assert!(text.contains("isp_worker_quarantine_reason_total{reason=\"NO_PARSER\"} 3"));
+    }
+
+    #[test]
+    fn vendors_are_counted_per_outcome_and_reason() {
+        let metrics = Metrics::default();
+        metrics.add_vendor_events(Vendor::Bng as i32, 7);
+        metrics.add_vendor_reason(
+            Vendor::Bng as i32,
+            QuarantineReason::UnsupportedFormat as i32,
+            2,
+        );
+        metrics.add_vendor_reason(
+            Vendor::Bng as i32,
+            QuarantineReason::InvalidTimestamp as i32,
+            1,
+        );
+        metrics.add_vendor_reason(
+            Vendor::Unspecified as i32,
+            QuarantineReason::UnknownDevice as i32,
+            4,
+        );
+        let text = metrics.render(0, false);
+        for line in [
+            "isp_worker_vendor_records_total{vendor=\"BNG\",outcome=\"event\"} 7",
+            "isp_worker_vendor_records_total{vendor=\"BNG\",outcome=\"quarantined\"} 3",
+            "isp_worker_vendor_records_total{vendor=\"UNSPECIFIED\",outcome=\"event\"} 0",
+            "isp_worker_vendor_records_total{vendor=\"UNSPECIFIED\",outcome=\"quarantined\"} 4",
+            "isp_worker_vendor_quarantine_reason_total{vendor=\"BNG\",reason=\"UNSUPPORTED_FORMAT\"} 2",
+            "isp_worker_vendor_quarantine_reason_total{vendor=\"BNG\",reason=\"INVALID_TIMESTAMP\"} 1",
+            "isp_worker_vendor_quarantine_reason_total{vendor=\"UNSPECIFIED\",reason=\"UNKNOWN_DEVICE\"} 4",
+        ] {
+            assert!(text.contains(line), "missing {line}\n{text}");
+        }
+        // A vendor with no records has no series.
+        assert!(!text.contains("vendor=\"MIKROTIK\""));
+    }
+
+    #[test]
+    fn unknown_vendor_numbers_count_as_other() {
+        let metrics = Metrics::default();
+        metrics.add_vendor_events(Vendor::Other as i32, 1);
+        metrics.add_vendor_events(57, 1);
+        metrics.add_vendor_events(-3, 1);
+        assert!(
+            metrics
+                .render(0, false)
+                .contains("isp_worker_vendor_records_total{vendor=\"OTHER\",outcome=\"event\"} 3")
+        );
     }
 
     #[test]

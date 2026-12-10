@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use common::canonical::v1::{CanonicalEvent, QuarantineRecord, ValidationFlag};
+use common::canonical::v1::{CanonicalEvent, NatEventAction, QuarantineRecord, ValidationFlag};
 use parser_core::envelope::parse_header;
 use serde::Serialize;
 
@@ -184,6 +184,38 @@ pub struct ShapeCount {
     pub count: u64,
 }
 
+/// Session records by action and by how far their session time is from the header time (ADR 0033). For a
+/// `CREATE` written when the session closes, the distance is roughly the session's length.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SessionOffset {
+    /// `CREATE` or `DELETE`.
+    pub action: String,
+    /// Session time minus header time, as a range.
+    pub range: String,
+    /// Records.
+    pub count: u64,
+}
+
+/// Ranges of session time minus header time, in seconds, upper bounds inclusive; the last is unbounded.
+const OFFSET_RANGES: [(i64, &str); 9] = [
+    (-86_401, "more than 1 day before"),
+    (-3_601, "1 h to 1 day before"),
+    (-301, "5 min to 1 h before"),
+    (-61, "1 to 5 min before"),
+    (-2, "2 s to 1 min before"),
+    (1, "within 1 s"),
+    (60, "2 s to 1 min after"),
+    (300, "1 to 5 min after"),
+    (i64::MAX, "more than 5 min after"),
+];
+
+fn offset_range(seconds: i64) -> usize {
+    OFFSET_RANGES
+        .iter()
+        .position(|(upper, _)| seconds <= *upper)
+        .unwrap_or(OFFSET_RANGES.len() - 1)
+}
+
 /// Lines per router. Router names are real data: this appears only in the JSON report.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RouterCount {
@@ -270,6 +302,12 @@ pub struct Report {
     pub files_changed_during_read: u64,
     /// Files whose last line had no newline.
     pub files_without_final_newline: u64,
+    /// Lines that ended in CR LF (a copy through Windows; the archive has none).
+    pub lines_ending_cr: u64,
+    /// Session records by action and offset range.
+    pub session_offsets: Vec<SessionOffset>,
+    /// Events that carry a subscriber reference (the value is never reported).
+    pub with_subscriber_ref: u64,
 }
 
 /// Collects statistics during a run.
@@ -307,6 +345,10 @@ pub struct Stats {
     time_max: Option<i64>,
     routers: HashMap<String, (u64, u64)>,
     router_lines_not_tracked: u64,
+    /// Lines that ended in CR LF.
+    pub lines_ending_cr: u64,
+    session_offsets: BTreeMap<(String, usize), u64>,
+    with_subscriber_ref: u64,
 }
 
 fn percentile(sizes: &BTreeMap<u64, u64>, total: u64, q: f64) -> u64 {
@@ -375,6 +417,7 @@ impl Stats {
                     .or_default() += 1;
             }
         }
+        self.add_session(e);
         if e.repeat_count > 1 {
             self.repeated_lines += 1;
             self.repeated_events += u64::from(e.repeat_count);
@@ -384,6 +427,27 @@ impl Stats {
             self.time_max = Some(self.time_max.map_or(t.seconds, |m| m.max(t.seconds)));
         }
         self.add_router(&e.syslog_tag, true);
+    }
+
+    fn add_session(&mut self, e: &CanonicalEvent) {
+        if !e.subscriber_ref.is_empty() {
+            self.with_subscriber_ref += 1;
+        }
+        let action = NatEventAction::try_from(e.nat_event_action).unwrap_or_default();
+        let time = match action {
+            NatEventAction::Create => e.session_start_utc.as_ref(),
+            NatEventAction::Delete => e.session_end_utc.as_ref(),
+            _ => return,
+        };
+        let (Some(time), Some(header)) = (time, e.event_time_utc.as_ref()) else {
+            return;
+        };
+        let name = action
+            .as_str_name()
+            .trim_start_matches("NAT_EVENT_ACTION_")
+            .to_owned();
+        let range = offset_range(time.seconds.saturating_sub(header.seconds));
+        *self.session_offsets.entry((name, range)).or_default() += 1;
     }
 
     /// Records a quarantined line. `raw` is the kept part of the line.
@@ -535,6 +599,17 @@ impl Stats {
             routers,
             files_changed_during_read: self.files_changed,
             files_without_final_newline: self.unterminated_files,
+            lines_ending_cr: self.lines_ending_cr,
+            session_offsets: self
+                .session_offsets
+                .into_iter()
+                .map(|((action, range), count)| SessionOffset {
+                    action,
+                    range: OFFSET_RANGES[range].1.to_owned(),
+                    count,
+                })
+                .collect(),
+            with_subscriber_ref: self.with_subscriber_ref,
         }
     }
 }
@@ -599,6 +674,26 @@ impl Report {
             if self.shapes_not_tracked > 0 {
                 let _ = writeln!(s, "  shapes not tracked: {}", self.shapes_not_tracked);
             }
+        }
+        if !self.session_offsets.is_empty() {
+            let _ = writeln!(s, "session time minus header time:");
+            for offset in &self.session_offsets {
+                let _ = writeln!(
+                    s,
+                    "  {:>10}  {:<6}  {}",
+                    offset.count, offset.action, offset.range
+                );
+            }
+        }
+        if self.with_subscriber_ref > 0 {
+            let _ = writeln!(
+                s,
+                "events with a subscriber reference: {} (values not shown)",
+                self.with_subscriber_ref
+            );
+        }
+        if self.lines_ending_cr > 0 {
+            let _ = writeln!(s, "lines ending in CR LF: {}", self.lines_ending_cr);
         }
         if self.files_changed_during_read > 0 || self.files_without_final_newline > 0 {
             let _ = writeln!(

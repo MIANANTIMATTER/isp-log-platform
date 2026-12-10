@@ -82,8 +82,27 @@ One real sample (9 Dec 2026, one device, read in place outside the repository, c
      the role rule in its authorization matrix. The raw line (`raw_message` and the quarantine store) also holds
      it, so the same rule covers raw lines.
 6. **Unparsed lines** go to quarantine with a reason (ADR 0023), never dropped and never a crash. The worker counts
-   records per vendor and outcome, and unparsed records per vendor and reason; an `isp-monitor` rule alerts when a
-   vendor's unparsed share passes a threshold.
+   records per vendor and outcome (`isp_worker_vendor_records_total{vendor,outcome}`), and unparsed records per
+   vendor and reason (`isp_worker_vendor_quarantine_reason_total{vendor,reason}`). The `isp-monitor` check
+   `vendor_unparsed` alerts when one vendor's quarantined share in a window passes a threshold (shipped: above 20%
+   in 5 minutes, at least 100 records, for 5 minutes; to be tuned on the pilot). `QuarantineSpike` suppresses it
+   while the overall share is high, so it speaks when one vendor fails while the others keep the total low.
+7. **Pairing at search time is `search_core::sessions` (B2).** It follows decision 3: the full tuple and the ICMP
+   query ids as the key, session-time order, a `DELETE` paired with the latest unpaired `CREATE` at or before it,
+   exact duplicates merged with every record id kept, and an unknown bound matched as unbounded. A session record
+   with no session time is kept with both bounds unknown and counted, never dropped.
+
+## The real sample, measured (B2, 10 Dec 2026, counts only)
+
+`isp-parse --measure --vendor bng --strip-cr` on the one sample (read in place, nothing kept):
+
+- 42 lines, 41 ending in CR LF (a copy through Windows). Without `--strip-cr` every line is `MALFORMED_SYNTAX`.
+- 39 parsed, 3 quarantined (2 `MISSING_SYSLOG_HEADER`, 1 `TRUNCATED_MESSAGE`). Their masked shapes are lines cut or
+  split in the copy: one ends inside its structured data, two start without a whole header. A fresh export
+  should show whether they exist on the server.
+- TCP 20, UDP 17, ICMP 2. No IPv6, no other protocol, no `INVALID_TIMESTAMP` with the zone `Asia/Karachi`.
+- Every SDEL's time field is within 1 s of its header time; every SADD's is 2 s to 5 min before it, as expected
+  for a start written at close. All 39 events carry a username.
 
 ## Not proven
 

@@ -650,6 +650,56 @@ fn quarantine_spike(rule: &Rule, state: &mut RuleState, view: &View<'_>) -> Chec
     Ok(vec![finding(rule, None, WORKER, summary, percent)])
 }
 
+/// Vendors the share is not computed for: records whose device is unknown have no vendor, and `unknown_sender`
+/// reports them.
+const NO_VENDOR: &str = "UNSPECIFIED";
+
+/// Each vendor's share of quarantined records over the window (ADR 0033 decision 6), from the worker's
+/// `isp_worker_vendor_records_total{vendor, outcome}`. A vendor counts once its window holds `min_records`.
+fn vendor_unparsed(rule: &Rule, state: &mut RuleState, view: &View<'_>) -> Checked {
+    if !view.answered(WORKER) {
+        return Err(not_answering(WORKER));
+    }
+    let length = rule.window_ms();
+    for (key, reading) in view.fresh(WORKER, "isp_worker_vendor_records_total") {
+        let (Some(vendor), Some(outcome)) = (label(key, "vendor"), label(key, "outcome")) else {
+            continue;
+        };
+        if vendor == NO_VENDOR || !matches!(outcome, "event" | "quarantined") {
+            continue;
+        }
+        state
+            .window(format!("{vendor}\u{0}{outcome}"), view.now_ms, length)
+            .add(view.now_ms, reading.increase());
+    }
+    let mut per_vendor: BTreeMap<&str, [f64; 2]> = BTreeMap::new();
+    for (key, window) in &state.windows {
+        if let Some((vendor, outcome)) = key.split_once('\u{0}') {
+            per_vendor.entry(vendor).or_default()[usize::from(outcome == "quarantined")] +=
+                window.sum();
+        }
+    }
+    let above = rule.condition.above.unwrap_or(100.0);
+    let least = rule.min_records() as f64;
+    Ok(per_vendor
+        .into_iter()
+        .filter_map(|(vendor, [parsed, quarantined])| {
+            let total = parsed + quarantined;
+            if total < least || total == 0.0 {
+                return None;
+            }
+            let percent = quarantined * 100.0 / total;
+            (percent > above).then(|| {
+                let summary = format!(
+                    "{vendor}: {percent:.1}% of {total} records in {} min were quarantined, threshold {above}%",
+                    minutes(length)
+                );
+                finding(rule, None, vendor, summary, percent)
+            })
+        })
+        .collect())
+}
+
 /// Records with reason `nat_pool_mismatch`, quarantined or flagged in monitor mode, per device.
 fn nat_pool_mismatch(rule: &Rule, state: &mut RuleState, view: &View<'_>) -> Checked {
     if !view.answered(WORKER) {
@@ -809,6 +859,7 @@ impl Evaluator {
                     Check::NatPoolMismatch => nat_pool_mismatch(rule, state, view),
                     Check::UnknownSender => unknown_sender(rule, state, view),
                     Check::OffsetsUnstable => offsets_unstable(rule, view),
+                    Check::VendorUnparsed => vendor_unparsed(rule, state, view),
                 };
                 let (missing, findings) = match checked {
                     Ok(findings) => (None, findings),
@@ -1300,6 +1351,120 @@ mod tests {
         // Five quiet minutes later the window has moved on.
         fake.answer(WORKER, START + 9 * MINUTE, worker_totals(10_000.0, 1500.0));
         assert!(fake.subjects(START + 9 * MINUTE).is_empty());
+    }
+
+    fn vendor_totals(rows: &[(&str, f64, f64)]) -> Vec<Sample> {
+        rows.iter()
+            .flat_map(|(vendor, parsed, quarantined)| {
+                [
+                    sample(
+                        "isp_worker_vendor_records_total",
+                        &[("vendor", vendor), ("outcome", "event")],
+                        *parsed,
+                    ),
+                    sample(
+                        "isp_worker_vendor_records_total",
+                        &[("vendor", vendor), ("outcome", "quarantined")],
+                        *quarantined,
+                    ),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vendor_unparsed_finds_one_vendor_while_the_overall_share_is_low() {
+        let rule = "  - {id: vendor_unparsed, check: vendor_unparsed, condition: {above: 20, window_seconds: 300, min_records: 100}, severity: warning, notify: [noc]}\n";
+        let mut fake = Fake::new(rule);
+        fake.answer(
+            WORKER,
+            START,
+            vendor_totals(&[("MIKROTIK", 1_000_000.0, 100.0), ("BNG", 5_000.0, 10.0)]),
+        );
+        assert!(
+            fake.subjects(START).is_empty(),
+            "history before the monitor started"
+        );
+        // MikroTik: 10,000 more, 10 quarantined. BNG: 60 parsed, 140 quarantined: 70% of 200.
+        fake.answer(
+            WORKER,
+            START + MINUTE,
+            vendor_totals(&[("MIKROTIK", 1_009_990.0, 110.0), ("BNG", 5_060.0, 150.0)]),
+        );
+        let outcome = fake.evaluate(START + MINUTE);
+        assert_eq!(outcome.findings.len(), 1, "{:?}", outcome.findings);
+        assert_eq!(outcome.findings[0].subject, "BNG");
+        assert!(
+            outcome.findings[0]
+                .summary
+                .starts_with("BNG: 70.0% of 200 records in 5 min"),
+            "{}",
+            outcome.findings[0].summary
+        );
+        // Five quiet minutes later the window has moved on.
+        fake.answer(
+            WORKER,
+            START + 7 * MINUTE,
+            vendor_totals(&[("MIKROTIK", 1_019_990.0, 110.0), ("BNG", 5_560.0, 150.0)]),
+        );
+        assert!(fake.subjects(START + 7 * MINUTE).is_empty());
+    }
+
+    #[test]
+    fn vendor_unparsed_needs_min_records_ignores_restarts_and_unknown_devices() {
+        let rule = "  - {id: vendor_unparsed, check: vendor_unparsed, condition: {above: 20, window_seconds: 300, min_records: 100}, severity: warning, notify: [noc]}\n";
+        let mut fake = Fake::new(rule);
+        fake.answer(
+            WORKER,
+            START,
+            vendor_totals(&[("BNG", 0.0, 0.0), ("UNSPECIFIED", 0.0, 0.0)]),
+        );
+        // 50 of 60 quarantined: too few records to count. Unknown devices are never a vendor.
+        fake.answer(
+            WORKER,
+            START + MINUTE,
+            vendor_totals(&[("BNG", 10.0, 50.0), ("UNSPECIFIED", 0.0, 10_000.0)]),
+        );
+        assert!(fake.subjects(START + MINUTE).is_empty());
+        // A restart: the counters drop. Never read as a burst.
+        fake.answer(
+            WORKER,
+            START + 2 * MINUTE,
+            vendor_totals(&[("BNG", 0.0, 5.0), ("UNSPECIFIED", 0.0, 0.0)]),
+        );
+        assert!(fake.subjects(START + 2 * MINUTE).is_empty());
+        // 30 more quarantined: 10 parsed and 80 quarantined, still under 100 records. A vendor whose series first
+        // appear after the monitor started counts from them.
+        fake.answer(
+            WORKER,
+            START + 3 * MINUTE,
+            vendor_totals(&[
+                ("BNG", 0.0, 35.0),
+                ("UNSPECIFIED", 0.0, 0.0),
+                ("OTHER", 0.0, 0.0),
+            ]),
+        );
+        let outcome = fake.evaluate(START + 3 * MINUTE);
+        assert!(outcome.findings.is_empty(), "{:?}", outcome.findings);
+        // 30 more: 110 of 120 quarantined, 91.7%. The unknown devices' 50,000 are not a vendor's.
+        fake.answer(
+            WORKER,
+            START + 4 * MINUTE,
+            vendor_totals(&[
+                ("BNG", 0.0, 65.0),
+                ("UNSPECIFIED", 0.0, 50_000.0),
+                ("OTHER", 0.0, 0.0),
+            ]),
+        );
+        let outcome = fake.evaluate(START + 4 * MINUTE);
+        assert_eq!(outcome.findings.len(), 1, "{:?}", outcome.findings);
+        assert!(
+            outcome.findings[0]
+                .summary
+                .starts_with("BNG: 91.7% of 120 records"),
+            "{}",
+            outcome.findings[0].summary
+        );
     }
 
     #[test]

@@ -74,6 +74,16 @@ rules:
     condition: {above: 20, window_seconds: 300, min_records: 1000, for_seconds: 300}
     severity: warning
     notify: [noc]
+    inhibits: [VendorUnparsed]
+  # One vendor's lines stop parsing (a firmware change, IPv6 on the BNG: ADR 0033) while the other vendors keep
+  # the overall share low. QuarantineSpike suppresses it while the overall share is high. The threshold and the
+  # minimum are a starting point, to be tuned on the pilot.
+  - id: vendor_unparsed
+    description: More than 20% of one vendor's records in 5 minutes were quarantined
+    check: vendor_unparsed
+    condition: {above: 20, window_seconds: 300, min_records: 100, for_seconds: 300}
+    severity: warning
+    notify: [noc]
   - id: nat_pool_mismatch
     description: A record's NAT IP is outside its device's configured pools
     check: nat_pool_mismatch

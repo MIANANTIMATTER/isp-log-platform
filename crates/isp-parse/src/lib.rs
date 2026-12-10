@@ -88,7 +88,7 @@ fn admission_limits(args: &Args) -> AdmissionLimits {
 
 fn directory(args: &Args) -> Result<FileDirectory, CliError> {
     match &args.mode {
-        Mode::Measure { timezone } => FileDirectory::measure(timezone),
+        Mode::Measure { timezone, vendor } => FileDirectory::measure(timezone, *vendor),
         Mode::Device {
             inventory,
             device_id,
@@ -173,7 +173,14 @@ impl Pipeline<'_> {
                 break;
             };
             unterminated = !info.terminated;
-            let raw = reader.line();
+            let mut raw = reader.line();
+            // A sample copied through Windows ends its lines in CR LF. Counted always; dropped only on request.
+            if info.terminated && raw.last() == Some(&b'\r') && raw.len() as u64 == info.total_len {
+                self.stats.lines_ending_cr += 1;
+                if self.args.strip_cr {
+                    raw = &raw[..raw.len() - 1];
+                }
+            }
             let ingest = IngestContext {
                 stream: &stream,
                 position: info.offset,

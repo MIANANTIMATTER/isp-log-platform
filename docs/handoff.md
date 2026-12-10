@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part B1 (the BNG parser) with the CI changes; next B2
+# Handoff: Phase 2, part B2 (BNG sessions at search time, per-vendor counters, the sample command); next B3
 
 ## Exact state (9 Dec 2026)
 
@@ -47,14 +47,24 @@
   - **How it runs (owner, 9 Dec 2026, with CI minutes back):** B1, B2 and B3 one at a time. Each is tested locally
     first, then pushed on its own with its CI result reported (gate and not-gate jobs separately), then a stop for
     the owner's "go". This replaces "one push at the end".
-  - **B1 (this part, 9 Dec 2026):** the parser. `parser-core` passes the RFC 5424 MSGID, the
+  - **B1 (`3f83dd8`, 9 Dec 2026):** CI green on every job (run 48384713841), reported in the conversation. The parser. `parser-core` passes the RFC 5424 MSGID, the
     structured data and the device's zone to parsers, and quarantines a record cut inside its structured data as
     `TRUNCATED_MESSAGE` (all vendors); the inventory's `identity.reported_name_field` (`tag` by default,
     `hostname` for BNG; one field per source; archive and audit lookups try both); the new crate `parser-bng`
     (`bng-nat-session` 0.1.0) registered in the worker and `isp-parse`; `SUBSCRIBER_REF_SOURCE_BNG_USERNAME`;
     fictional fixtures `tests/fixtures/bng/` from `scripts/gen_bng_fixtures.py`; the fuzz target sends `NAT` lines
-    to the BNG parser; `dev-bng-01` in the example inventory is enabled with the BNG parser. Next: B2 after the
-    owner's "go".
+    to the BNG parser; `dev-bng-01` in the example inventory is enabled with the BNG parser.
+  - **B2 (this part, 10 Dec 2026):**
+    - `search_core::sessions`: `NAT_SESSION` `CREATE`/`DELETE` records paired into intervals at search time (ADR
+      0033 decision 7): full tuple and ICMP query ids as the key, session-time order, unknown bounds unbounded,
+      duplicates merged. Not yet called by a search: 2.3b does that, with the maximum session length.
+    - Worker counters per vendor (`isp_worker_vendor_records_total{vendor,outcome}`,
+      `isp_worker_vendor_quarantine_reason_total{vendor,reason}`) and the monitor check `vendor_unparsed`, shipped
+      in `configs/alert-rules.example.yaml` (20% in 5 minutes, at least 100 records; `QuarantineSpike` suppresses
+      it).
+    - `isp-parse --measure --vendor bng`, with `--strip-cr` and a count of CR LF lines, session-time offsets and
+      events with a username (no values). Run once on the real sample; the counts are in ADR 0033.
+    - Next: B3 (BNG lines in the pipeline gate) after the owner's "go".
   - **The real sample** is read in place, outside the repository, with counts only.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`

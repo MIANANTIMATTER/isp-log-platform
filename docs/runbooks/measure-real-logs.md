@@ -117,6 +117,21 @@ about the remaining files, so restart it on a smaller input.
 `--measure` assumes router clocks and archive paths are in `Asia/Karachi`. If that is wrong, use
 `--timezone <zone>` and `--archive-timezone <zone>`.
 
+### BNG lines (ADR 0033)
+
+`--measure --vendor bng` reads the lines with the BNG parser instead of MikroTik's. The summary adds, with no
+values:
+
+| Line in the summary | What it tells us |
+|---|---|
+| `session time minus header time` | For each `DELETE` (SDEL), how far its `time` field is from the header time: almost all should be `within 1 s`. If not, the zone is wrong (`--timezone`). For each `CREATE` (SADD), the distance is about the session's length, because the BNG writes it when the session closes: this informs the maximum session length for search (2.3b) |
+| `events with a subscriber reference` | Lines with a `USERNAME`. The usernames are personal data and are never printed |
+| `lines ending in CR LF` | The file went through Windows. Add `--strip-cr` to read the lines without the CR; the archive itself never has them |
+| `quarantine reasons: UNSUPPORTED_FORMAT` | IPv6 or an unknown protocol or message type (D-41) |
+
+A sample outside the archive layout needs `--receive-time`. Give one after the sample's last line; the
+`LATE_ARRIVAL` flags it causes are expected and mean nothing here.
+
 Exit codes: `0` ok, `1` I/O error, `2` usage or config error, `3` output limit reached, `4` counts
 did not reconcile.
 

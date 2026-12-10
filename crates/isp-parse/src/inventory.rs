@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::CliError;
+use crate::args::MeasureVendor;
 use common::canonical::v1::Vendor;
 use inventory::{PlatformSettings, Snapshot, load_inventory};
 use jiff::tz::TimeZone;
@@ -14,9 +16,6 @@ use parser_core::envelope::parse_header;
 use parser_core::{
     DeviceContext, DeviceDirectory, DeviceLookup, NameField, ReportedNames, SourceInfo,
 };
-use parser_mikrotik::{PARSER_ID, PARSER_VERSION};
-
-use crate::CliError;
 
 /// Source address used when a line has no matched device. Archive lines have no sender address;
 /// this marks the record as read from the local log server.
@@ -57,19 +56,31 @@ impl FileDirectory {
     ///
     /// # Errors
     /// Fails if the timezone is unknown.
-    pub fn measure(timezone: &str) -> Result<Self, CliError> {
+    pub fn measure(timezone: &str, parser: MeasureVendor) -> Result<Self, CliError> {
         let zone =
             TimeZone::get(timezone).map_err(|_| config(format!("unknown timezone {timezone}")))?;
+        let (vendor, parser_id, parser_version) = match parser {
+            MeasureVendor::Mikrotik => (
+                Vendor::Mikrotik,
+                parser_mikrotik::PARSER_ID,
+                parser_mikrotik::PARSER_VERSION,
+            ),
+            MeasureVendor::Bng => (
+                Vendor::Bng,
+                parser_bng::PARSER_ID,
+                parser_bng::PARSER_VERSION,
+            ),
+        };
         Ok(Self {
             devices: vec![Device {
                 context: DeviceContext {
                     tenant_id: "tenant-measure".to_owned(),
                     device_id: "dev-measure".to_owned(),
                     hostname: "measure".to_owned(),
-                    vendor: Vendor::Mikrotik,
+                    vendor,
                     model: String::new(),
-                    parser_id: PARSER_ID.to_owned(),
-                    parser_version: PARSER_VERSION.to_owned(),
+                    parser_id: parser_id.to_owned(),
+                    parser_version: parser_version.to_owned(),
                     timezone: Some(zone),
                     clock_skew_tolerance_seconds: 300,
                     admission: AdmissionPolicy::default(),
@@ -81,7 +92,7 @@ impl FileDirectory {
             any_name: true,
             single_device: true,
             tenant_id: "tenant-measure".to_owned(),
-            vendor: Vendor::Mikrotik,
+            vendor,
             snapshot: None,
         })
     }

@@ -14,7 +14,7 @@ isp-parse: offline, read-only parser for measuring real log files
 
 USAGE:
   Measure without an inventory (counts only, unless --out/--quarantine are given):
-    isp-parse --measure --input <file-or-dir> [--input ...] [--report report.json]
+    isp-parse --measure [--vendor bng] --input <file-or-dir> [--input ...] [--report report.json]
 
   One router per file:
     isp-parse --device <id> --input <file> --out events.jsonl --quarantine q.jsonl
@@ -25,6 +25,9 @@ USAGE:
 OPTIONS:
   --inventory <path>           Device inventory [default: configs/devices.yaml]
   --timezone <iana>            Router clock zone for --measure [default: Asia/Karachi]
+  --vendor <mikrotik|bng>      Parser for --measure [default: mikrotik]
+  --strip-cr                   With --measure: drop a CR before each LF (a sample copied through Windows;
+                               archive lines never end in CR). Lines ending in CR are counted either way.
   --archive-timezone <iana>    Zone of YYYY/MM/DD/HH/MM.log paths [default: Asia/Karachi]
   --receive-time <rfc3339>     Receive time for files outside the archive layout
   --report <path>              Write the full JSON report (contains router names)
@@ -46,6 +49,15 @@ EXIT CODES:
   0 ok   1 I/O error   2 usage or config error   3 output limit reached   4 counts did not reconcile
 ";
 
+/// The parser `--measure` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasureVendor {
+    /// `mikrotik-firewall-nat`.
+    Mikrotik,
+    /// `bng-nat-session` (ADR 0033).
+    Bng,
+}
+
 /// How routers are identified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -53,6 +65,8 @@ pub enum Mode {
     Measure {
         /// Router clock zone.
         timezone: String,
+        /// Parser.
+        vendor: MeasureVendor,
     },
     /// All lines belong to one inventory device.
     Device {
@@ -101,6 +115,8 @@ pub struct Args {
     pub late_window_seconds: i64,
     /// Per-device metrics output.
     pub metrics_out: Option<PathBuf>,
+    /// Drop a CR before each LF (`--measure` only).
+    pub strip_cr: bool,
 }
 
 /// What the command line asks for.
@@ -163,6 +179,8 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
     let mut admission = None;
     let mut late_window_seconds: i64 = 86_400;
     let mut metrics_out = None;
+    let mut vendor = None;
+    let mut strip_cr = false;
 
     while let Some(arg) = it.next() {
         let flag = arg
@@ -201,6 +219,14 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
             }
             "--late-window-seconds" => late_window_seconds = number(&mut it, flag)?,
             "--metrics-out" => metrics_out = Some(PathBuf::from(value(&mut it, flag)?)),
+            "--vendor" => {
+                vendor = Some(match text(&mut it, flag)?.as_str() {
+                    "mikrotik" => MeasureVendor::Mikrotik,
+                    "bng" => MeasureVendor::Bng,
+                    _ => return Err(usage("--vendor must be mikrotik or bng")),
+                });
+            }
+            "--strip-cr" => strip_cr = true,
             other => return Err(usage(format!("unknown argument: {other}"))),
         }
     }
@@ -239,8 +265,16 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
         }
         let timezone = timezone.unwrap_or_else(|| "Asia/Karachi".to_owned());
         check_zone(&timezone, "--timezone")?;
-        Mode::Measure { timezone }
+        Mode::Measure {
+            timezone,
+            vendor: vendor.unwrap_or(MeasureVendor::Mikrotik),
+        }
     } else {
+        if vendor.is_some() || strip_cr {
+            return Err(usage(
+                "--vendor and --strip-cr are only for --measure; the inventory sets each device's parser",
+            ));
+        }
         if timezone.is_some() {
             return Err(usage(
                 "--timezone is only for --measure; the inventory sets each device's zone",
@@ -278,5 +312,6 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, CliError
         admission,
         late_window_seconds,
         metrics_out,
+        strip_cr,
     })))
 }

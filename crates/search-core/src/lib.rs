@@ -7,10 +7,13 @@
 //! - **Opening a segment** (part 2.1b, `segment_file`): the catalog's path, resolved by the kernel below the data
 //!   root; the file's size and Parquet footer checked against the catalog row; its row groups with their rows and
 //!   exact event-time ranges. A segment that fails is reported as unavailable, with the reason.
+//! - **Session intervals** (Part B2, `sessions`, ADR 0033): `NAT_SESSION` `CREATE` and `DELETE` records paired by
+//!   their full tuple in session-time order; an unknown start or end is unbounded, never guessed.
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod prune;
 pub mod segment_file;
+pub mod sessions;
 
 pub use prune::{
     LONGEST_WINDOW_NS, MAX_EVENT_TYPES, MAX_SEGMENTS, MAX_TENANTS, PruneError, PruneRequest,
@@ -20,3 +23,4 @@ pub use segment_file::{
     DEFAULT_MAX_FOOTER_BYTES, DataRoot, Reason, RowGroupInfo, SegmentFile, Unavailable,
     check_relative_path,
 };
+pub use sessions::{Paired, SessionInterval, SessionKey, pair};

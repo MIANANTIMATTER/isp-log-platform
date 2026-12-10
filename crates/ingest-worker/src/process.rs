@@ -66,6 +66,15 @@ pub struct Processed {
     pub output: Output,
     /// What the line adds to the per-device counters, once its transaction commits.
     pub observation: Observation,
+    /// The record's vendor number (`Vendor`), for the per-vendor counters; unspecified when no device matched.
+    pub vendor: i32,
+}
+
+fn vendor_of(outcome: &ParseOutcome) -> i32 {
+    match outcome {
+        ParseOutcome::Event(e) => e.vendor,
+        ParseOutcome::Quarantine(q) => q.vendor,
+    }
 }
 
 fn broker_time(ms: Option<i64>) -> Timestamp {
@@ -139,6 +148,7 @@ fn invalid_envelope(
     };
     let outcome = quarantine_invalid_envelope(raw, raw_length, &ingest, &engine.limits, detail);
     let observation = Observation::new(&outcome, &ingest);
+    let vendor = vendor_of(&outcome);
     Processed {
         partition: record.partition,
         offset: record.offset,
@@ -149,6 +159,7 @@ fn invalid_envelope(
             inner.as_ref().map_or("", |e| e.ingest_id.as_str()),
         ),
         observation,
+        vendor,
     }
 }
 
@@ -192,11 +203,13 @@ pub fn process(engine: &Engine<'_>, stream: &str, record: &RawRecord) -> Process
         .then(|| archive_ref::build(&receive, engine.archive_zone, raw))
         .flatten();
     let observation = Observation::new(&outcome, &ingest);
+    let vendor = vendor_of(&outcome);
     Processed {
         partition: record.partition,
         offset: record.offset,
         ingest_id: receipt_key(&envelope.ingest_id, envelope.replay_generation),
         output: encode(outcome, reference, &envelope.ingest_id),
         observation,
+        vendor,
     }
 }

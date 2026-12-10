@@ -12,6 +12,7 @@ name = "search_core"
 path = "src/lib.rs"
 
 [dependencies]
+common.workspace = true
 parquet.workspace = true
 postgres.workspace = true
 rustix.workspace = true
@@ -20,6 +21,5 @@ sha2.workspace = true
 
 [dev-dependencies]
 catalog.workspace = true
-common.workspace = true
 pbjson-types.workspace = true
 serde_json.workspace = true
