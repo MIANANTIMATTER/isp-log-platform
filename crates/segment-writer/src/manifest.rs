@@ -6,11 +6,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use arrow_array::{Array, TimestampNanosecondArray};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::statistics::Statistics;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,6 +95,24 @@ pub struct Manifest {
     /// True if only a checkpoint transaction may register this segment (ADR 0021).
     #[serde(default)]
     pub checkpointed: bool,
+    /// The file's page-index region and its SHA-256 (ADR 0012, step 5). `None` for segments written
+    /// before part 2.2b, and for a file without a page index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_index: Option<PageIndexRegion>,
+}
+
+/// The bytes of a Parquet file that hold its page index: every column index and offset index, which the
+/// writer puts together between the last row group and the footer. Parquet has no checksum over them, so a
+/// damaged min/max could prune a page that holds a match; search checks this hash before it trusts the page
+/// index (ADR 0012, step 5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageIndexRegion {
+    /// First byte of the region in the file.
+    pub offset: u64,
+    /// Length of the region in bytes.
+    pub length: u64,
+    /// SHA-256 of the region's bytes, in lowercase hex.
+    pub sha256: String,
 }
 
 /// Facts read back from a Parquet file.
@@ -275,6 +295,92 @@ pub fn receive_time_range(path: &Path) -> Result<Option<(i64, i64)>, SegmentErro
     Ok(range)
 }
 
+/// The page-index region of a file from its footer: from the first column or offset index to the end of the
+/// last. `None` if no column chunk has either.
+///
+/// # Errors
+/// A region that is not inside the file, or index offsets and lengths that are negative.
+pub fn page_index_bounds(
+    metadata: &ParquetMetaData,
+    file_length: u64,
+) -> Result<Option<(u64, u64)>, String> {
+    let mut bounds: Option<(u64, u64)> = None;
+    for group in metadata.row_groups() {
+        for column in group.columns() {
+            let parts = [
+                (column.column_index_offset(), column.column_index_length()),
+                (column.offset_index_offset(), column.offset_index_length()),
+            ];
+            for (offset, length) in parts {
+                let (Some(offset), Some(length)) = (offset, length) else {
+                    continue;
+                };
+                let (Ok(start), Ok(length)) = (u64::try_from(offset), u64::try_from(length)) else {
+                    return Err("a page index has a negative offset or length".to_owned());
+                };
+                let end = start
+                    .checked_add(length)
+                    .ok_or_else(|| "a page index ends past the largest file size".to_owned())?;
+                bounds = Some(match bounds {
+                    Some((low, high)) => (low.min(start), high.max(end)),
+                    None => (start, end),
+                });
+            }
+        }
+    }
+    match bounds {
+        // The footer's length and magic take the last 8 bytes.
+        Some((_, end)) if end > file_length.saturating_sub(8) => {
+            Err("the page index runs into the footer or past the file".to_owned())
+        }
+        Some((start, end)) => Ok(Some((start, end - start))),
+        None => Ok(None),
+    }
+}
+
+/// SHA-256 of bytes, in lowercase hex.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+
+fn hex(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Reads a file's footer, finds its page-index region and hashes it (ADR 0012, step 5).
+///
+/// # Errors
+/// An unreadable file or footer, or a region outside the file.
+pub fn page_index_region(path: &Path) -> Result<Option<PageIndexRegion>, SegmentError> {
+    let file = File::open(path).map_err(|e| io("cannot open", path, e))?;
+    let length = file
+        .metadata()
+        .map_err(|e| io("cannot read", path, e))?
+        .len();
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .map_err(|e| verify_error(path, &format!("unreadable Parquet footer: {e}")))?;
+    let Some((offset, size)) =
+        page_index_bounds(&metadata, length).map_err(|e| verify_error(path, &e))?
+    else {
+        return Ok(None);
+    };
+    let mut bytes =
+        vec![0u8; usize::try_from(size).map_err(|_| verify_error(path, "page index too large"))?];
+    file.read_exact_at(&mut bytes, offset)
+        .map_err(|e| io("cannot read the page index of", path, e))?;
+    Ok(Some(PageIndexRegion {
+        offset,
+        length: size,
+        sha256: sha256_hex(&bytes),
+    }))
+}
+
 /// SHA-256 of a file, in lowercase hex, read with a bounded buffer.
 ///
 /// # Errors
@@ -292,12 +398,7 @@ pub fn sha256_file(path: &Path) -> Result<String, SegmentError> {
         }
         hasher.update(buffer.get(..n).unwrap_or_default());
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(hex(&hasher.finalize()))
 }
 
 /// Lists published manifests under `root`, sorted. In-progress files are never included.
@@ -370,6 +471,12 @@ pub fn verify_segment(manifest_path: &Path) -> Result<Manifest, SegmentError> {
     }
     if sha256_file(&parquet)? != manifest.sha256 {
         return Err(verify_error(&parquet, "checksum differs from the manifest"));
+    }
+    if manifest.page_index.is_some() && page_index_region(&parquet)? != manifest.page_index {
+        return Err(verify_error(
+            &parquet,
+            "page index region differs from the manifest",
+        ));
     }
     let facts = inspect_parquet(&parquet)?;
     if facts.rows != manifest.row_count {

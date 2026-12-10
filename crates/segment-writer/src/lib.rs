@@ -14,7 +14,9 @@ pub mod writer;
 
 use std::fmt;
 
-pub use manifest::{Manifest, list_manifests, read_events, verify_segment};
+pub use manifest::{
+    Manifest, PageIndexRegion, list_manifests, page_index_region, read_events, verify_segment,
+};
 pub use writer::{PublishSink, SegmentConfig, SegmentWriter, WriteSummary};
 
 /// A segment-writing failure.

@@ -231,7 +231,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 13));
+    assert_eq!((again.applied, again.version), (0, 14));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -274,7 +274,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (13, 13));
+    assert_eq!((report.applied, report.version), (14, 14));
 }
 
 #[test]
@@ -864,6 +864,42 @@ fn writer_registers_every_segment_after_publication() {
             bounds.get::<_, Option<i64>>(1),
             receive.iter().max().copied()
         );
+
+        // ADR 0012, step 5: the page-index region and its hash, exactly as in the manifest.
+        let region = manifest
+            .page_index
+            .clone()
+            .expect("the writer records a region");
+        let stored = admin
+            .query_one(
+                "SELECT page_index_offset, page_index_length, page_index_sha256 FROM isp_catalog.segments
+                 WHERE segment_id = $1::text::uuid",
+                &[&id],
+            )
+            .expect("region");
+        assert_eq!(stored.get::<_, Option<i64>>(0), Some(region.offset as i64));
+        assert_eq!(stored.get::<_, Option<i64>>(1), Some(region.length as i64));
+        assert_eq!(stored.get::<_, Option<String>>(2), Some(region.sha256));
+    }
+    // A region is all three values or none, inside the file, with a hex hash.
+    for sql in [
+        "UPDATE isp_catalog.segments SET page_index_sha256 = NULL",
+        "UPDATE isp_catalog.segments SET page_index_offset = NULL",
+        "UPDATE isp_catalog.segments SET page_index_offset = size_bytes",
+        "UPDATE isp_catalog.segments SET page_index_sha256 = 'not-hex'",
+    ] {
+        let refused = admin.batch_execute(&format!(
+            "{sql} WHERE segment_id = (SELECT segment_id FROM isp_catalog.segments LIMIT 1)"
+        ));
+        assert_eq!(
+            refused
+                .expect_err(sql)
+                .code()
+                .expect("database error")
+                .code(),
+            "23514",
+            "{sql}"
+        );
     }
     // The writer cannot change recorded bounds, and bounds are both set or both absent.
     let mut writer = db.login("catalog_writer");
@@ -1004,6 +1040,34 @@ fn reconciliation_reports_temp_and_orphan_files_and_never_deletes() {
     assert_eq!(report.registered, 0);
     assert!(report.needs_attention());
     assert_eq!(db.files(), before, "evidence must never be deleted");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_segment_from_before_2_2b_registers_without_a_page_index_region() {
+    let db = TestDb::new("noregion");
+    db.add_tenant();
+    db.publish(db.root());
+    let manifests = list_manifests(&db.root()).expect("list");
+    for path in &manifests {
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).expect("read")).expect("json");
+        json.as_object_mut()
+            .expect("object")
+            .remove("page_index")
+            .expect("the writer records a region");
+        fs::write(path, serde_json::to_vec_pretty(&json).expect("json")).expect("write");
+    }
+    let mut client = db.login("catalog_writer");
+    let report = reconcile(&mut client, &db.root(), &apply()).expect("reconcile");
+    assert_eq!(report.registered, manifests.len() as u64);
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM isp_catalog.segments
+             WHERE page_index_offset IS NULL AND page_index_length IS NULL AND page_index_sha256 IS NULL"
+        ),
+        manifests.len() as i64
+    );
 }
 
 #[test]
@@ -1182,7 +1246,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=13 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=14 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

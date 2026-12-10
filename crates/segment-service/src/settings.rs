@@ -41,6 +41,12 @@ struct SegmentsDoc {
     max_file_size_mib: u64,
     zstd_level: i32,
     writer_shards: u32,
+    #[serde(default = "default_data_page_rows")]
+    data_page_rows: usize,
+}
+
+fn default_data_page_rows() -> usize {
+    segment_writer::writer::DEFAULT_DATA_PAGE_ROWS
 }
 
 #[derive(Deserialize)]
@@ -134,6 +140,7 @@ impl ServiceSettings {
         segments.target_file_bytes = doc.segments.target_file_size_mib * MIB;
         segments.max_file_bytes = doc.segments.max_file_size_mib * MIB;
         segments.zstd_level = doc.segments.zstd_level;
+        segments.data_page_rows = doc.segments.data_page_rows;
         segments.max_batch_events = doc.queues.max_batch_events;
         segments.max_batch_bytes = doc.queues.max_batch_bytes;
         segments.max_buffered_bytes = s.max_buffered_bytes;

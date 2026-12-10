@@ -154,16 +154,28 @@ pub(crate) fn insert(
     let rows = to_i64(m.row_count, "row count")?;
     let raw = to_i64(m.raw_log_bytes, "raw bytes")?;
     let sequence = to_i64(m.sequence, "sequence")?;
+    let page_index_offset = m
+        .page_index
+        .as_ref()
+        .map(|r| to_i64(r.offset, "page index offset"))
+        .transpose()?;
+    let page_index_length = m
+        .page_index
+        .as_ref()
+        .map(|r| to_i64(r.length, "page index length"))
+        .transpose()?;
+    let page_index_sha256 = m.page_index.as_ref().map(|r| r.sha256.as_str());
     let inserted = tx.query_opt(
         "INSERT INTO isp_catalog.segments (
             tenant_id, event_type, schema_version, segment_format_version, window_start,
             window_minutes, is_late, event_time_min_ns, event_time_max_ns, relative_path,
             size_bytes, row_count, row_groups, raw_log_bytes, sha256, codec, zstd_level,
             writer_id, writer_sequence, parser_versions, idempotency_key,
-            receive_time_min_ns, receive_time_max_ns
+            receive_time_min_ns, receive_time_max_ns, page_index_offset, page_index_length,
+            page_index_sha256
          ) VALUES (
             $1, $2, $3, $4, to_timestamp($5::bigint), $6, $7, $8, $9, $10, $11, $12, $13, $14,
-            $15, $16, $17, $18, $19, $20, $21, $22, $23
+            $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26
          ) ON CONFLICT DO NOTHING RETURNING segment_id::text",
         &[
             &m.tenant_id,
@@ -189,6 +201,9 @@ pub(crate) fn insert(
             &key,
             &item.receive_time.map(|(low, _)| low),
             &item.receive_time.map(|(_, high)| high),
+            &page_index_offset,
+            &page_index_length,
+            &page_index_sha256,
         ],
     )?;
     let Some(row) = inserted else {

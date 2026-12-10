@@ -28,6 +28,7 @@ OPTIONS:
   --zstd-level <1-22>             Compression level [default: 3]
   --allowed-lateness-seconds <n>  Keep a window open this long [default: 300]
   --max-batch-events <n>          Rows per sorted row group [default: 50000]
+  --data-page-rows <n>            Rows per data page at most, 128-100000 [default: 1024]
   --max-output-mib <n>            Cap on all output [default: 102400]
   --writer-id <id>                Writer id in file names [default: w1]
   --report <path>                 Write the full JSON report
@@ -116,6 +117,7 @@ pub fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Command, SegmentE
                 defaults.allowed_lateness_seconds = number(&mut it, flag)?;
             }
             "--max-batch-events" => defaults.max_batch_events = number(&mut it, flag)?,
+            "--data-page-rows" => defaults.data_page_rows = number(&mut it, flag)?,
             "--max-output-mib" => output_mib = number(&mut it, flag)?,
             "--writer-id" => {
                 defaults.writer_id = value(&mut it, flag)?

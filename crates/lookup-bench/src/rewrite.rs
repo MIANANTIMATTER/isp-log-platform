@@ -230,6 +230,7 @@ fn rewrite_one(
     let size_after = fs::metadata(&target).map_err(|e| fail(&e))?.len();
     let manifest = segment_writer::Manifest {
         sha256: sha256_file(&target).map_err(|e| fail(&e))?,
+        page_index: segment_writer::page_index_region(&target).map_err(|e| fail(&e))?,
         size_bytes: size_after,
         column_bytes: facts.column_bytes,
         ..m.clone()

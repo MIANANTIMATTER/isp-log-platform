@@ -142,6 +142,7 @@ segments:                          # ADR 0005, ADR 0007
   max_file_size_mib: 512
   zstd_level: 3                    # benchmark
   row_group_target_mib: 128        # benchmark
+  data_page_rows: 1024             # ADR 0012: small pages for page-index lookups (128-100000)
   sort_keys: [public_ip, public_port, protocol, event_time_utc]   # ADR 0021: the CGNAT search key
   writer_shards: 4
 

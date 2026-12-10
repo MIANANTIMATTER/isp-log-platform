@@ -69,8 +69,13 @@ It is **searchable only after that commit**. Evidence is never deleted automatic
 
 ## 4. Columns
 
-Compression is Zstandard (default level 3). Page-level statistics are enabled. `raw_message` and
-`ingest_position` skip dictionary encoding, and `ingest_position` uses delta encoding.
+Compression is Zstandard (default level 3). Page-level statistics are enabled, so every file has a page index
+(column index and offset index). `raw_message`, `ingest_position` and `public_port` skip dictionary encoding;
+`ingest_position` and `public_port` use delta encoding. Data pages hold at most `segments.data_page_rows` rows
+(default 1,024, bounds 128 to 100,000), so a lookup decodes few rows through the page index (ADR 0012, part 2.2b1).
+These are writer settings only: the schema, the columns and the format version are unchanged, and files written
+before keep their 20,000-row pages and `public_port` dictionary; having no page-index checksum, they are searched
+with row-group statistics only (owner, 10 Dec 2026, decision B, part 2.2b2).
 
 | Group | Columns | Parquet representation |
 |---|---|---|
@@ -115,6 +120,14 @@ tenant, event type, window, `late`, exact event-time bounds, codec and level, wr
 parser versions, input stream offset ranges, raw log bytes and compressed bytes per column. The
 catalog registers these fields. v2 adds `checkpointed`, which is true when only a writer checkpoint may
 register the segment. A v1 manifest without it reads as false.
+
+**`page_index` (part 2.2b1, ADR 0012 step 5):** the `offset` and `length` of the file's page-index region (every
+column index and offset index, which the writer puts between the last row group and the footer) and the region's
+`sha256`. Parquet has no checksum over the page index, and a damaged min/max could skip a page that holds a match;
+search checks this hash before it trusts the page index (part 2.2b2). The catalog stores the three values
+(migration 14; all three or none). `verify_segment` and reconciliation refuse a file whose region differs. Older
+manifests have no `page_index`, verify as before, register with none, and are searched with row-group statistics
+only (ADR 0012, step 6).
 
 ## 5a. What search checks before reading a file (part 2.1b)
 
@@ -164,3 +177,4 @@ skipped silently and never read.
 |---|---|---|
 | 1 | 1.4 | First layout. Rows sorted by `event_time_utc` |
 | 2 | 1.9 | Rows sorted by `public_ip`, `public_port`, `protocol`, `event_time_utc`. Manifest field `checkpointed`. `.superseded/` (ADR 0021) |
+| 2 | 2.2b1 | No format change. Writer settings: data pages of at most 1,024 rows, `public_port` delta-encoded without a dictionary. Optional manifest field `page_index` (ADR 0012) |

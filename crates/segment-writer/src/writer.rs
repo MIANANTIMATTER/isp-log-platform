@@ -19,7 +19,8 @@ use serde::Serialize;
 
 use crate::SegmentError;
 use crate::manifest::{
-    INPROGRESS_DIR, InputRange, MANIFEST_SUFFIX, Manifest, inspect_parquet, sha256_file,
+    INPROGRESS_DIR, InputRange, MANIFEST_SUFFIX, Manifest, inspect_parquet, page_index_region,
+    sha256_file,
 };
 use crate::schema::{self, SEGMENT_FORMAT_VERSION, SORT_COLUMNS, segment_schema, to_nanos};
 
@@ -60,7 +61,16 @@ pub struct SegmentConfig {
     pub max_message_bytes: usize,
     /// Mark segments so that only a checkpoint transaction may register them (ADR 0021).
     pub checkpointed: bool,
+    /// Rows per data page at most (ADR 0012): small pages let a lookup decode few rows through the page index.
+    pub data_page_rows: usize,
 }
+
+/// Bounds of [`SegmentConfig::data_page_rows`].
+pub const DATA_PAGE_ROWS: std::ops::RangeInclusive<usize> = 128..=100_000;
+/// Default of [`SegmentConfig::data_page_rows`] (ADR 0012, measured in part 2.2a2b).
+pub const DEFAULT_DATA_PAGE_ROWS: usize = 1_024;
+/// Rows the Parquet writer takes at a time; a page can end only between such batches.
+const WRITE_BATCH_ROWS: usize = 1_024;
 
 impl SegmentConfig {
     /// Defaults from `configs/platform.example.yaml`.
@@ -81,6 +91,7 @@ impl SegmentConfig {
             max_total_bytes: 100 * 1024 * 1024 * 1024,
             max_message_bytes: 8192,
             checkpointed: false,
+            data_page_rows: DEFAULT_DATA_PAGE_ROWS,
         }
     }
 
@@ -118,6 +129,9 @@ impl SegmentConfig {
         }
         if !(0..=86_400).contains(&self.allowed_lateness_seconds) {
             return usage("allowed lateness must be between 0 and 86400 seconds");
+        }
+        if !DATA_PAGE_ROWS.contains(&self.data_page_rows) {
+            return usage("data page rows must be between 128 and 100000");
         }
         Ok(())
     }
@@ -448,6 +462,14 @@ impl SegmentWriter {
                 ColumnPath::from("ingest_position"),
                 Encoding::DELTA_BINARY_PACKED,
             )
+            // ADR 0012: a lookup reads `public_port` page by page; a dictionary page would be read with each.
+            .set_column_dictionary_enabled(ColumnPath::from("public_port"), false)
+            .set_column_encoding(
+                ColumnPath::from("public_port"),
+                Encoding::DELTA_BINARY_PACKED,
+            )
+            .set_data_page_row_count_limit(self.config.data_page_rows)
+            .set_write_batch_size(self.config.data_page_rows.min(WRITE_BATCH_ROWS))
             .set_key_value_metadata(Some(metadata))
             .build())
     }
@@ -659,8 +681,9 @@ impl SegmentWriter {
             )));
         }
 
-        // 3. Checksum.
+        // 3. Checksums: the whole file, and its page-index region (ADR 0012).
         let sha256 = sha256_file(&temp_path)?;
+        let page_index = page_index_region(&temp_path)?;
         let size_bytes = fs::metadata(&temp_path)
             .map_err(|e| io("cannot read", &temp_path, e))?
             .len();
@@ -721,6 +744,7 @@ impl SegmentWriter {
             raw_log_bytes,
             column_bytes: facts.column_bytes.clone(),
             checkpointed: self.config.checkpointed,
+            page_index,
         };
         let manifest_temp = self.inprogress.join(format!("{name}{MANIFEST_SUFFIX}.tmp"));
         let json = serde_json::to_vec_pretty(&manifest)

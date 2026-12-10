@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part B3 (BNG lines in the pipeline gate); Part B done, next 2.2b after the owner's "go"
+# Handoff: Phase 2, part 2.2b1 (writer page settings and the page-index region checksum); next 2.2b2 after the owner's "go"
 
 ## Exact state (9 Dec 2026)
 
@@ -78,7 +78,16 @@
       differ, the template changes.
     - **The real file** (`test.log`, about 1 GB, mixed devices) is read in place, streamed, counts only; its header
       shapes are in ADR 0033. It is a flat export, never used for the byte-exact archive check.
-  - **Part B is done.** Next: 2.2b, only after the owner's "go".
+  - **Part B is done:** B3 `a68d65a`, CI run 48601074393 green on every job.
+- **2.2b (owner's go, 10 Dec 2026), in three sub-parts, each pushed and stopped for the owner's "go":**
+  - **2.2b1 (this part):** the writer writes data pages of at most `segments.data_page_rows` rows (default 1,024)
+    and `public_port` delta-encoded without a dictionary; the manifest and the catalog (migration 14) record the
+    page-index region's SHA-256, and `verify_segment` checks it. Details in ADR 0012, "Built in part 2.2b1".
+  - **Next, 2.2b2:** selective page-index reads in `search-core`, the byte-bounded cache, merged reads, the region
+    check on first load and the fallbacks. **Owner, 10 Dec 2026, decision B:** a segment with no region hash
+    (written before 2.2b) is read with row-group statistics only, never its unchecked page index; a 2.2b2 test
+    shows such a file's answer equals a full scan.
+  - **Then 2.2b3:** metrics and the periodic whole-file SHA-256 scrub.
   - **The real sample** is read in place, outside the repository, with counts only.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`

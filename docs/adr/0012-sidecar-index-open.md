@@ -78,6 +78,9 @@ segment writer. Each copy had the same rows and row groups, and every answer was
 6. **Fallback, never wrong or empty:**
    - **no page index:** a file without one (or failing step 5) is read with row-group statistics, whole column
      chunks;
+   - **no region hash (owner, 10 Dec 2026, decision B):** a segment written before part 2.2b has no page-index
+     checksum, so its page index cannot be checked. It is read with row-group statistics only, never with its
+     unchecked page index: correct, and slower;
    - **failed 2.1b checks:** the file is `segment_unavailable` and the answer says so (ADR 0030).
 
 ## What part 2.2b builds instead of a sidecar
@@ -90,12 +93,34 @@ The spec's 2.2b items, mapped to this decision:
   - **tests:** a file without a page index, a file whose page-index region is changed (the checksum must catch
     it, and the answer must still equal a full scan), and an undecodable page index.
 - **A rebuild command:** not needed for new files.
-  - **Older files:** segments written before 2.2b keep their 20,000-row pages and are searched with their page
-    index (measured: 2.33 M rows per lookup instead of 0.27 M).
+  - **Older files:** segments written before 2.2b keep their 20,000-row pages and have no region hash. They are
+    searched with row-group statistics only (owner, 10 Dec 2026, decision B; step 6): about 5.9 M rows decoded
+    per exact lookup, against 2.33 M through their own page index and 0.27 M for a file written by 2.2b
+    (measured in 2.2a2a and 2.2a2b on the same data). No real data written before 2.2b exists yet.
   - **Not proposed:** rewriting published segments. It would replace files the catalog has registered, with new
     checksums, so it is the owner's decision.
 - **Metrics:** per search, the files, row groups, pages, rows decoded, bytes and read requests; fallbacks by reason;
   page-index checksum failures; cache size and hits.
+
+### Built in part 2.2b1 (10 Dec 2026): the writer and the catalog
+
+- **Writer settings (step 3):** `segments.data_page_rows` in `platform.yaml` (optional, default 1,024, bounds 128 to
+  100,000; `--data-page-rows` on `isp-segment`); `public_port` without a dictionary, `DELTA_BINARY_PACKED`. The
+  schema, the columns and the format version are unchanged.
+- **The region checksum at publication (step 5):** the writer reads the closed file's footer, takes the byte range
+  from the first column or offset index to the end of the last, hashes it, and writes `page_index` (`offset`,
+  `length`, `sha256`) into the manifest. The catalog stores it (migration 14: all three values or none, inside the
+  file, a hex hash). `verify_segment`, and so reconciliation, refuse a file whose region differs from its manifest.
+- **Older segments** have no `page_index`: they verify and register as before, with the three columns empty.
+- **Tests:** pages of at most the configured rows in every column; `public_port` delta-encoded without a dictionary;
+  the region recomputed from the footer's own offsets equals the manifest's and covers every index; a changed
+  region hash is refused; a manifest without a region verifies and registers with none; out-of-bounds page sizes
+  are refused; the catalog stores the region exactly and refuses a partial, out-of-file or non-hex one.
+- **The 2.2a benchmark's dataset** (`make bench-data`) is written by the production writer, so it now has these
+  settings too. The dated measurements record the settings they were taken with.
+- **Decided for 2.2b2 (owner, 10 Dec 2026, decision B):** an older segment has no region hash, so its page index
+  cannot be checked; it is read with row-group statistics only. 2.2b2's test: such a file is read by statistics
+  only, and its answer equals a full scan.
 
 ## Owner decisions (9 Dec 2026)
 
@@ -110,6 +135,12 @@ The spec's 2.2b items, mapped to this decision:
    - **Concurrency stays open.** The design assumes 5 concurrent searches.
    - For context, the laptop measured p95 27 ms warm and 312 ms with only the dataset dropped from the VM's
      cache (± 60 s, these settings).
+
+## Owner decision (10 Dec 2026)
+
+**B: segments without a page-index checksum are searched with row-group statistics only,** never with their
+unchecked page index. Correct but slower; no real data written before 2.2b exists yet. Step 6 and "Older files"
+above say so.
 
 ## What would reopen this decision
 

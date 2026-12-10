@@ -148,7 +148,8 @@ fn a_copy_with_bloom_filters_and_small_pages_finds_the_same_rows() {
     {
         assert!(a > b, "{name}: {a} pages per chunk, before {b}");
     }
-    // `public_port` lost its dictionary page in the copy.
+    // `public_port` has no dictionary page in either: the production writer has written it delta-encoded without
+    // one since part 2.2b (ADR 0012), and the copy keeps that.
     let port_dictionary = |r: &LookupReport| {
         r.metadata
             .dictionary_bytes_per_row_group
@@ -157,7 +158,7 @@ fn a_copy_with_bloom_filters_and_small_pages_finds_the_same_rows() {
             .map(|(_, bytes)| *bytes)
             .expect("public_port")
     };
-    assert!(port_dictionary(&before) > 0.0);
+    assert!(port_dictionary(&before).abs() < f64::EPSILON);
     assert!(port_dictionary(&after).abs() < f64::EPSILON);
     // The original has no bloom filters, so its run has no bloom method.
     assert!(!before.results.iter().any(|s| s.method == Method::Bloom));
