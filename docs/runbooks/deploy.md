@@ -35,6 +35,30 @@ writing and the line counters are not checked, and the report says so.
 **Any failed check rolls the forward back at once** (rsyslog restarted again without it) and reports it. Each
 restart can lose UDP lines before rsyslog sees them (ADR 0020); run it when traffic is lowest.
 
+### Pilot day: the BNG line check (must pass before the forward is switched on for good)
+
+The forward sends RFC 5424 lines (the BNG) as received (`%rawmsg%`, ADR 0020 decision 11). **That template is
+UNCONFIRMED:** it rests on exported sample files, not on the archive. A forwarded copy exists only after Stage 6
+connects, so the check runs straight after the first connect, while the forward is still on trial:
+
+1. Before connecting, look at how the archive writes lines (read-only; nothing restarts):
+   `rsyslogd -N1 -o /tmp/rsyslog-full.conf && grep -n -B1 -A3 "template\|ActionFileDefaultTemplate\|omfile" /tmp/rsyslog-full.conf`.
+   If RFC 5424 lines are not written as received, do not connect: change `IspArchiveLineRfc5424` in
+   `deploy/rsyslog/90-forward-isp-platform.conf` (and the test archive in `scripts/e2e_forward.py`) to the archive's
+   template, and pass the local suites first.
+2. Connect (Stage 6, above) and let BNG lines arrive for a few minutes.
+3. Compare real BNG lines from the archive with their forwarded copies, byte for byte (reads the archive only,
+   prints counts, never log content):
+   ```bash
+   /opt/isp-log-platform/bin/isp-segment-writer verify-raw --config /etc/isp-log-platform/platform.yaml \
+     --archive-root <log-archive> --event-type nat_session --sample 1000 --require-pass
+   ```
+   It passes only when `sampled` is at least 1 and `exact_matches` equals `sampled`. `sampled` 0 means no BNG line
+   became a session row, which is what a wrong template causes (the lines are quarantined instead).
+4. **If it fails, disconnect** (`deploy/rollback.sh --target pilot --disconnect-logs`), change the template as in
+   step 1, pass the local suites, and connect again. The archive is never changed by any of this.
+5. Record the result, and the archive's template, in ADR 0020 decision 11; only then is the template confirmed.
+
 ## 4. Disconnect the NAT logs
 
 ```bash

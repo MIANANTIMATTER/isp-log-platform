@@ -1,9 +1,11 @@
 //! D-20: proves that a sample of rows can be retrieved byte for byte from the rsyslog archive.
 //!
 //! For each sampled row it follows `raw_archive_ref` to the archive, finds a line with that exact
-//! hash, and compares the bytes with `raw_message`. The report holds counts only.
+//! hash, and compares the bytes with `raw_message`. The report holds counts only. It also counts every row (not
+//! only the sample) by event type, and the rows that carry a session start or end (ADR 0033), so a test can
+//! check what reached the segments.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::Path;
@@ -26,6 +28,16 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub struct VerifyReport {
     /// Searchable rows.
     pub rows_total: u64,
+    /// Published rows per event type, from the catalog.
+    pub rows_by_event_type: BTreeMap<String, u64>,
+    /// Rows, of all of them, with `session_start_utc`.
+    pub rows_with_session_start: u64,
+    /// Rows, of all of them, with `session_end_utc`.
+    pub rows_with_session_end: u64,
+    /// Only rows of this event type were sampled (`--event-type`); `None` samples every row.
+    pub sampled_event_type: Option<String>,
+    /// Rows the sample was drawn from: all rows, or those of `sampled_event_type`.
+    pub rows_eligible: u64,
     /// Rows checked.
     pub sampled: u64,
     /// Rows whose exact bytes were found in the archive.
@@ -81,39 +93,63 @@ fn next_line(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> std::io::Result
 fn collect(
     catalog: &CatalogConfig,
     sample: u64,
+    event_type: Option<&str>,
     report: &mut VerifyReport,
 ) -> Result<Vec<Sample>, ServiceError> {
     let mut client = catalog.connect()?;
     let rows = client
         .query(
-            "SELECT relative_path, row_count FROM isp_catalog.segments
+            "SELECT relative_path, row_count, event_type FROM isp_catalog.segments
              WHERE status = 'published' ORDER BY relative_path",
             &[],
         )
         .map_err(|e| ServiceError::Io(format!("catalog: {e}")))?;
     let mut total = 0u64;
+    let mut eligible = 0u64;
+    let wanted = event_type;
     for row in &rows {
         let count: i64 = row
             .try_get(1)
             .map_err(|e| ServiceError::Io(format!("catalog: {e}")))?;
-        total += u64::try_from(count).unwrap_or(0);
+        let row_type: String = row
+            .try_get(2)
+            .map_err(|e| ServiceError::Io(format!("catalog: {e}")))?;
+        let count = u64::try_from(count).unwrap_or(0);
+        total += count;
+        if wanted.is_none_or(|w| w == row_type) {
+            eligible += count;
+        }
+        *report.rows_by_event_type.entry(row_type).or_default() += count;
     }
     report.rows_total = total;
+    report.rows_eligible = eligible;
+    report.sampled_event_type = wanted.map(str::to_owned);
     let sample = sample.clamp(1, MAX_SAMPLE);
-    let step = (total / sample).max(1);
+    let step = (eligible / sample).max(1);
     let mut out = Vec::new();
     let mut seen = 0u64;
     for row in &rows {
         let relative: String = row
             .try_get(0)
             .map_err(|e| ServiceError::Io(format!("catalog: {e}")))?;
+        let row_type: String = row
+            .try_get(2)
+            .map_err(|e| ServiceError::Io(format!("catalog: {e}")))?;
+        let eligible = wanted.is_none_or(|w| w == row_type);
         let bad = |e: &dyn std::fmt::Display| {
             ServiceError::Io(format!("cannot read segment {relative}: {e}"))
         };
         let file = File::open(catalog.data_root.join(&relative)).map_err(|e| bad(&e))?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| bad(&e))?;
-        let mask =
-            ProjectionMask::columns(builder.parquet_schema(), ["raw_message", "raw_archive_ref"]);
+        let mask = ProjectionMask::columns(
+            builder.parquet_schema(),
+            [
+                "raw_message",
+                "raw_archive_ref",
+                "session_start_utc",
+                "session_end_utc",
+            ],
+        );
         for batch in builder.with_projection(mask).build().map_err(|e| bad(&e))? {
             let batch = batch.map_err(|e| bad(&e))?;
             let text = |name: &str| {
@@ -125,7 +161,17 @@ fn collect(
             else {
                 return Err(bad(&"archive columns are missing"));
             };
+            let set = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .map_or(0, |c| (c.len() - c.null_count()) as u64)
+            };
+            report.rows_with_session_start += set("session_start_utc");
+            report.rows_with_session_end += set("session_end_utc");
             for i in 0..batch.num_rows() {
+                if !eligible {
+                    continue;
+                }
                 let chosen = seen.is_multiple_of(step) && report.sampled < sample;
                 seen += 1;
                 if !chosen {
@@ -159,7 +205,8 @@ fn collect(
     Ok(out)
 }
 
-/// Checks a sample of rows against the archive.
+/// Checks a sample of rows against the archive: of every row, or only of `event_type` (for example
+/// `nat_session`, to prove the BNG lines' forwarded copies on the pilot, ADR 0020 decision 11).
 ///
 /// # Errors
 /// Fails on a database or file error.
@@ -167,10 +214,11 @@ pub fn verify_raw(
     config: &Path,
     archive_root: &Path,
     sample: u64,
+    event_type: Option<&str>,
 ) -> Result<VerifyReport, ServiceError> {
     let catalog = CatalogConfig::load(config)?;
     let mut report = VerifyReport::default();
-    let mut samples = collect(&catalog, sample, &mut report)?;
+    let mut samples = collect(&catalog, sample, event_type, &mut report)?;
 
     let mut by_hash: HashMap<String, Vec<usize>> = HashMap::with_capacity(samples.len());
     let mut files: BTreeSet<String> = BTreeSet::new();

@@ -88,6 +88,36 @@ A SELinux module labels the port.
 **10. Allowlists.** `isp-inventory generate` builds the L1 firewalld and L2 rsyslog lists. The default is
 monitor. Enforce needs an owner approval reference and refuses placeholder addresses.
 
+**11. The forwarded line depends on the syslog format (Phase 2 B3, 10 Dec 2026, owner's go).** Until B3 the
+frame always rebuilt rsyslog's traditional file format. For an RFC 5424 line that format drops the MSGID
+and the structured data, which is where the BNG puts every session field (ADR 0033): the line
+`<134>1 <time> <host> NAT <pid> SADD [nsess ...] time='...'.` became `<Mmm dd hh:mm:ss> <host> NAT[<pid>] time='...'.`.
+The gate now picks the line template per message:
+
+- `$protocol-version == "1"` (RFC 5424): `IspArchiveLineRfc5424`, the line as received (`%rawmsg%`);
+- anything else: `IspArchiveLineTraditional`, byte for byte the template used since Step 1.8.
+
+One MikroTik line changes too: an RFC 5424 MikroTik line (the fixture `mikrotik/syslog-rfc5424.log`) was
+quarantined through the old frame and now parses as its golden file expects. No MikroTik line in the real export
+is RFC 5424, and every RFC 3164 line is forwarded exactly as before.
+
+The chosen line is saved in `$.isp_line`, so it travels with the message through the disk queue like
+`$uuid`. Each queued message therefore carries one more copy of its line: the 50 GB disk limit holds fewer
+lines than before, still bounded and still counted. **The RFC 5424 template must equal the production
+archive's, and `%rawmsg%` is UNCONFIRMED (owner, 10 Dec 2026: no production rsyslog server to check; it is the
+working choice).** It rests only on the header shapes of the owner's two exported sample files (`bng.txt` and
+`test.log`, counts only): every line keeps its `<PRI>` and MikroTik lines keep their RFC 3164 header, which of the
+three candidate templates only "as received" gives. Exports are not the archive. The pilot-day check in
+`docs/runbooks/deploy.md` (section 3) compares real BNG archive lines with their forwarded copies byte for byte
+before the forward stays on, and changes this template if they differ; only its result confirms it.
+
+The test stacks' archive keeps the built-in traditional format for RFC 3164 lines and writes RFC 5424 lines as
+received, into the same per-minute file, so the byte-exact checks still compare the forward against an
+archive written by a different template. **Known limit:** with repeat reduction on, rsyslog's "message
+repeated N times" record of an RFC 5424 line keeps the original raw line, so in the archive and in the forward
+it looks like one more copy and `repeat_count` is not recorded. The BNG sends each session event once, so
+this is noted, not fixed.
+
 ## Options measured
 
 All on one laptop: Docker Desktop with 8 vCPU and 7.5 GiB, with the sender, rsyslog, receiver and Kafka

@@ -197,7 +197,8 @@ After a parser is added or the inventory is corrected, replay the stored origina
 ```
 
 For each sampled row it follows `raw_archive_ref` to the archive minute file, or the minute before or after,
-and compares the exact bytes with `raw_message`. It reads the archive only and prints counts. **Do not remove
+and compares the exact bytes with `raw_message`. It reads the archive only and prints counts. `--event-type nat_session`
+samples only that event type's rows (the BNG check on the pilot, `docs/runbooks/deploy.md`). **Do not remove
 `raw_message` from the rows** until all four D-20 conditions pass.
 
 ## 7. When something goes wrong

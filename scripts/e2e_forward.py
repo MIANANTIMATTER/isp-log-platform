@@ -399,7 +399,9 @@ if $syslogfacility-text == 'syslog' then {{
 }}
 $IncludeConfig /cfg/rsyslog.d/*.conf
 $template IspArchive,"/archive/%$YEAR%/%$MONTH%/%$DAY%/%$HOUR%/%$MINUTE%.log"
-*.* ?IspArchive;RSYSLOG_TraditionalFileFormat
+template(name="IspArchiveRfc5424" type="string" string="%rawmsg:::drop-last-lf%\\n")
+if $protocol-version == "1" then ?IspArchive;IspArchiveRfc5424
+if $protocol-version != "1" then ?IspArchive;RSYSLOG_TraditionalFileFormat
 ''')
         for path in (self.cfg / "main.conf", self.cfg / "rsyslog.d/90-forward-isp-platform.conf"):
             os.chmod(path, 0o644)
@@ -549,9 +551,14 @@ class Stack:
         return shell(self.collector, f"bash /cfg/pre-restart-check.sh --timeout {timeout} --stats-max-age 5",
                      check=False, timeout=timeout + 30)[0]
 
-    def send(self, inputs=("/work/synth",), rate="max", inventory="/cfg/devices.yaml", transport="tcp"):
+    def send(self, inputs=("/work/synth",), rate="max", inventory="/cfg/devices.yaml", transport="tcp",
+             source=UNKNOWN_IP):
+        """With an inventory each router's lines come from its own address and the rest from `source`; with
+        `inventory=None` every line comes from `source` (one device's whole file, Part B3)."""
         arguments = ["/isp/isp-replay", "send", "--target", f"{COLLECTOR_IP}:514", "--rate", rate,
-                     "--transport", transport, "--inventory", inventory, "--default-source", UNKNOWN_IP]
+                     "--transport", transport, "--default-source", source]
+        if inventory:
+            arguments += ["--inventory", inventory]
         for item in inputs:
             arguments += ["--input", item]
         return json.loads(execute(self.sender, arguments)[1])

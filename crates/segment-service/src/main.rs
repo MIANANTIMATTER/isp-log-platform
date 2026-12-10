@@ -25,7 +25,7 @@ USAGE:
       [--input <archive file or dir>]... [--rsyslog-stats file] [--require-reconciled]
   isp-segment-writer reconcile-range --config platform.yaml --from YYYY-MM-DDTHH:MM --to YYYY-MM-DDTHH:MM
       --archive-root dir [--rsyslog-stats file] [--require-reconciled]
-  isp-segment-writer verify-raw --config platform.yaml --archive-root dir [--sample N] [--require-pass]
+  isp-segment-writer verify-raw --config platform.yaml --archive-root dir [--sample N] [--event-type T] [--require-pass]
 
 `run` stops cleanly on SIGTERM or SIGINT. `quarantine-store` keeps quarantine.events durably under
 storage.quarantine_root, with catalog rows (ADR 0023), and also stops on SIGTERM.
@@ -49,6 +49,7 @@ struct Args {
     archive_root: Option<PathBuf>,
     shard: u32,
     sample: u64,
+    event_type: Option<String>,
     require: bool,
     reason: Option<String>,
     device: Option<String>,
@@ -97,6 +98,7 @@ fn parse() -> Result<Option<Args>, ServiceError> {
                     .parse()
                     .map_err(|_| ServiceError::Config("--sample needs a number".to_owned()))?;
             }
+            "--event-type" => args.event_type = Some(value()?.to_string_lossy().into_owned()),
             "--require-reconciled" | "--require-pass" => args.require = true,
             "--reason" => args.reason = Some(value()?.to_string_lossy().into_owned()),
             "--device" => args.device = Some(value()?.to_string_lossy().into_owned()),
@@ -219,7 +221,7 @@ fn execute(args: Args) -> Result<(), ServiceError> {
                 .archive_root
                 .as_deref()
                 .ok_or_else(|| ServiceError::Config("--archive-root is required".to_owned()))?;
-            let report = verify_raw(&config, root, args.sample)?;
+            let report = verify_raw(&config, root, args.sample, args.event_type.as_deref())?;
             print(&report)?;
             if args.require && !report.passed {
                 return Err(ServiceError::Mismatch(format!(

@@ -485,9 +485,10 @@ class Pipeline:
                 "raw_message_bytes_per_row": round(costs["raw_message_bytes"] / rows, 1),
                 "raw_archive_ref_bytes_per_row": round(costs["raw_archive_ref_bytes"] / rows, 1)}
 
-    def verify_raw(self, sample=2000):
+    def verify_raw(self, sample=2000, event_type=None):
+        only = ["--event-type", event_type] if event_type else []
         return json.loads(e.execute(self.collector, ["/isp/isp-segment-writer", "verify-raw", "--config", CONFIG,
-                                                     "--archive-root", "/archive", "--sample", str(sample)])[1])
+                                                     "--archive-root", "/archive", "--sample", str(sample)] + only)[1])
 
     def finish(self, sample=2000):
         progress("finish: waiting for the forward to settle")
@@ -1766,6 +1767,53 @@ def scenario_long_outage(workspace, lines, outage_seconds=120):
 # parser's golden tests (make check); here they go through rsyslog, the forward, Kafka, the worker, Parquet and the
 # catalog with today's receive time, so outcomes are compared by count.
 FIXTURE_SETS = ("mikrotik", "malformed")
+# Part B3 (ADR 0033): the BNG fixtures, sent as one BNG sends them: every line from its own address. Their
+# outcomes are checked exactly, by the worker's BNG counters and the session rows in the segments.
+BNG_SET = "bng"
+BNG_DEVICE = "dev-bng-01"
+
+
+def bng_expectations():
+    """Events, quarantine records by reason, and session starts and ends, from the BNG golden files."""
+    expected = {"lines": 0, "events": 0, "reasons": {}, "session_starts": 0, "session_ends": 0}
+    for log in sorted((e.ROOT / "tests/fixtures" / BNG_SET).glob("*.log")):
+        data = log.read_bytes()
+        expected["lines"] += data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        golden = json.loads(log.with_name(log.stem + ".expected.json").read_text())
+        for event in golden.get("events", []):
+            expected["events"] += 1
+            expected["session_starts"] += "session_start_utc" in event
+            expected["session_ends"] += "session_end_utc" in event
+        for record in golden.get("quarantined", []):
+            reason = record["reason"].removeprefix("QUARANTINE_REASON_")
+            expected["reasons"][reason] = expected["reasons"].get(reason, 0) + 1
+    return expected
+
+
+BNG_HEADER_TIME = re.compile(rb"^(<\d{1,3}>1 )(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)((?:\.\d+)?Z )")
+BNG_LOCAL_TIME = re.compile(rb"time='(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'")
+
+
+def shifted_bng(data, now):
+    """The BNG fixture lines moved forward by whole seconds so that the newest header is 5 s old: header times and
+    `time` fields move together, so every lag and every header-to-session gap stays as in the golden files (the
+    device zone, Asia/Karachi, has no daylight saving time). A line without a header is left as it is."""
+    stamps = [datetime.datetime.strptime(m.group(2).decode(), "%Y-%m-%dT%H:%M:%S")
+              for m in map(BNG_HEADER_TIME.match, data.splitlines()) if m]
+    delta = (now.replace(microsecond=0, tzinfo=None) - datetime.timedelta(seconds=5)) - max(stamps)
+    move = lambda text, form: (datetime.datetime.strptime(text.decode(), form) + delta).strftime(form).encode()
+    out = []
+    for line in data.split(b"\n"):
+        line = BNG_HEADER_TIME.sub(lambda m: m.group(1) + move(m.group(2), "%Y-%m-%dT%H:%M:%S") + m.group(3), line)
+        line = BNG_LOCAL_TIME.sub(lambda m: b"time='" + move(m.group(1), "%Y-%m-%d %H:%M:%S") + b"'", line)
+        out.append(line)
+    return b"\n".join(out)
+
+
+def device_address(devices_yaml, device_id):
+    """The first source address of one device in an inventory file."""
+    block = devices_yaml.split(f"device_id: {device_id}", 1)[1]
+    return re.search(r"source_addresses: \[([^],]*)", block).group(1).strip()
 
 
 def fixture_expectations():
@@ -1797,20 +1845,47 @@ def scenario_fixtures(workspace, _lines):
         for name in FIXTURE_SETS:
             for log in sorted((e.ROOT / "tests/fixtures" / name).glob("*.log")):
                 put_bytes(p.stack.sender, f"/work/fixtures/{name}-{log.name}", log.read_bytes())
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for log in sorted((e.ROOT / "tests/fixtures" / BNG_SET).glob("*.log")):
+            put_bytes(p.stack.sender, f"/work/fixtures-bng/{log.name}", shifted_bng(log.read_bytes(), now))
         sent = p.stack.send(inputs=("/work/fixtures",))
+        bng_source = device_address((fixtures.cfg / "devices.yaml").read_text(), BNG_DEVICE)
+        sent_bng = p.stack.send(inputs=("/work/fixtures-bng",), inventory=None, source=bng_source)
         lines, expected_events, expected_quarantined = fixture_expectations()
+        bng = bng_expectations()
         report, verify = p.finish(sample=100_000)
         every_row = verify["sampled"] == report["segment_rows"] and verify["exact_matches"] == verify["sampled"]
+        # The BNG lines, exactly: events and quarantine reasons from the worker's BNG counters, session rows from
+        # the segments (only the BNG writes NAT_SESSION records).
+        worker = p.http(WORKER_PORT, "/metrics")[1]
+        got_bng = {
+            "lines": sent_bng["lines"],
+            "events": gauge_sum(worker, "isp_worker_vendor_records_total", 'vendor="BNG",outcome="event"'),
+            "reasons": {reason: gauge_sum(worker, "isp_worker_vendor_quarantine_reason_total",
+                                          f'vendor="BNG",reason="{reason}"')
+                        for reason in sorted(set(bng["reasons"]) | set(re.findall(
+                            r'isp_worker_vendor_quarantine_reason_total\{vendor="BNG",reason="([A-Z_]+)"', worker)))},
+            "session_starts": verify.get("rows_with_session_start"),
+            "session_ends": verify.get("rows_with_session_end"),
+        }
+        session_rows = verify.get("rows_by_event_type", {}).get("nat_session")
+        # The pilot-day check (docs/runbooks/deploy.md): only the BNG rows, each byte-exact against the archive.
+        bng_verify = p.verify_raw(sample=1000, event_type="nat_session")
+        bng_rows_exact = bng_verify["sampled"] == bng["events"] == bng_verify["exact_matches"] and bng_verify["passed"]
+        bng_exact = got_bng == bng and session_rows == bng["events"] and bng_rows_exact
         # One output per archive line. rsyslog splits a line above 8 KiB (the message-too-large fixture) into
         # pieces, so the archive can hold more lines than were sent. Reasons can differ from the golden ones: the
         # manifest gives each line its own receive time and source address, while here the source follows the
         # header and lines without a known router name come from the unknown sender.
         archive = p.stack.archive_lines()
-        one_output_each = report["parsed"] + report["quarantined"] == archive and archive >= sent["lines"]
-        good = clean(report, verify) and every_row and one_output_each and sent["lines"] == lines
+        one_output_each = report["parsed"] + report["quarantined"] == archive \
+            and archive >= sent["lines"] + sent_bng["lines"]
+        good = clean(report, verify) and every_row and one_output_each and sent["lines"] == lines and bng_exact
         return e.result("golden fixtures end to end", good, fixture_lines=lines, sent=sent["lines"],
                         drain_markers=p.stack.nudged, expected_events=expected_events,
                         expected_quarantined=expected_quarantined, every_row_byte_exact=every_row,
+                        bng_exact=bng_exact, bng_expected=bng, bng_got=got_bng, nat_session_rows=session_rows,
+                        bng_rows_sampled=bng_verify["sampled"], bng_rows_exact=bng_verify["exact_matches"],
                         **summary(report, verify))
     finally:
         fixtures.close()

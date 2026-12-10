@@ -104,12 +104,56 @@ One real sample (9 Dec 2026, one device, read in place outside the repository, c
 - Every SDEL's time field is within 1 s of its header time; every SADD's is 2 s to 5 min before it, as expected
   for a start written at close. All 39 events carry a username.
 
+## Proven in the pipeline gate (B3, 10 Dec 2026)
+
+The scenario "golden fixtures end to end" (`make test-pipeline`, a CI gate) sends the 24 fictional BNG lines from
+the BNG's own address through rsyslog, the forward, Kafka, the worker, the segment writer and the catalog, with
+their times moved to the run's clock. It checks exactly: 10 events and 14 quarantined records by reason (the
+worker's BNG counters equal the golden files), 10 `nat_session` rows in the segments, 5 with a session start and
+5 with a session end, and, as for every fixture, one output per archive line and every row byte-exact against the
+archive. Nothing is lost.
+
+**The forward had to change first.** The first B3 run quarantined all 24 lines as `MISSING_SYSLOG_HEADER`: the
+forward rebuilt every line in rsyslog's traditional file format, which drops the MSGID and the structured data,
+so no BNG session field reached the worker. The forward now sends RFC 5424 lines as received and every other
+line exactly as before (ADR 0020, decision 11), and the test archive does the same. The one RFC 5424 MikroTik
+fixture now parses as its golden file expects instead of being quarantined; no RFC 3164 line changed.
+
+## The real file's header shapes (B3, 10 Dec 2026, counts only)
+
+One flat export of about 1 GB with mixed devices, read in place and streamed, no value recorded. It is not the
+per-minute archive, so it is not used for the byte-exact check.
+
+| Device type | Lines | Header shape |
+|---|---:|---|
+| BNG | 3,222,465 | 100% RFC 5424 with its `<PRI>` (`<PRI>1 <ISO time>`); all times end in `Z`, 95% with 3 fraction digits, 5% with 2 |
+| MikroTik | 182,694 | 89.7% `<PRI>` followed by a traditional header; 10.3% bare RouterOS topic lines with no syslog header |
+| Other | 124 | 100% `<PRI>` followed by a traditional header |
+
+No line ends in CR. Every line keeps the `<PRI>` its device sent, and MikroTik lines keep their RFC 3164 header:
+of the three candidate archive templates only "as received" (`%rawmsg%`) gives that, since the traditional format
+drops the `<PRI>` and `RSYSLOG_SyslogProtocol23Format` would rewrite MikroTik lines in RFC 5424 form. The export
+may not have been written by the archive's template. **The forward's `%rawmsg%` for RFC 5424 lines is therefore
+UNCONFIRMED** (owner, 10 Dec 2026: the working choice, with no production rsyslog server to check); the pilot-day
+check in `docs/runbooks/deploy.md` decides it.
+
 ## Not proven
 
-- The format comes from 42 lines of one device and one firmware. Other firmware, port-block messages and IPv6
-  are not seen.
-- Real throughput of BNG traffic, and other vendors (Cisco, Huawei).
-- The maximum session length for search (2.3b).
+- **Real throughput.** BNG traffic at production rates has not been measured: the gate sends 24 lines. In the
+  real export, BNG lines outnumber MikroTik lines about 18 to 1 (counts above, not a rate); D-02's sizing covers
+  MikroTik only.
+- **The production archive template for RFC 5424 lines.** The forward sends them as received; that equals the
+  archive only if the archive also stores them as received. UNCONFIRMED: it rests on the header shapes of two
+  exports (`bng.txt`, `test.log`), not the archive; proven only by the pilot-day BNG line check
+  (`docs/runbooks/deploy.md`, section 3).
+- **Other vendors.** Cisco and Huawei have no parser and no sample.
+- **IPv6.** Not seen in the sample. IPv6 lines are quarantined as `UNSUPPORTED_FORMAT` and counted per vendor
+  until a real sample shows the format (D-41).
+- **The maximum session length** for search (2.3b, not decided). The sample's SADD lines were written 2 s to 5 min
+  after their session started; real sessions can be much longer.
+- **The format beyond one sample.** 42 lines of one device and one firmware: other firmware, port-block messages
+  and a busy hour are not seen. Three lines of the sample were cut or split, apparently in the copy.
+- **USERNAME access.** Investigators only (decision 5) is enforced in 2.4c, not yet.
 
 ## Consequences
 

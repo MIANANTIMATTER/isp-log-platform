@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part B2 (BNG sessions at search time, per-vendor counters, the sample command); next B3
+# Handoff: Phase 2, part B3 (BNG lines in the pipeline gate); Part B done, next 2.2b after the owner's "go"
 
 ## Exact state (9 Dec 2026)
 
@@ -54,7 +54,7 @@
     (`bng-nat-session` 0.1.0) registered in the worker and `isp-parse`; `SUBSCRIBER_REF_SOURCE_BNG_USERNAME`;
     fictional fixtures `tests/fixtures/bng/` from `scripts/gen_bng_fixtures.py`; the fuzz target sends `NAT` lines
     to the BNG parser; `dev-bng-01` in the example inventory is enabled with the BNG parser.
-  - **B2 (this part, 10 Dec 2026):**
+  - **B2 (`fa3f386`, 10 Dec 2026):** CI green on every job (run 48558975458), reported in the conversation.
     - `search_core::sessions`: `NAT_SESSION` `CREATE`/`DELETE` records paired into intervals at search time (ADR
       0033 decision 7): full tuple and ICMP query ids as the key, session-time order, unknown bounds unbounded,
       duplicates merged. Not yet called by a search: 2.3b does that, with the maximum session length.
@@ -64,7 +64,21 @@
       it).
     - `isp-parse --measure --vendor bng`, with `--strip-cr` and a count of CR LF lines, session-time offsets and
       events with a username (no values). Run once on the real sample; the counts are in ADR 0033.
-    - Next: B3 (BNG lines in the pipeline gate) after the owner's "go".
+  - **B3 (this part, 10 Dec 2026):** the BNG fixtures in the pipeline gate, from the BNG's own address, with
+    exact counts (ADR 0033, "Proven in the pipeline gate"); `isp-replay send` finds each device by its own name
+    field; `verify-raw` also counts rows per event type and rows with a session start or end. ADR 0033's "Not
+    proven" lists what is left: real throughput, other vendors, IPv6 (D-41), the maximum session length (2.3b),
+    the format beyond one sample, and the USERNAME role rule (2.4c).
+    - **The rsyslog forward changed (owner's go, 10 Dec 2026):** RFC 5424 lines are forwarded as received, every
+      other line exactly as before (ADR 0020, decision 11); the test archive does the same. The traditional
+      format had dropped every BNG session field. **`%rawmsg%` is UNCONFIRMED** (owner, 10 Dec 2026: no production
+      rsyslog server to check; the working choice). It rests on the header shapes of the owner's exports `bng.txt`
+      and `test.log`, which are not the archive. **Pilot day:** the BNG line check in `docs/runbooks/deploy.md`
+      (section 3, `verify-raw --event-type nat_session`) must pass before the forward stays on; if the lines
+      differ, the template changes.
+    - **The real file** (`test.log`, about 1 GB, mixed devices) is read in place, streamed, counts only; its header
+      shapes are in ADR 0033. It is a flat export, never used for the byte-exact archive check.
+  - **Part B is done.** Next: 2.2b, only after the owner's "go".
   - **The real sample** is read in place, outside the repository, with counts only.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`

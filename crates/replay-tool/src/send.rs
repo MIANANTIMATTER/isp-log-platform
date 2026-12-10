@@ -10,6 +10,7 @@ use inventory::{PlatformSettings, load_inventory};
 use isp_parse::input::{LineReader, collect_files, open_read_only};
 use parser_core::admission::AdmissionLimits;
 use parser_core::envelope::{HeaderTime, parse_header};
+use parser_core::{NameField, ReportedNames};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::ReplayError;
@@ -41,7 +42,8 @@ pub struct SendOptions {
     pub inputs: Vec<PathBuf>,
     /// Send rate.
     pub rate: Rate,
-    /// Inventory that maps a router name to its source address.
+    /// Inventory that maps a router name to its source address: each device by its own
+    /// `identity.reported_name_field` (the tag, or the hostname for a BNG, ADR 0033).
     pub inventory: Option<PathBuf>,
     /// Source for a line with no known router. Unset means the system's choice.
     pub default_source: Option<IpAddr>,
@@ -159,7 +161,25 @@ fn second_of_day(time: &HeaderTime<'_>) -> Option<u32> {
     }
 }
 
-fn load_sources(path: Option<&Path>) -> Result<HashMap<String, IpAddr>, ReplayError> {
+/// Names to source addresses, keyed by the field each device is identified by.
+type Sources = HashMap<(NameField, String), IpAddr>;
+
+/// The source of a line's names: a device matched by its tag or by its hostname. When the two name different
+/// devices, neither is chosen, as the archive lookups decide (ADR 0033).
+fn source_of(sources: &Sources, names: &ReportedNames<'_>) -> Option<IpAddr> {
+    let find = |field| {
+        let name = names.get(field);
+        (!name.is_empty())
+            .then(|| sources.get(&(field, name.to_owned())))
+            .flatten()
+    };
+    match (find(NameField::Tag), find(NameField::Hostname)) {
+        (Some(a), Some(b)) if a != b => None,
+        (a, b) => a.or(b).copied(),
+    }
+}
+
+fn load_sources(path: Option<&Path>) -> Result<Sources, ReplayError> {
     let mut sources = HashMap::new();
     let Some(path) = path else {
         return Ok(sources);
@@ -173,7 +193,7 @@ fn load_sources(path: Option<&Path>) -> Result<HashMap<String, IpAddr>, ReplayEr
             let address: IpAddr = address
                 .parse()
                 .map_err(|_| ReplayError::Config(format!("invalid address {address}")))?;
-            sources.insert(name.clone(), address);
+            sources.insert((device.reported_name_field, name.clone()), address);
         }
     }
     Ok(sources)
@@ -211,7 +231,7 @@ pub fn send(options: &SendOptions) -> Result<SendReport, ReplayError> {
             let header = parse_header(text_prefix(line));
             let source = header
                 .as_ref()
-                .and_then(|h| sources.get(h.tag).copied())
+                .and_then(|h| source_of(&sources, &ReportedNames::from_header(h)))
                 .or(options.default_source);
             if !links.contains_key(&source) {
                 if links.len() >= MAX_SOURCES {
@@ -277,6 +297,35 @@ mod tests {
         assert_eq!(frame, b"<134>Nov  1 00:00:00 h t: m\n");
         frame_into(&mut frame, b"<13>Nov  1 00:00:00 h t: m", 134);
         assert_eq!(frame, b"<13>Nov  1 00:00:00 h t: m\n");
+    }
+
+    #[test]
+    fn each_device_is_found_by_its_own_name_field() {
+        let ip = |text: &str| text.parse::<IpAddr>().expect("ip");
+        let sources: Sources = HashMap::from([
+            ((NameField::Tag, "EXAMPLE-R1".to_owned()), ip("192.0.2.21")),
+            (
+                (NameField::Hostname, "example-bng-01".to_owned()),
+                ip("192.0.2.23"),
+            ),
+        ]);
+        let names = |tag, hostname| ReportedNames { tag, hostname };
+        assert_eq!(
+            source_of(&sources, &names("EXAMPLE-R1", "relay")),
+            Some(ip("192.0.2.21"))
+        );
+        assert_eq!(
+            source_of(&sources, &names("NAT", "example-bng-01")),
+            Some(ip("192.0.2.23"))
+        );
+        // A BNG's hostname written in the tag, or a router's tag in the hostname, matches nothing.
+        assert_eq!(source_of(&sources, &names("example-bng-01", "x")), None);
+        assert_eq!(source_of(&sources, &names("NAT", "EXAMPLE-R1")), None);
+        // Two names for two devices: neither.
+        assert_eq!(
+            source_of(&sources, &names("EXAMPLE-R1", "example-bng-01")),
+            None
+        );
     }
 
     #[test]
