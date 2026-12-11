@@ -19,7 +19,8 @@
 //!   unknown, so it matches every window and is never dropped, and it is counted.
 //!
 //! What this module does not do: choose which segments to read. A session can be written long after it started,
-//! so a lookup at T must read rows written up to T + a maximum session length (a 2.3b setting, not decided).
+//! so a lookup at T reads records written up to a maximum session length before and after T: `Searcher::exact`
+//! does that (part 2.3b1; 24 hours by default, owner 11 Dec 2026).
 
 use std::collections::BTreeMap;
 

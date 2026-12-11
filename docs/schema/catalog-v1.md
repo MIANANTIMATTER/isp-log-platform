@@ -57,7 +57,8 @@ Search reads the views `searchable_segments` and `searchable_segment_ip_ranges`,
 `search_reader` (migration 16), which may only read these two views. Every query must still filter by the caller's
 tenant (ADR 0010).
 
-A segment with no row for an IP column **must not be pruned by that column**.
+A segment with no row for an IP column **must not be pruned by that column**. Search prunes by `public_ip` this way
+(part 2.3b1): a segment whose catalogued range cannot hold the address is left out, and one with no range is kept.
 
 **Pruning** (`crates/search-core`, part 2.1a) lists the segments of the caller's tenants and event types whose event
 times overlap a window, both ends inclusive.

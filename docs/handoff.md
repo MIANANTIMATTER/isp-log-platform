@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.3a2 (the isp-search binary on its Unix socket); next 2.3b after the owner's "go"
+# Handoff: Phase 2, part 2.3b1 (sessions in the exact lookup); next 2.3b2 after the owner's "go"
 
 ## Exact state (11 Dec 2026)
 
@@ -121,8 +121,8 @@
     footer, and whether the footer still opened depended on which footer byte it hit (segment ids and times change
     from run to run). It failed once in a local full run. The test now changes a byte halfway through the part
     before the footer. No code changed.
-  - **2.3a2 (this part):** the `isp-search` binary, crate `search-service`, with the `search` section of
-    `platform.yaml`:
+  - **2.3a2 (`119fe0c`, CI run 48808106197: every job green, gate and not-gate; owner's go 11 Dec 2026):** the
+    `isp-search` binary, crate `search-service`, with the `search` section of `platform.yaml`:
     - **Socket and HTTP:** a Unix socket, mode 0660; the caller's uid checked by `SO_PEERCRED`; hand-written
       bounded HTTP/1.1; `X-Request-Id` on every call.
     - **Endpoints:** `POST /v1/lookup`, `/health` and `/ready`.
@@ -131,8 +131,16 @@
     - Details in ADR 0030, "Built so far".
     - **Not in this part:** the systemd unit and the socket's group, `/metrics`, the scrub timer, sessions and port
       blocks (2.3b). The RPM and deploy role gain `isp-search` in 2.10.
-  - **Next, 2.3b:** sessions, port blocks, filters, IPv6 and port ranges; `/metrics` and the scrub timer; the
-    systemd unit (priority below ingestion, `CPUQuota`, `MemoryMax`, read-only data).
+- **2.3b (owner's go, 11 Dec 2026), in three sub-parts.**
+  - **Owner decisions, 11 Dec 2026 (ADR 0030, items 4 and 5):**
+    - The maximum session length is 24 hours by default, configurable up to 7 days.
+    - A segment the scrub found changed is treated as unavailable until an operator acts (built in 2.3b3).
+  - **2.3b1 (this part):** sessions in the exact lookup, pruning by the catalog's public-IP ranges, and the page
+    locations of every column. Details in ADR 0030, "Built so far".
+  - **Next, 2.3b2:** port blocks, port ranges, ICMP sessions, filters (destination, PPPoE user, private IP:port,
+    router), IPv4 and IPv6.
+  - **Then 2.3b3:** `/metrics`, the scrub on a timer with changed segments treated as unavailable, and the systemd
+    unit.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

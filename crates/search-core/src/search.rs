@@ -20,6 +20,7 @@
 //! search holds. Each row carries its event id, `<ingest_stream>@<ingest_position>` (ADR 0008), as its stable row
 //! id (owner, 11 Dec 2026).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Range;
@@ -29,11 +30,13 @@ use arrow_array::{
     Array, FixedSizeBinaryArray, Int32Array, RecordBatch, StringArray, TimestampNanosecondArray,
     UInt16Array, UInt64Array,
 };
+use common::canonical::v1::{CanonicalEvent, ValidationFlag};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelectionPolicy,
 };
-use postgres::Client;
+use postgres::{Client, IsolationLevel};
+use segment_writer::schema::{decode, to_nanos};
 
 use crate::lookup::{
     Lookup, MERGE_GAP_BYTES, Prefetched, ReadWith, RowRef, lookup_segment, merge, plan_column,
@@ -41,8 +44,9 @@ use crate::lookup::{
 };
 use crate::metrics::SearchMetrics;
 use crate::page_index::{CacheLimits, OUTPUT_COLUMNS, PageIndexCache, PageIndexState};
-use crate::prune::{PruneError, PruneRequest, SegmentRef, prune};
-use crate::segment_file::{DataRoot, Reason, Unavailable, unavailable};
+use crate::prune::{PruneError, PruneRequest, Pruned, SegmentRef, prune_in};
+use crate::segment_file::{DataRoot, Reason, SegmentFile, Unavailable, unavailable};
+use crate::sessions::{SessionInterval, pair};
 
 /// The event types an exact lookup searches. Sessions and port blocks are matched by their intervals in part 2.3b.
 pub const EXACT_EVENT_TYPES: [&str; 1] = ["nat_translation"];
@@ -54,6 +58,14 @@ pub const UDP: i32 = 2;
 pub const HARD_MAX_TOLERANCE_SECONDS: u32 = 3_600;
 /// The query timeout no configuration may exceed (ADR 0030, item 6).
 pub const HARD_MAX_TIMEOUT: Duration = Duration::from_secs(120);
+/// The event types matched as sessions (ADR 0016, ADR 0033): `CREATE` and `DELETE` records, paired at search time.
+pub const SESSION_EVENT_TYPES: [&str; 1] = ["nat_session"];
+/// The maximum session length when none is configured: 24 hours (owner, 11 Dec 2026).
+pub const DEFAULT_MAX_SESSION_SECONDS: u32 = 86_400;
+/// The maximum session length no configuration may exceed: 7 days (owner, 11 Dec 2026).
+pub const HARD_MAX_SESSION_SECONDS: u32 = 7 * 86_400;
+/// How far a session record's header time may lie from its session time: ADR 0033's 5-minute cross-check.
+pub const SESSION_CLOCK_SLACK_SECONDS: u32 = 300;
 /// `VALIDATION_FLAG_ADMISSION_WOULD_QUARANTINE` (9) in the segment's flag bitmask.
 const ADMISSION_WOULD_QUARANTINE: u64 = 1 << 9;
 const NANOS: i64 = 1_000_000_000;
@@ -66,7 +78,7 @@ pub struct SearchLimits {
     pub default_tolerance_seconds: u32,
     /// Largest tolerance a request may ask for; at most [`HARD_MAX_TOLERANCE_SECONDS`].
     pub max_tolerance_seconds: u32,
-    /// Rows per search; a request may only ask for fewer.
+    /// Rows and sessions per answer, and session records read per search; a request may only ask for fewer.
     pub max_rows: u32,
     /// Bytes one search may read from segment files.
     pub max_read_bytes: u64,
@@ -74,6 +86,9 @@ pub struct SearchLimits {
     pub timeout: Duration,
     /// Segments one search may consider; more is refused as too wide, never cut short.
     pub max_segments: u32,
+    /// The longest session the search reaches for (part 2.3b1): session records are read from the window widened
+    /// by this and [`SESSION_CLOCK_SLACK_SECONDS`] on both sides; at most [`HARD_MAX_SESSION_SECONDS`].
+    pub max_session_seconds: u32,
 }
 
 impl Default for SearchLimits {
@@ -85,6 +100,7 @@ impl Default for SearchLimits {
             max_read_bytes: 4 * 1024 * 1024 * 1024,
             timeout: Duration::from_secs(30),
             max_segments: 10_000,
+            max_session_seconds: DEFAULT_MAX_SESSION_SECONDS,
         }
     }
 }
@@ -107,6 +123,11 @@ impl SearchLimits {
             return Err(format!(
                 "timeout must be above 0 and at most {} s",
                 HARD_MAX_TIMEOUT.as_secs()
+            ));
+        }
+        if self.max_session_seconds == 0 || self.max_session_seconds > HARD_MAX_SESSION_SECONDS {
+            return Err(format!(
+                "max_session_seconds must be above 0 and at most {HARD_MAX_SESSION_SECONDS}"
             ));
         }
         if self.max_rows == 0 || self.max_segments == 0 || self.max_read_bytes == 0 {
@@ -196,6 +217,43 @@ pub struct ResultRow {
     pub raw_archive_ref: Option<String>,
 }
 
+/// One session of an answer: its `CREATE` and `DELETE` records paired by `sessions::pair` (part 2.3b1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionResult {
+    /// The tenant.
+    pub tenant_id: String,
+    /// The device that logged it.
+    pub device_id: String,
+    /// The device's hostname.
+    pub device_hostname: String,
+    /// The subscriber reference (the BNG username), when logged.
+    pub subscriber_ref: Option<String>,
+    /// The private (inside) address.
+    pub private_ip: Option<IpAddr>,
+    /// The private port.
+    pub private_port: Option<u16>,
+    /// The public (translated) address.
+    pub public_ip: Option<IpAddr>,
+    /// The public port.
+    pub public_port: Option<u16>,
+    /// The destination address.
+    pub destination_ip: Option<IpAddr>,
+    /// The destination port.
+    pub destination_port: Option<u16>,
+    /// `canonical.v1.Protocol`.
+    pub protocol: i32,
+    /// Session start; `None` when no `CREATE` was read: unknown, and matched as unbounded.
+    pub start_ns: Option<i64>,
+    /// Session end; `None` when no `DELETE` was read: never treated as ended (ADR 0016).
+    pub end_ns: Option<i64>,
+    /// Row ids of its `CREATE` records; more than one only for exact duplicates.
+    pub create_ids: Vec<String>,
+    /// Row ids of its `DELETE` records; more than one only for exact duplicates.
+    pub delete_ids: Vec<String>,
+    /// The raw archive references of those records, `CREATE`s first.
+    pub raw_archive_refs: Vec<String>,
+}
+
 /// The answer to one search.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchAnswer {
@@ -217,6 +275,17 @@ pub struct SearchAnswer {
     pub bytes_read: u64,
     /// Matching rows, by event time, then row id.
     pub rows: Vec<ResultRow>,
+    /// Sessions active at some instant of the window, by start (unknown first), then first row id.
+    pub sessions: Vec<SessionResult>,
+    /// Session records were read from this window: the window widened on both sides by the maximum session length
+    /// and the clock slack. Sessions are matched against `from_ns` to `to_ns` only.
+    pub session_read_from_ns: i64,
+    /// See `session_read_from_ns`.
+    pub session_read_to_ns: i64,
+    /// The maximum session length used.
+    pub max_session_seconds: u32,
+    /// Session records read and paired.
+    pub session_records: u64,
     /// Whether every segment was searched and every match returned.
     pub complete: bool,
     /// Why not, when not complete; sorted, each reason once.
@@ -361,7 +430,7 @@ impl Searcher {
         })
     }
 
-    /// Runs an exact lookup.
+    /// Runs an exact lookup: translation rows in the window, and sessions active at some instant of it.
     ///
     /// # Errors
     /// `Invalid` or `Prune` before anything is read. Problems with segments are in the answer, not errors.
@@ -373,20 +442,23 @@ impl Searcher {
         let started = Instant::now();
         let window = self.window(request)?;
         let deadline = started + self.limits.timeout;
-        let pruned = prune(
+        let ip = stored_ip(request.public_ip);
+        let reach =
+            i64::from(self.limits.max_session_seconds + SESSION_CLOCK_SLACK_SECONDS) * NANOS;
+        let (session_from, session_to) = (
+            window.from_ns.saturating_sub(reach),
+            window.to_ns.saturating_add(reach),
+        );
+        let (pruned, session_segments) = self.prune_both(
             client,
-            &PruneRequest {
-                tenants: request.tenants.clone(),
-                event_types: EXACT_EVENT_TYPES.iter().map(|t| (*t).to_owned()).collect(),
-                from_ns: window.from_ns,
-                to_ns: window.to_ns,
-                max_segments: self.limits.max_segments,
-            },
-        )
-        .map_err(SearchError::Prune)?;
+            &request.tenants,
+            &window,
+            ip,
+            (session_from, session_to),
+        )?;
         self.metrics.record_search();
         let lookup = Lookup {
-            public_ip: stored_ip(request.public_ip),
+            public_ip: ip,
             ports: (request.public_port, request.public_port),
             protocol: request.protocol,
             from_ns: window.from_ns,
@@ -397,11 +469,16 @@ impl Searcher {
             to_ns: window.to_ns,
             tolerance_seconds: window.tolerance_seconds,
             snapshot_micros: pruned.snapshot_micros,
-            segments_considered: pruned.segments.len() as u64,
+            segments_considered: (pruned.segments.len() + session_segments.len()) as u64,
             segments_read: 0,
             row_groups_read: 0,
             bytes_read: 0,
             rows: Vec::new(),
+            sessions: Vec::new(),
+            session_read_from_ns: session_from,
+            session_read_to_ns: session_to,
+            max_session_seconds: self.limits.max_session_seconds,
+            session_records: 0,
             complete: true,
             incomplete: Vec::new(),
             unavailable: Vec::new(),
@@ -410,36 +487,43 @@ impl Searcher {
             seconds: 0.0,
         };
         let cap = window.max_rows as usize;
+        let mut stopped = false;
         'segments: for segment in &pruned.segments {
-            if Instant::now() >= deadline {
-                answer.cut(Incomplete::Timeout);
-                break;
-            }
-            if answer.bytes_read >= self.limits.max_read_bytes {
-                answer.cut(Incomplete::ReadLimit);
+            if self.out_of_budget(&mut answer, deadline) {
+                stopped = true;
                 break;
             }
             let found = match self.search_segment(segment, &lookup) {
                 Ok(found) => found,
                 Err(e) => {
-                    self.metrics.record_unavailable(&e.reason);
-                    answer.unavailable.push(e);
-                    answer.cut(Incomplete::SegmentUnavailable);
+                    self.unavailable(&mut answer, e);
                     continue;
                 }
             };
-            answer.segments_read += 1;
-            answer.row_groups_read += found.row_groups_read;
-            answer.bytes_read += found.bytes_read;
-            answer.index_fallback |= found.fallback;
-            answer.excluded_rows += found.excluded;
-            for row in found.rows {
+            answer.add(&found.cost);
+            for row in found.items {
                 if answer.rows.len() >= cap {
                     answer.cut(Incomplete::RowCap);
+                    stopped = true;
                     break 'segments;
                 }
                 answer.rows.push(row);
             }
+        }
+        if !stopped {
+            let session_lookup = Lookup {
+                from_ns: session_from,
+                to_ns: session_to,
+                ..lookup
+            };
+            let records = self.session_records(
+                &session_segments,
+                &session_lookup,
+                &mut answer,
+                deadline,
+                cap,
+            );
+            self.match_sessions(&records, &window, &mut answer, cap);
         }
         answer
             .rows
@@ -448,77 +532,303 @@ impl Searcher {
         Ok(answer)
     }
 
+    /// Prunes translation segments for the window and session segments for the wider session window, in one
+    /// catalog snapshot; together they must stay within the segment limit.
+    fn prune_both(
+        &self,
+        client: &mut Client,
+        tenants: &[String],
+        window: &Window,
+        ip: [u8; 16],
+        (session_from, session_to): (i64, i64),
+    ) -> Result<(Pruned, Vec<SegmentRef>), SearchError> {
+        let db = |e: postgres::Error| SearchError::Prune(PruneError::Database(e));
+        let request = |types: &[&str], from_ns, to_ns| PruneRequest {
+            tenants: tenants.to_vec(),
+            event_types: types.iter().map(|t| (*t).to_owned()).collect(),
+            from_ns,
+            to_ns,
+            max_segments: self.limits.max_segments,
+            public_ip: Some(ip),
+        };
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(db)?;
+        let exact = prune_in(
+            &mut tx,
+            &request(&EXACT_EVENT_TYPES, window.from_ns, window.to_ns),
+        )
+        .map_err(SearchError::Prune)?;
+        let sessions = prune_in(
+            &mut tx,
+            &request(&SESSION_EVENT_TYPES, session_from, session_to),
+        )
+        .map_err(SearchError::Prune)?;
+        tx.commit().map_err(db)?;
+        if exact.segments.len() + sessions.segments.len() > self.limits.max_segments as usize {
+            return Err(SearchError::Prune(PruneError::TooManySegments {
+                limit: self.limits.max_segments,
+            }));
+        }
+        Ok((exact, sessions.segments))
+    }
+
+    /// Cuts the answer short when the time or the read limit is spent.
+    fn out_of_budget(&self, answer: &mut SearchAnswer, deadline: Instant) -> bool {
+        if Instant::now() >= deadline {
+            answer.cut(Incomplete::Timeout);
+            return true;
+        }
+        if answer.bytes_read >= self.limits.max_read_bytes {
+            answer.cut(Incomplete::ReadLimit);
+            return true;
+        }
+        false
+    }
+
+    fn unavailable(&self, answer: &mut SearchAnswer, e: Unavailable) {
+        self.metrics.record_unavailable(&e.reason);
+        answer.unavailable.push(e);
+        answer.cut(Incomplete::SegmentUnavailable);
+    }
+
+    /// Reads every session record that matches the lookup in the session window, whole, up to `cap` records.
+    fn session_records(
+        &self,
+        segments: &[SegmentRef],
+        lookup: &Lookup,
+        answer: &mut SearchAnswer,
+        deadline: Instant,
+        cap: usize,
+    ) -> Vec<CanonicalEvent> {
+        let mut records = Vec::new();
+        for segment in segments {
+            if self.out_of_budget(answer, deadline) {
+                break;
+            }
+            let found = match self.session_segment(segment, lookup) {
+                Ok(found) => found,
+                Err(e) => {
+                    self.unavailable(answer, e);
+                    continue;
+                }
+            };
+            answer.add(&found.cost);
+            if records.len() + found.items.len() > cap {
+                answer.cut(Incomplete::RowCap);
+                break;
+            }
+            records.extend(found.items);
+        }
+        answer.session_records = records.len() as u64;
+        records
+    }
+
+    /// Pairs the records and keeps the sessions active at some instant of the window.
+    fn match_sessions(
+        &self,
+        records: &[CanonicalEvent],
+        window: &Window,
+        answer: &mut SearchAnswer,
+        cap: usize,
+    ) {
+        let by_id: HashMap<&str, &CanonicalEvent> =
+            records.iter().map(|e| (e.event_id.as_str(), e)).collect();
+        for interval in pair(records).intervals {
+            if !interval.active_during(window.from_ns, window.to_ns) {
+                continue;
+            }
+            if answer.rows.len() + answer.sessions.len() >= cap {
+                answer.cut(Incomplete::RowCap);
+                break;
+            }
+            if let Some(session) = session_result(interval, &by_id) {
+                answer.sessions.push(session);
+            }
+        }
+        answer.sessions.sort_by(|a, b| {
+            (
+                a.start_ns,
+                a.end_ns,
+                a.create_ids.first(),
+                a.delete_ids.first(),
+            )
+                .cmp(&(
+                    b.start_ns,
+                    b.end_ns,
+                    b.create_ids.first(),
+                    b.delete_ids.first(),
+                ))
+        });
+    }
+
     fn search_segment(
         &self,
         segment: &SegmentRef,
         lookup: &Lookup,
-    ) -> Result<SegmentFound, Unavailable> {
+    ) -> Result<SegmentFound<ResultRow>, Unavailable> {
         let file = self.root.open_segment(segment)?;
         let state = self.cache.get(&file)?;
         let found = lookup_segment(&file, &state, lookup)?;
         self.metrics.record_segment(&found);
-        let mut out = SegmentFound {
-            rows: Vec::new(),
-            row_groups_read: found.cost.row_groups_read,
-            bytes_read: found.cost.bytes_read,
-            fallback: matches!(found.read_with, ReadWith::Statistics(_)),
-            excluded: 0,
-        };
+        let mut out = SegmentFound::new(&found);
         if !found.rows.is_empty() {
             let read = read_output(&file, &state, &found.rows, lookup)
                 .map_err(|reason| unavailable(segment, reason))?;
-            out.bytes_read += read.bytes;
-            out.excluded = read.excluded;
-            out.rows = read.rows;
+            out.cost.bytes_read += read.bytes;
+            out.cost.excluded = read.excluded;
+            out.items = read.items;
+        }
+        Ok(out)
+    }
+
+    fn session_segment(
+        &self,
+        segment: &SegmentRef,
+        lookup: &Lookup,
+    ) -> Result<SegmentFound<CanonicalEvent>, Unavailable> {
+        let file = self.root.open_segment(segment)?;
+        let state = self.cache.get(&file)?;
+        let found = lookup_segment(&file, &state, lookup)?;
+        self.metrics.record_segment(&found);
+        let mut out = SegmentFound::new(&found);
+        if !found.rows.is_empty() {
+            let read = read_records(&file, &state, &found.rows, lookup)
+                .map_err(|reason| unavailable(segment, reason))?;
+            out.cost.bytes_read += read.bytes;
+            out.cost.excluded = read.excluded;
+            out.items = read.items;
         }
         Ok(out)
     }
 }
 
-/// What one segment gave.
-struct SegmentFound {
-    rows: Vec<ResultRow>,
+/// One paired interval as an answer's session. `None` only if none of its records is at hand, which pairing never
+/// gives.
+fn session_result(
+    interval: SessionInterval,
+    by_id: &HashMap<&str, &CanonicalEvent>,
+) -> Option<SessionResult> {
+    let first = interval
+        .create_ids
+        .iter()
+        .chain(&interval.delete_ids)
+        .find_map(|id| by_id.get(id.as_str()))?;
+    let ip = |text: &str| text.parse::<IpAddr>().ok();
+    let port = |p: Option<u32>| p.and_then(|p| u16::try_from(p).ok());
+    let raw_archive_refs = interval
+        .create_ids
+        .iter()
+        .chain(&interval.delete_ids)
+        .filter_map(|id| by_id.get(id.as_str()))
+        .filter(|e| !e.raw_archive_ref.is_empty())
+        .map(|e| e.raw_archive_ref.clone())
+        .collect();
+    Some(SessionResult {
+        tenant_id: first.tenant_id.clone(),
+        device_id: first.device_id.clone(),
+        device_hostname: first.device_hostname.clone(),
+        subscriber_ref: (!first.subscriber_ref.is_empty()).then(|| first.subscriber_ref.clone()),
+        private_ip: ip(&first.private_ip),
+        private_port: port(first.private_port),
+        public_ip: ip(&first.public_ip),
+        public_port: port(first.public_port),
+        destination_ip: ip(&first.destination_ip),
+        destination_port: port(first.destination_port),
+        protocol: first.protocol,
+        start_ns: interval.start_ns,
+        end_ns: interval.end_ns,
+        create_ids: interval.create_ids,
+        delete_ids: interval.delete_ids,
+        raw_archive_refs,
+    })
+}
+
+impl SearchAnswer {
+    fn add(&mut self, cost: &Cost) {
+        self.segments_read += 1;
+        self.row_groups_read += cost.row_groups_read;
+        self.bytes_read += cost.bytes_read;
+        self.index_fallback |= cost.fallback;
+        self.excluded_rows += cost.excluded;
+    }
+}
+
+/// What reading one segment cost.
+struct Cost {
     row_groups_read: u64,
     bytes_read: u64,
     fallback: bool,
     excluded: u64,
 }
 
-/// The output columns of the matching rows.
-struct Output {
-    rows: Vec<ResultRow>,
+/// What one segment gave: translation rows, or whole session records.
+struct SegmentFound<T> {
+    items: Vec<T>,
+    cost: Cost,
+}
+
+impl<T> SegmentFound<T> {
+    fn new(found: &crate::lookup::SegmentLookup) -> Self {
+        Self {
+            items: Vec::new(),
+            cost: Cost {
+                row_groups_read: found.cost.row_groups_read,
+                bytes_read: found.cost.bytes_read,
+                fallback: matches!(found.read_with, ReadWith::Statistics(_)),
+                excluded: 0,
+            },
+        }
+    }
+}
+
+/// What reading the matching rows gave.
+struct Read<T> {
+    items: Vec<T>,
     excluded: u64,
     bytes: u64,
 }
 
-/// Reads the output columns of `rows` (in file order), only the pages that hold them where the page locations are
-/// known, and checks each row against the lookup again.
-fn read_output(
-    file: &crate::segment_file::SegmentFile,
+/// The leaf columns with these names, in this order.
+fn column_indexes(
+    file: &SegmentFile,
     state: &PageIndexState,
-    rows: &[RowRef],
-    lookup: &Lookup,
-) -> Result<Output, Reason> {
+    names: &[&str],
+) -> Result<Vec<usize>, Reason> {
     let (metadata, _) = segment_metadata(file, state);
     let schema = metadata.file_metadata().schema_descr();
-    let mut columns = Vec::with_capacity(OUTPUT_COLUMNS.len());
-    for name in OUTPUT_COLUMNS {
-        let c = schema
-            .columns()
-            .iter()
-            .position(|column| column.path().string() == name)
-            .ok_or_else(|| Reason::BadFooter(format!("no column {name}")))?;
-        columns.push(c);
-    }
+    names
+        .iter()
+        .map(|name| {
+            schema
+                .columns()
+                .iter()
+                .position(|column| column.path().string() == *name)
+                .ok_or_else(|| Reason::BadFooter(format!("no column {name}")))
+        })
+        .collect()
+}
+
+/// Reads `rows` (in file order) of the given leaf columns, only the pages that hold them where their page locations
+/// are known (whole column chunks otherwise), and gives each decoded batch to `each`. Every selected row must come
+/// back. Returns the bytes read.
+fn read_rows(
+    file: &SegmentFile,
+    state: &PageIndexState,
+    rows: &[RowRef],
+    columns: &[usize],
+    mut each: impl FnMut(&RecordBatch) -> Result<(), Reason>,
+) -> Result<u64, Reason> {
+    let (metadata, _) = segment_metadata(file, state);
+    let schema = metadata.file_metadata().schema_descr();
     let arrow = ArrowReaderMetadata::try_new(metadata.clone(), ArrowReaderOptions::new())
         .map_err(|e| Reason::BadFooter(e.to_string()))?;
     let projection = ProjectionMask::leaves(schema, columns.iter().copied());
     let (shared, file_length) = shared_file(file)?;
-    let mut out = Output {
-        rows: Vec::with_capacity(rows.len()),
-        excluded: 0,
-        bytes: 0,
-    };
+    let mut bytes = 0;
     let mut at = 0;
     while let Some(first) = rows.get(at) {
         let group = first.row_group;
@@ -535,13 +845,13 @@ fn read_output(
         let total = usize::try_from(metadata.row_group(group).num_rows())
             .map_err(|_| Reason::BadFooter("negative row count".to_owned()))?;
         let mut planned = Vec::new();
-        for c in &columns {
+        for c in columns {
             plan_column(&metadata, group, *c, total, &ranges, &mut planned)
                 .map_err(|why| Reason::BadFooter(why.to_owned()))?;
         }
         let merged = merge(planned, MERGE_GAP_BYTES);
         let reader = Prefetched::read(&shared, file_length, &merged)?;
-        out.bytes += merged.iter().map(|r| r.end - r.start).sum::<u64>();
+        bytes += merged.iter().map(|r| r.end - r.start).sum::<u64>();
         let unplanned = std::sync::Arc::clone(&reader.unplanned);
         let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, arrow.clone())
             .with_projection(projection.clone())
@@ -554,30 +864,8 @@ fn read_output(
         let mut decoded = 0usize;
         for batch in batches {
             let batch = batch.map_err(|e| Reason::BadData(e.to_string()))?;
-            let columns = OutputColumns::of(&batch).map_err(Reason::BadData)?;
-            for i in 0..batch.num_rows() {
-                decoded += 1;
-                let row = columns.row(i, &file.segment.tenant_id);
-                let same = lookup.matches(
-                    row.public_ip
-                        .map(stored_ip)
-                        .as_ref()
-                        .map(<[u8; 16]>::as_slice),
-                    row.public_port,
-                    row.protocol,
-                    row.event_time_ns,
-                );
-                if !same {
-                    return Err(Reason::BadData(
-                        "a matched row no longer matches when its output is read".to_owned(),
-                    ));
-                }
-                if columns.flags.value(i) & ADMISSION_WOULD_QUARANTINE != 0 {
-                    out.excluded += 1;
-                } else {
-                    out.rows.push(row);
-                }
-            }
+            decoded += batch.num_rows();
+            each(&batch)?;
         }
         let selected: usize = ranges.iter().map(|r| r.end - r.start).sum();
         if decoded != selected {
@@ -585,8 +873,90 @@ fn read_output(
                 "{decoded} rows decoded, {selected} selected"
             )));
         }
-        out.bytes += unplanned.take().1;
+        bytes += unplanned.take().1;
     }
+    Ok(bytes)
+}
+
+fn no_longer_matches() -> Reason {
+    Reason::BadData("a matched row no longer matches when its output is read".to_owned())
+}
+
+/// Reads the output columns of `rows` and checks each row against the lookup again.
+fn read_output(
+    file: &SegmentFile,
+    state: &PageIndexState,
+    rows: &[RowRef],
+    lookup: &Lookup,
+) -> Result<Read<ResultRow>, Reason> {
+    let columns = column_indexes(file, state, &OUTPUT_COLUMNS)?;
+    let mut out = Read {
+        items: Vec::with_capacity(rows.len()),
+        excluded: 0,
+        bytes: 0,
+    };
+    out.bytes = read_rows(file, state, rows, &columns, |batch| {
+        let columns = OutputColumns::of(batch).map_err(Reason::BadData)?;
+        for i in 0..batch.num_rows() {
+            let row = columns.row(i, &file.segment.tenant_id);
+            let same = lookup.matches(
+                row.public_ip
+                    .map(stored_ip)
+                    .as_ref()
+                    .map(<[u8; 16]>::as_slice),
+                row.public_port,
+                row.protocol,
+                row.event_time_ns,
+            );
+            if !same {
+                return Err(no_longer_matches());
+            }
+            if columns.flags.value(i) & ADMISSION_WOULD_QUARANTINE != 0 {
+                out.excluded += 1;
+            } else {
+                out.items.push(row);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Reads `rows` whole, as canonical events, and checks each against the lookup again.
+fn read_records(
+    file: &SegmentFile,
+    state: &PageIndexState,
+    rows: &[RowRef],
+    lookup: &Lookup,
+) -> Result<Read<CanonicalEvent>, Reason> {
+    let (metadata, _) = segment_metadata(file, state);
+    let every: Vec<usize> = (0..metadata.file_metadata().schema_descr().num_columns()).collect();
+    let mut out = Read {
+        items: Vec::with_capacity(rows.len()),
+        excluded: 0,
+        bytes: 0,
+    };
+    out.bytes = read_rows(file, state, rows, &every, |batch| {
+        for e in decode(batch).map_err(|e| Reason::BadData(e.to_string()))? {
+            let ip = e.public_ip.parse::<IpAddr>().ok().map(stored_ip);
+            let port = e.public_port.and_then(|p| u16::try_from(p).ok());
+            let time = e.event_time_utc.as_ref().map(to_nanos);
+            let same = time.is_some_and(|t| {
+                lookup.matches(ip.as_ref().map(<[u8; 16]>::as_slice), port, e.protocol, t)
+            });
+            if !same {
+                return Err(no_longer_matches());
+            }
+            if e.validation_flags
+                .contains(&(ValidationFlag::AdmissionWouldQuarantine as i32))
+            {
+                out.excluded += 1;
+            } else {
+                out.items.push(e);
+            }
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 

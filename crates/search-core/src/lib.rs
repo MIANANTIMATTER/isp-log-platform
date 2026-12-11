@@ -47,8 +47,10 @@ pub use prune::{
 };
 pub use scrub::{MAX_LISTED_FAILURES, ScrubFailure, ScrubLimits, ScrubPass, scrub_pass};
 pub use search::{
-    EXACT_EVENT_TYPES, ExactLookup, HARD_MAX_TIMEOUT, HARD_MAX_TOLERANCE_SECONDS, Incomplete,
-    ResultRow, SearchAnswer, SearchError, SearchLimits, Searcher, Window,
+    DEFAULT_MAX_SESSION_SECONDS, EXACT_EVENT_TYPES, ExactLookup, HARD_MAX_SESSION_SECONDS,
+    HARD_MAX_TIMEOUT, HARD_MAX_TOLERANCE_SECONDS, Incomplete, ResultRow,
+    SESSION_CLOCK_SLACK_SECONDS, SESSION_EVENT_TYPES, SearchAnswer, SearchError, SearchLimits,
+    Searcher, SessionResult, Window,
 };
 pub use segment_file::{
     DEFAULT_MAX_FOOTER_BYTES, DataRoot, Reason, RowGroupInfo, SegmentFile, Unavailable,

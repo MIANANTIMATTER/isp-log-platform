@@ -225,6 +225,16 @@ fn lookups_over_the_socket_return_the_callers_rows_with_their_ids_and_window() {
         (Some(true), Some(false))
     );
     assert_eq!(a["incomplete"], json!([]));
+    // No session records were written: none read, none found, and the wider window they would be read from is stated.
+    assert_eq!(
+        (a["session_count"].as_u64(), a["session_records"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(
+        a["session_window"]["from"],
+        "2026-11-17T19:14:56.000000000Z"
+    );
+    assert_eq!(a["session_window"]["to"], "2026-11-19T19:25:06.000000000Z");
     assert_eq!(
         (
             a["segments_considered"].as_u64(),

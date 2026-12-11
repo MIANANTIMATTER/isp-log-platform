@@ -37,8 +37,8 @@ use crate::segment_file::{Reason, SegmentFile, Unavailable, unavailable};
 
 /// The four sort columns a lookup tests, in this order (ADR 0021).
 pub const SORT_COLUMNS: [&str; 4] = ["public_ip", "public_port", "protocol", "event_time_utc"];
-/// The columns a search returns (part 2.3a1), the sort columns included. Their page locations (offset index) are
-/// decoded too, so a search reads only the pages that hold its rows; their min/max are not needed.
+/// The columns a search returns (part 2.3a1), the sort columns included. Every column's page locations (offset
+/// index) are decoded, so a search reads only the pages that hold its rows; their min/max are not needed.
 pub const OUTPUT_COLUMNS: [&str; 16] = [
     "event_time_utc",
     "device_id",
@@ -261,18 +261,11 @@ pub fn load(file: &SegmentFile, max_region_bytes: u64) -> Result<PageIndexState,
     Ok(PageIndexState::Checked(Arc::new(metadata)))
 }
 
-/// The sort columns, then the other output columns whose offset index every row group's footer points to.
+/// The sort columns, then every other column whose offset index every row group's footer points to. A session's
+/// records are read whole (part 2.3b1), so every column's page locations are kept, not only the output columns'.
 fn located_columns(metadata: &ParquetMetaData, sort: &[usize; 4]) -> Vec<usize> {
-    let schema = metadata.file_metadata().schema_descr();
     let mut out = sort.to_vec();
-    for name in OUTPUT_COLUMNS {
-        let Some(c) = schema
-            .columns()
-            .iter()
-            .position(|column| column.path().string() == name)
-        else {
-            continue;
-        };
+    for c in 0..metadata.file_metadata().schema_descr().num_columns() {
         let everywhere = metadata
             .row_groups()
             .iter()

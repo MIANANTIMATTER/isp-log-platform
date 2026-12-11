@@ -885,6 +885,7 @@
         "max_read_mib",
         "timeout_seconds",
         "max_segments",
+        "max_session_hours",
         "page_index_cache_mib"
       ],
       "properties": {
@@ -959,6 +960,11 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1000000
+        },
+        "max_session_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168
         },
         "page_index_cache_mib": {
           "type": "integer",

@@ -160,7 +160,7 @@ fn checked(state: &PageIndexState) -> &Arc<parquet::file::metadata::ParquetMetaD
 const LIMIT: u64 = 64 * 1024 * 1024;
 
 #[test]
-fn a_new_segment_gives_a_checked_page_index_of_the_sort_columns_only() {
+fn a_new_segment_gives_a_checked_page_index_with_min_max_of_the_sort_columns_only() {
     let sandbox = Sandbox::new("checked");
     let row = sandbox.write(&["tenant-a"]).remove(0);
     let file = sandbox.open(&row);
@@ -181,9 +181,10 @@ fn a_new_segment_gives_a_checked_page_index_of_the_sort_columns_only() {
             assert!(index.column_index(c).is_some(), "column index of {c}");
             assert!(index.page_locations(c).is_some(), "offset index of {c}");
         }
-        // Only the sort columns are decoded.
+        // Min/max only for the sort columns; page locations for every column (part 2.3b1), so a session's records
+        // are read whole, page by page.
         assert!(index.column_index(raw).is_none());
-        assert!(index.page_locations(raw).is_none());
+        assert!(index.page_locations(raw).is_some());
     }
 }
 

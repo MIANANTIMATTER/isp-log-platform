@@ -41,6 +41,10 @@ const PRUNE_SQL: &str = concat!(
     WHERE tenant_id = ANY($1) AND event_type = ANY($2)
       AND event_time_min_ns >= $3 AND event_time_min_ns <= $4
       AND event_time_max_ns >= $5
+      AND ($7::bytea IS NULL OR NOT EXISTS (
+            SELECT 1 FROM isp_catalog.searchable_segment_ip_ranges AS r
+            WHERE r.segment_id = searchable_segments.segment_id AND r.ip_column = 'public_ip'
+              AND ($7::bytea < r.min_ip OR $7::bytea > r.max_ip)))
     ORDER BY event_time_min_ns, relative_path
     LIMIT $6"
 );
@@ -58,6 +62,10 @@ pub struct PruneRequest {
     pub to_ns: i64,
     /// More matching segments than this is an error, never a silently shorter list.
     pub max_segments: u32,
+    /// When given (as stored: IPv6, or IPv4 mapped into IPv6), a segment whose catalogued `public_ip` range cannot
+    /// hold it is left out (part 2.3b1). A segment with no such range is kept: no range is never "no match"
+    /// (`docs/schema/catalog-v1.md`).
+    pub public_ip: Option<[u8; 16]>,
 }
 
 /// One searchable segment, as the catalog describes it.
@@ -246,6 +254,7 @@ pub fn prune_in(
             &request.to_ns,
             &request.from_ns,
             &limit,
+            &request.public_ip.as_ref().map(<[u8; 16]>::as_slice),
         ],
     )?;
     if rows.len() > request.max_segments as usize {
@@ -312,6 +321,7 @@ pub fn explain(
             &request.to_ns,
             &request.from_ns,
             &limit,
+            &request.public_ip.as_ref().map(<[u8; 16]>::as_slice),
         ],
     )?;
     let plan: PlanText = row.try_get(0)?;
@@ -343,6 +353,7 @@ mod tests {
             from_ns: 1_000,
             to_ns: 2_000,
             max_segments: 100,
+            public_ip: None,
         }
     }
 

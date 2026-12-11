@@ -69,8 +69,12 @@ One real sample (9 Dec 2026, one device, read in place outside the repository, c
    - **Not set:** `VALIDATION_FLAG_TIMEZONE_FROM_DEVICE_CONFIG`, because the schema ties it to the header time,
      which carries its own offset (`bng.time_zone` records the zone instead).
    - **A session can be written long after it started (owner, 9 Dec 2026).** A lookup at time T must therefore read
-     rows written up to **T + a maximum session length**, not only T ± the tolerance. That maximum is **proposed as
-     a 2.3b setting and not decided now**; 2.3b states the value, its cost and what a longer session would miss.
+     rows written up to **T + a maximum session length**, not only T ± the tolerance. **The owner set it to 24 hours
+     by default (11 Dec 2026)**, configurable as `search.max_session_hours` up to 7 days (part 2.3b1).
+     - **What it costs:** session records are read from T ± (tolerance + 24 h + 5 min), about 580 five-minute
+       windows per tenant and writer shard, cut down by the catalog's public-IP ranges.
+     - **What a longer session misses:** a session longer than 24 hours is still found, with its start or end
+       unknown. One longer than about 48 hours that spans T has neither record in that window, and is missed.
 4. **IPv6 is flagged, not parsed (owner, 9 Dec 2026).** A line whose address type is not IPv4 is quarantined as
    `UNSUPPORTED_FORMAT`, stored and counted per vendor, until a real sample shows how the BNG writes IPv6 (D-41,
    a question for the network team). Its syntax is not guessed.

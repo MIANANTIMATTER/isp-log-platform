@@ -14,16 +14,19 @@
 //! **The answer** states the exact window (`from`, `to`, both inclusive, UTC, nanoseconds), the tolerance, the
 //! catalog snapshot, what was read, whether the page index fell back, `complete`, and when not complete the reasons
 //! (`timeout`, `row_cap`, `read_limit`, `segment_unavailable`), then the unavailable segments by reason, then the
-//! rows. **Errors** are `{"request_id": ..., "error": {"code": ..., "message": ...}}`; a message never repeats the
+//! translation rows, then the sessions active at some instant of the window (part 2.3b1), each with its start and
+//! end or `null` where unknown, and the wider `session_window` their records were read from. **Errors** are `{"request_id": ..., "error": {"code": ..., "message": ...}}`; a message never repeats the
 //! request's values.
 
 use std::net::IpAddr;
 
 use jiff::Timestamp;
 use search_core::search::{TCP, UDP};
-use search_core::{ExactLookup, ResultRow, SearchAnswer};
+use search_core::{
+    ExactLookup, ResultRow, SESSION_CLOCK_SLACK_SECONDS, SearchAnswer, SessionResult,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// The body of `POST /v1/lookup`.
 #[derive(Debug, Clone, Deserialize)]
@@ -170,10 +173,39 @@ impl<'a> From<&'a ResultRow> for RowJson<'a> {
     }
 }
 
+/// One session of an answer. An unknown start or end is `null` with `start_known` or `ended` false: unbounded,
+/// never guessed (ADR 0016).
+fn session_json(s: &SessionResult) -> Value {
+    json!({
+        "tenant_id": s.tenant_id,
+        "start": s.start_ns.map(rfc3339),
+        "start_ns": s.start_ns,
+        "start_known": s.start_ns.is_some(),
+        "end": s.end_ns.map(rfc3339),
+        "end_ns": s.end_ns,
+        "ended": s.end_ns.is_some(),
+        "device_id": s.device_id,
+        "device_hostname": s.device_hostname,
+        "subscriber_ref": s.subscriber_ref,
+        "private_ip": s.private_ip,
+        "private_port": s.private_port,
+        "public_ip": s.public_ip,
+        "public_port": s.public_port,
+        "destination_ip": s.destination_ip,
+        "destination_port": s.destination_port,
+        "protocol": protocol_name(s.protocol),
+        "event_type": "nat_session",
+        "create_ids": s.create_ids,
+        "delete_ids": s.delete_ids,
+        "raw_archive_refs": s.raw_archive_refs,
+    })
+}
+
 /// The answer to a lookup, as JSON.
 #[must_use]
 pub fn answer_json(request_id: &str, a: &SearchAnswer) -> String {
     let rows: Vec<RowJson<'_>> = a.rows.iter().map(RowJson::from).collect();
+    let sessions: Vec<Value> = a.sessions.iter().map(session_json).collect();
     let unavailable: Vec<_> = a
         .unavailable
         .iter()
@@ -188,6 +220,14 @@ pub fn answer_json(request_id: &str, a: &SearchAnswer) -> String {
             "to_ns": a.to_ns,
             "tolerance_seconds": a.tolerance_seconds,
         },
+        "session_window": {
+            "from": rfc3339(a.session_read_from_ns),
+            "to": rfc3339(a.session_read_to_ns),
+            "from_ns": a.session_read_from_ns,
+            "to_ns": a.session_read_to_ns,
+            "max_session_seconds": a.max_session_seconds,
+            "clock_slack_seconds": SESSION_CLOCK_SLACK_SECONDS,
+        },
         "snapshot": rfc3339(a.snapshot_micros.saturating_mul(1_000)),
         "segments_considered": a.segments_considered,
         "segments_read": a.segments_read,
@@ -199,8 +239,11 @@ pub fn answer_json(request_id: &str, a: &SearchAnswer) -> String {
         "segments_unavailable": unavailable,
         "excluded_rows": a.excluded_rows,
         "seconds": a.seconds,
+        "session_records": a.session_records,
         "row_count": a.rows.len(),
         "rows": rows,
+        "session_count": a.sessions.len(),
+        "sessions": sessions,
     })
     .to_string()
 }
@@ -217,7 +260,6 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use search_core::{Incomplete, Reason, Unavailable};
-    use serde_json::Value;
 
     use super::*;
 
@@ -320,6 +362,28 @@ mod tests {
             row_groups_read: 2,
             bytes_read: 4096,
             rows: vec![row],
+            sessions: vec![SessionResult {
+                tenant_id: "tenant-a".to_owned(),
+                device_id: "dev-bng".to_owned(),
+                device_hostname: "EXAMPLE-BNG".to_owned(),
+                subscriber_ref: None,
+                private_ip: Some("198.18.0.2".parse().expect("ip")),
+                private_port: Some(6000),
+                public_ip: Some("203.0.113.7".parse().expect("ip")),
+                public_port: Some(40123),
+                destination_ip: None,
+                destination_port: None,
+                protocol: TCP,
+                start_ns: None,
+                end_ns: Some(1_795_029_610_000_000_000),
+                create_ids: Vec::new(),
+                delete_ids: vec!["bng@9".to_owned()],
+                raw_archive_refs: vec!["a/b.log:9".to_owned()],
+            }],
+            session_read_from_ns: 1_795_029_540_000_000_000 - 86_700_000_000_000,
+            session_read_to_ns: 1_795_029_660_000_000_000 + 86_700_000_000_000,
+            max_session_seconds: 86_400,
+            session_records: 1,
             complete: false,
             incomplete: vec![Incomplete::SegmentUnavailable],
             unavailable: vec![Unavailable {
@@ -367,6 +431,22 @@ mod tests {
         );
         assert_eq!(r["destination_ip"], "2001:db8::9");
         assert!(r["destination_port"].is_null() && r["raw_archive_ref"].is_null());
+        assert_eq!(
+            v["session_window"]["from"],
+            "2026-11-17T19:14:00.000000000Z"
+        );
+        assert_eq!(v["session_window"]["to"], "2026-11-19T19:26:00.000000000Z");
+        assert_eq!(v["session_window"]["max_session_seconds"], 86_400);
+        assert_eq!(v["session_count"], 1);
+        let session = &v["sessions"][0];
+        assert_eq!(
+            (session["start"].is_null(), session["start_known"].as_bool()),
+            (true, Some(false))
+        );
+        assert_eq!(session["end"], "2026-11-18T19:20:10.000000000Z");
+        assert_eq!(session["ended"], true);
+        assert_eq!(session["delete_ids"], json!(["bng@9"]));
+        assert_eq!(session["event_type"], "nat_session");
         // The segment's path stays in the catalog.
         assert!(!v.to_string().contains("x.parquet"));
     }

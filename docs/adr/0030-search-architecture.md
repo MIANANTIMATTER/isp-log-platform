@@ -55,6 +55,30 @@
       lookup's values.
     - **Built ahead of 2.3b:** the concurrency slots and the queue wait of item 6. Still in 2.3b: their metrics,
       `/metrics`, the scrub on a timer, sessions and port blocks, and the systemd unit (with the socket's group).
+  - **2.3b1:** sessions in the exact lookup (owner decision 4).
+    - **Records read:** `NAT_SESSION` records are pruned from the window widened on both sides by the maximum
+      session length (default 24 hours) and the 5-minute clock slack of ADR 0033's cross-check. Within that, only
+      the records of the public IP, port and protocol are read, whole, page by page.
+    - **Matching:** the records are paired by `sessions::pair` (ADR 0033, decision 7), and the sessions active at
+      some instant of the window are returned, with start and end or "unknown".
+    - **What is missed:** a session longer than the maximum is still found, with one end unknown. A session longer
+      than about twice the maximum that spans T has neither record in the read window, and is missed. The cost
+      is about 2 × 24 h / 5 min ≈ 580 windows per tenant and writer shard. The public-IP pruning below cuts that
+      to the segments whose address range can hold the address.
+    - **Public-IP pruning:** pruning now also uses the catalog's `public_ip` ranges (`segment_ip_ranges`). A segment
+      with no range is kept. Translation and session segments are pruned in one snapshot, and together they must
+      stay within `max_segments`.
+    - **The answer adds:**
+      - the session read window;
+      - the maximum used;
+      - the session records read;
+      - the sessions, each with start and end or `null`, its `CREATE` and `DELETE` row ids, and their raw archive
+        references.
+    - **Exclusions:** admission-flagged session records are excluded and counted like rows, so a session whose
+      `DELETE` was flagged stays open.
+    - **The row cap** counts rows and sessions in the answer, and caps the session records one search reads.
+    - **The page-index loader** now keeps every column's page locations, so whole records are read page by page.
+    - **ICMP sessions** (found by address and time, no port) come in 2.3b2.
 
 ## Owner decisions (11 Dec 2026)
 
@@ -66,6 +90,12 @@
    unchanged if a segment is ever rewritten.
 3. **The Unix-socket HTTP/1.1 is hand-written and bounded,** like the pipeline services' `/metrics` endpoint: no
    HTTP library and no async runtime (part 2.3a2).
+4. **The maximum session length is 24 hours by default,** configurable as `search.max_session_hours` up to 7 days
+   (ADR 0033, decision 3; part 2.3b1).
+5. **A segment the scrub found changed is treated as unavailable** until an operator acts. Search stops reading
+   it; every answer that would need it is incomplete with reason `checksum_differs` and lists the segment; a
+   metric drives an `isp-monitor` alert. `isp-search` is read-only and cannot quarantine it in the catalog, so this
+   is held in memory: after a restart the next scrub pass finds it again (part 2.3b3).
 
 ## Context
 

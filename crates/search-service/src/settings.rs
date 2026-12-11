@@ -39,6 +39,7 @@ struct SearchDoc {
     max_read_mib: u64,
     timeout_seconds: u64,
     max_segments: u32,
+    max_session_hours: u32,
     page_index_cache_mib: u64,
 }
 
@@ -110,6 +111,7 @@ impl SearchSettings {
                 max_read_bytes: s.max_read_mib.saturating_mul(MIB),
                 timeout: Duration::from_secs(s.timeout_seconds),
                 max_segments: s.max_segments,
+                max_session_seconds: s.max_session_hours.saturating_mul(3600),
             },
             cache: CacheLimits {
                 max_bytes: s.page_index_cache_mib.saturating_mul(MIB),
@@ -217,6 +219,10 @@ mod tests {
                 Box::new(|s| s.limits.timeout = Duration::from_secs(121)),
             ),
             ("no cache", Box::new(|s| s.cache.max_bytes = 0)),
+            (
+                "session",
+                Box::new(|s| s.limits.max_session_seconds = 7 * 86_400 + 1),
+            ),
         ];
         for (name, change) in cases {
             let mut s = good.clone();

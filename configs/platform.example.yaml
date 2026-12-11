@@ -92,10 +92,13 @@ search:                            # ADR 0030: isp-search, read-only, answers is
   max_request_bytes: 65536
   default_tolerance_seconds: 60    # the window is time +- tolerance, never widened
   max_tolerance_seconds: 3600      # hard maximum 3600
-  max_rows: 100000                 # rows per search; more is a cut-short answer (row_cap)
+  max_rows: 100000                 # rows and sessions per answer, session records per search (row_cap)
   max_read_mib: 4096               # bytes read from segments per search (read_limit)
   timeout_seconds: 30              # hard maximum 120
   max_segments: 10000              # more matching segments is an error, never a short list
+  max_session_hours: 24            # owner, 11 Dec 2026; hard maximum 168. Session records are read from
+                                   # T +- (tolerance + this + 5 min); a session longer than about twice this that
+                                   # spans T is missed, one longer than this is found with an unknown start or end
   page_index_cache_mib: 256        # checked page indexes kept in memory
 
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md

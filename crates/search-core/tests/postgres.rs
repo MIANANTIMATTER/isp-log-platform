@@ -7,14 +7,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use catalog::{CatalogConfig, CatalogSink, ReconcileOptions, migrate, reconcile};
-use common::canonical::v1::{CanonicalEvent, IngestRef};
+use common::canonical::v1::{CanonicalEvent, IngestRef, NatEventAction, ValidationFlag};
 use pbjson_types::Timestamp;
 use postgres::types::{FromSql, Type};
 use postgres::{Client, IsolationLevel};
+use search_core::sessions::pair;
 use search_core::{
     CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Incomplete,
     PruneError, PruneRequest, Reason, ResultRow, ScrubLimits, SearchAnswer, SearchError,
-    SearchLimits, SearchMetrics, Searcher, prune, prune_in, scrub_pass,
+    SearchLimits, SearchMetrics, Searcher, SessionResult, prune, prune_in, scrub_pass,
 };
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 
@@ -203,6 +204,7 @@ fn request(tenants: &[&str], from: i64, to: i64) -> PruneRequest {
         from_ns: from,
         to_ns: to,
         max_segments: 10_000,
+        public_ip: None,
     }
 }
 
@@ -1389,5 +1391,295 @@ fn the_search_role_reads_the_searchable_views_and_nothing_else() {
             Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
             "{refused}: {error}"
         );
+    }
+}
+
+// Part 2.3b1: sessions, paired from their CREATE and DELETE records at search time (ADR 0033, decision 3).
+
+const BNG_PORT: u32 = 1024;
+
+/// One fictional BNG session record of `tenant`, from the BNG fixture: a CREATE at its start or a DELETE at its
+/// end, logged one second after that session time.
+fn session_record(
+    tenant: &str,
+    position: u64,
+    create: bool,
+    at: i64,
+    port: u32,
+    private_port: u32,
+) -> CanonicalEvent {
+    let text = include_str!("../../../tests/fixtures/bng/session-pairs.expected.json");
+    let v: serde_json::Value = serde_json::from_str(text).expect("fixture");
+    let mut e: CanonicalEvent = serde_json::from_value(v["events"][0].clone()).expect("event");
+    let time = Some(Timestamp {
+        seconds: at,
+        nanos: 0,
+    });
+    e.tenant_id = tenant.to_owned();
+    e.public_port = Some(port);
+    e.private_port = Some(private_port);
+    e.source_port = Some(private_port);
+    if create {
+        e.nat_event_action = NatEventAction::Create as i32;
+        e.vendor_event_code = "SADD".to_owned();
+        e.session_start_utc = time;
+        e.session_end_utc = None;
+    } else {
+        e.nat_event_action = NatEventAction::Delete as i32;
+        e.vendor_event_code = "SDEL".to_owned();
+        e.session_start_utc = None;
+        e.session_end_utc = time;
+    }
+    e.event_time_utc = Some(Timestamp {
+        seconds: at + 1,
+        nanos: 0,
+    });
+    e.receive_time_utc = e.event_time_utc;
+    e.raw_archive_ref = format!("test/{tenant}/bng.log:{position}");
+    e.ingest_ref = Some(IngestRef {
+        stream: format!("bng-{tenant}"),
+        position,
+    });
+    e.event_id = format!("bng-{tenant}@{position}");
+    e.validation_flags.retain(|f| *f < 5);
+    e
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|id| (*id).to_owned()).collect()
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn sessions_active_in_the_window_are_paired_from_records_read_up_to_the_maximum_session_length() {
+    const H: i64 = 3_600;
+    let db = TestDb::new("sessions");
+    db.tenants(&["tenant-a", "tenant-b"]);
+    let a = "tenant-a";
+    let mut flagged = session_record(a, 15, false, T0 + 50, BNG_PORT, 41_008);
+    flagged
+        .validation_flags
+        .push(ValidationFlag::AdmissionWouldQuarantine as i32);
+    // Stored in no particular order: each DELETE is pushed before its CREATE.
+    let mut events = vec![
+        // s0: active across T0; and an exact duplicate of its CREATE.
+        session_record(a, 1, false, T0 + 100, BNG_PORT, 41_000),
+        session_record(a, 0, true, T0 - 100, BNG_PORT, 41_000),
+        session_record(a, 2, true, T0 - 100, BNG_PORT, 41_000),
+        // s1: ended two hours before T0.
+        session_record(a, 4, false, T0 - 2 * H, BNG_PORT, 41_001),
+        session_record(a, 3, true, T0 - 3 * H, BNG_PORT, 41_001),
+        // s2: 31 hours long; its CREATE is older than T0 - 24 h - 5 min, so only its DELETE is read.
+        session_record(a, 6, false, T0 + H, BNG_PORT, 41_002),
+        session_record(a, 5, true, T0 - 30 * H, BNG_PORT, 41_002),
+        // s3: started ten minutes before T0, no DELETE yet: never treated as ended.
+        session_record(a, 7, true, T0 - 600, BNG_PORT, 41_003),
+        // s4: starts an hour after T0.
+        session_record(a, 9, false, T0 + H + 100, BNG_PORT, 41_004),
+        session_record(a, 8, true, T0 + H, BNG_PORT, 41_004),
+        // s5: 60 hours long across T0: both records are outside the session window, so it is missed (the stated
+        // cost of the 24-hour maximum).
+        session_record(a, 11, false, T0 + 30 * H, BNG_PORT, 41_005),
+        session_record(a, 10, true, T0 - 30 * H, BNG_PORT, 41_005),
+        // s6: another public port.
+        session_record(a, 13, false, T0 + 10, BNG_PORT + 1, 41_006),
+        session_record(a, 12, true, T0 - 10, BNG_PORT + 1, 41_006),
+        // s8: its DELETE was flagged by the admission check, so it is excluded and the CREATE stays open.
+        flagged,
+        session_record(a, 14, true, T0 - 50, BNG_PORT, 41_008),
+        // s7: tenant-b, same public address and port.
+        session_record("tenant-b", 1, false, T0 + 10, BNG_PORT, 41_007),
+        session_record("tenant-b", 0, true, T0 - 10, BNG_PORT, 41_007),
+    ];
+    db.write("w1", std::mem::take(&mut events), true);
+    let mut reader = db.reader();
+    let search = searcher(&db, SearchLimits::default());
+    let lookup = |tenants: &[&str]| ExactLookup {
+        tenants: tenants.iter().map(|t| (*t).to_owned()).collect(),
+        public_ip: "203.0.113.130".parse().expect("address"),
+        public_port: u16::try_from(BNG_PORT).expect("port"),
+        protocol: search_core::search::TCP,
+        time_ns: T0 * NS,
+        tolerance_seconds: Some(60),
+        max_rows: None,
+    };
+    let answer = search
+        .exact(&mut reader, &lookup(&["tenant-a"]))
+        .expect("search");
+    assert!(answer.complete, "{answer:?}");
+    assert!(answer.rows.is_empty(), "no translations were written");
+    let reach = (24 * H + 300 + 60) * NS;
+    assert_eq!(
+        (answer.session_read_from_ns, answer.session_read_to_ns),
+        (T0 * NS - reach, T0 * NS + reach)
+    );
+    assert_eq!(answer.max_session_seconds, 86_400);
+    // Read: s0 (3), s1 (2), s2's DELETE, s3, s4 (2), s8's CREATE; s8's DELETE excluded.
+    assert_eq!((answer.session_records, answer.excluded_rows), (10, 1));
+    let found: Vec<_> = answer
+        .sessions
+        .iter()
+        .map(|s| {
+            (
+                s.start_ns,
+                s.end_ns,
+                s.create_ids.clone(),
+                s.delete_ids.clone(),
+            )
+        })
+        .collect();
+    let at = |seconds: i64| Some(seconds * NS);
+    assert_eq!(
+        found,
+        vec![
+            (None, at(T0 + H), ids(&[]), ids(&["bng-tenant-a@6"])),
+            (at(T0 - 600), None, ids(&["bng-tenant-a@7"]), ids(&[])),
+            (
+                at(T0 - 100),
+                at(T0 + 100),
+                ids(&["bng-tenant-a@0", "bng-tenant-a@2"]),
+                ids(&["bng-tenant-a@1"])
+            ),
+            (at(T0 - 50), None, ids(&["bng-tenant-a@14"]), ids(&[])),
+        ]
+    );
+    let s0: &SessionResult = &answer.sessions[2];
+    assert_eq!(
+        (s0.private_port, s0.public_port, s0.protocol),
+        (Some(41_000), Some(1024), search_core::search::TCP)
+    );
+    assert_eq!(s0.subscriber_ref.as_deref(), Some("user.Example01"));
+    assert_eq!(
+        s0.raw_archive_refs,
+        [
+            "test/tenant-a/bng.log:0",
+            "test/tenant-a/bng.log:2",
+            "test/tenant-a/bng.log:1"
+        ]
+    );
+
+    // The same answer from the records themselves: every record of the lookup in the session window, paired.
+    let window = (T0 * NS - 60 * NS, T0 * NS + 60 * NS);
+    let all = [
+        session_record(a, 1, false, T0 + 100, BNG_PORT, 41_000),
+        session_record(a, 0, true, T0 - 100, BNG_PORT, 41_000),
+        session_record(a, 2, true, T0 - 100, BNG_PORT, 41_000),
+        session_record(a, 4, false, T0 - 2 * H, BNG_PORT, 41_001),
+        session_record(a, 3, true, T0 - 3 * H, BNG_PORT, 41_001),
+        session_record(a, 6, false, T0 + H, BNG_PORT, 41_002),
+        session_record(a, 7, true, T0 - 600, BNG_PORT, 41_003),
+        session_record(a, 9, false, T0 + H + 100, BNG_PORT, 41_004),
+        session_record(a, 8, true, T0 + H, BNG_PORT, 41_004),
+        session_record(a, 14, true, T0 - 50, BNG_PORT, 41_008),
+    ];
+    let oracle: Vec<_> = pair(&all)
+        .intervals
+        .into_iter()
+        .filter(|i| i.active_during(window.0, window.1))
+        .map(|i| (i.start_ns, i.end_ns, i.create_ids, i.delete_ids))
+        .collect();
+    let mut sorted = oracle.clone();
+    sorted.sort();
+    let mut got = found.clone();
+    got.sort();
+    assert_eq!(got, sorted);
+
+    // Tenants stay apart; both together see both.
+    let b = search
+        .exact(&mut reader, &lookup(&["tenant-b"]))
+        .expect("search");
+    assert_eq!(b.sessions.len(), 1);
+    assert_eq!(b.sessions[0].tenant_id, "tenant-b");
+    let both = search
+        .exact(&mut reader, &lookup(&["tenant-a", "tenant-b"]))
+        .expect("search");
+    assert_eq!(both.sessions.len(), 5);
+
+    // A window that ends before s0 starts: only the sessions with an unknown start or that started before it.
+    let early = search
+        .exact(
+            &mut reader,
+            &ExactLookup {
+                time_ns: (T0 - 400) * NS,
+                ..lookup(&["tenant-a"])
+            },
+        )
+        .expect("search");
+    assert_eq!(
+        early
+            .sessions
+            .iter()
+            .map(|s| s.start_ns)
+            .collect::<Vec<_>>(),
+        vec![None, at(T0 - 600)]
+    );
+
+    // The catalog's public-IP ranges prune: another address considers no segment at all.
+    let other = search
+        .exact(
+            &mut reader,
+            &ExactLookup {
+                public_ip: "203.0.113.131".parse().expect("address"),
+                ..lookup(&["tenant-a"])
+            },
+        )
+        .expect("search");
+    assert_eq!((other.segments_considered, other.session_records), (0, 0));
+
+    // A row cap below the sessions found cuts the answer short and says so.
+    let capped = search
+        .exact(
+            &mut reader,
+            &ExactLookup {
+                max_rows: Some(2),
+                ..lookup(&["tenant-a"])
+            },
+        )
+        .expect("search");
+    assert!(!capped.complete);
+    assert_eq!(capped.incomplete, vec![Incomplete::RowCap]);
+    assert!(capped.sessions.len() <= 2);
+
+    // A shorter maximum reads a narrower window: s2's DELETE (an hour after T0) is then outside it.
+    let short = searcher(
+        &db,
+        SearchLimits {
+            max_session_seconds: 1_800,
+            ..SearchLimits::default()
+        },
+    )
+    .exact(&mut reader, &lookup(&["tenant-a"]))
+    .expect("search");
+    assert!(
+        short
+            .sessions
+            .iter()
+            .all(|s| s.delete_ids != ids(&["bng-tenant-a@6"]))
+    );
+    assert_eq!(short.session_read_to_ns, T0 * NS + (1_800 + 300 + 60) * NS);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn pruning_by_address_keeps_segments_without_a_catalogued_range() {
+    // Part 2.3b1: no public-IP range row is never "no match" (docs/schema/catalog-v1.md).
+    let db = TestDb::new("iprange");
+    db.tenants(&["tenant-a"]);
+    db.synthetic("tenant-a", NAT, T0, 3, 300);
+    db.write("w1", vec![on_time("tenant-a", 0, T0 + 900)], true);
+    let mut reader = db.reader();
+    let window = request(&["tenant-a"], T0 * NS, (T0 + 1_200) * NS);
+    assert_eq!(paths(&mut reader, &window).len(), 4);
+    let written: std::net::IpAddr = base_event().public_ip.parse().expect("address");
+    let stored = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        std::net::IpAddr::V6(v6) => v6.octets(),
+    };
+    for (ip, want) in [(written, 4), ("192.0.2.1".parse().expect("address"), 3)] {
+        let by_ip = PruneRequest {
+            public_ip: Some(stored(ip)),
+            ..window.clone()
+        };
+        assert_eq!(paths(&mut reader, &by_ip).len(), want, "{ip}");
     }
 }
