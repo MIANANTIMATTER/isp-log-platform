@@ -94,6 +94,8 @@ pub enum Reason {
     },
     /// The file's SHA-256 is not the catalog's. Only from [`SegmentFile::verify_sha256`].
     ChecksumDiffers,
+    /// The rows a lookup reads cannot be decoded (part 2.2b2b).
+    BadData(String),
 }
 
 impl fmt::Display for Reason {
@@ -121,6 +123,7 @@ impl fmt::Display for Reason {
                 "the footer's {field} is {footer}, the catalog says {catalog}"
             ),
             Self::ChecksumDiffers => write!(f, "the SHA-256 differs from the catalog"),
+            Self::BadData(why) => write!(f, "bad data: {why}"),
         }
     }
 }

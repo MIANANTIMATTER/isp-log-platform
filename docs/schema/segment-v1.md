@@ -161,6 +161,9 @@ skipped silently and never read.
   recorded must be where the footer puts it, its bytes must hash to the catalog's SHA-256, and the sort columns'
   entries must decode and fit the row groups. Otherwise the segment is read with row-group statistics, and the
   reason is counted. A segment without a recorded region (written before part 2.2b) is always read that way.
+- **A lookup (part 2.2b2b, ADR 0012):** row groups are kept by the footer's statistics of the four sort columns,
+  pages by the checked page index (whole row groups on a fallback); the byte ranges to read are planned, merged
+  when at most 64 KiB apart and read before decoding; every row decoded is tested against the whole lookup.
 - **Not per query:** the full SHA-256 (`verify_sha256`), as ADR 0030 decides. A change inside the data that keeps
   the size and footer is caught only by it; a test shows this. **Measured in part 2.2a3:** the hash runs at 683
   MB/s on one laptop core (warm). For the 2.5 files a lookup keeps, that is about 0.8 s and 530 MB read per lookup

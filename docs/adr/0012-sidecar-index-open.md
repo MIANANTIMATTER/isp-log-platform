@@ -164,6 +164,40 @@ The spec's 2.2b items, mapped to this decision:
   back with their reason; the cache answers again, counts every outcome, stays within its limit and does not keep a
   result larger than it; with PostgreSQL, every pruned segment's region checks out.
 
+### Built in part 2.2b2b (11 Dec 2026): the lookup read path
+
+- **Where:** `search-core`, `lookup.rs`: `lookup_segment(file, state, lookup)` for one opened segment and its page
+  index state from the cache. A lookup is one public IP (stored as IPv6 or IPv4 mapped into IPv6), a port or port
+  block, one protocol and an inclusive event-time range.
+- **Row groups:** kept by the footer's min/max of the four sort columns.
+- **Pages, with a checked page index:** for each sort column, the pages whose min/max may match (a page of nulls
+  never does), as row ranges, intersected over the four columns. A kept row group with no such rows is not read.
+- **With a fallback** (step 6, decision B included): each kept row group is read whole. The footer the segment
+  was opened with has no page index, so an unchecked one cannot be used.
+- **Merged reads (step 4):** the byte ranges the page reader will ask for are planned first: the pages kept and
+  each column's dictionary page, or the whole column chunks on a fallback. Ranges at most 64 KiB apart
+  (`MERGE_GAP_BYTES`, to be tuned on the pilot's disks) are merged and read with one request each, one row group
+  at a time, before decoding; the Parquet reader is served from those bytes. A read outside the plan goes to the
+  file and is counted as unplanned: it costs time, never rows.
+- **Every row decoded is tested against the whole lookup,** so a match is never added by pruning. A row without a
+  public IP or port never matches.
+- **The answer:** each matching row's position (row group, row), in file order, and the cost: row groups kept and
+  read, pages read, rows decoded, bytes and read requests, unplanned requests. Part 2.3a reads the output columns
+  of those rows; part 2.2b3 exposes the cost as metrics.
+- **Errors:** rows that cannot be decoded make the segment unavailable (`bad data`), as a failed 2.1b check does.
+- **Tests (each answer compared with a full scan read and tested by the test itself):** 177 lookups on a file of
+  6,000 fictional rows (TCP, UDP and ICMP without ports, five IPv4 addresses, 3 row groups of 128-row pages):
+  exact to the nanosecond and ± 60 s, port blocks, every address and protocol over the whole window, and lookups
+  that must find nothing. Through the checked page index: 113,472 rows decoded and 523 read requests for 3,576
+  pages, against 1,050,000 rows decoded with statistics only; bytes read are about the same in a file this small,
+  because its column chunks are a few KB apart and merging joins them. The owner's decision-B test: a segment
+  without a region hash, whose file does have a page index, is read with statistics only, each kept row group
+  whole, and every answer equals the full scan. A page-index region with one changed byte is caught by the
+  checksum and the answers still equal the full scan. Lookups outside the data, and empty port or time ranges,
+  read nothing. No test made an unplanned read. With PostgreSQL: pruning, opening, the checked page index and a
+  lookup find every row of each catalogued segment.
+- **Not yet:** IPv6 rows in these tests (part 2.3b covers IPv6 lookups); the output columns (part 2.3a).
+
 ## Owner decision (10 Dec 2026)
 
 **B: segments without a page-index checksum are searched with row-group statistics only,** never with their
@@ -174,7 +208,7 @@ above say so.
 
 - **Cold reads on the pilot's disks miss the SLA.** A lookup makes about 1,400 read requests; on a spinning
   disk each may be a seek (inferred). The remedies, in this order:
-  1. merge page reads;
+  1. merge page reads further: a wider gap than part 2.2b2b's 64 KiB;
   2. sort each file by public endpoint, not only each row group (ADR 0005's alternative), so statistics keep about
      one row group per file instead of about 47 (not measured; the writer must then sort a whole window);
   3. a sidecar.

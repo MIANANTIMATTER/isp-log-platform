@@ -1,6 +1,6 @@
-# Handoff: Phase 2, part 2.2b2a (the checked page-index loader and its cache); next 2.2b2b after the owner's "go"
+# Handoff: Phase 2, part 2.2b2b (the lookup read path); next 2.2b3 after the owner's "go"
 
-## Exact state (10 Dec 2026)
+## Exact state (11 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -83,12 +83,19 @@
   - **2.2b1 (`42adf9a`, CI run 48614746627 green on every job):** the writer writes data pages of at most `segments.data_page_rows` rows (default 1,024)
     and `public_port` delta-encoded without a dictionary; the manifest and the catalog (migration 14) record the
     page-index region's SHA-256, and `verify_segment` checks it. Details in ADR 0012, "Built in part 2.2b1".
-  - **2.2b2 in two parts (owner's go, 10 Dec 2026).** **2.2b2a (this part):** migration 15, the checked loader and
-    its cache (`search-core`, `page_index.rs`; ADR 0012, "Built in part 2.2b2a"). **Next, 2.2b2b:** the lookup read
-    path, merged reads and the full-scan tests. **Owner, 10 Dec 2026, decision B:** a segment with no region hash
-    (written before 2.2b) is read with row-group statistics only, never its unchecked page index; a 2.2b2 test
-    shows such a file's answer equals a full scan.
-  - **Then 2.2b3:** metrics and the periodic whole-file SHA-256 scrub.
+  - **2.2b2 in two parts (owner's go, 10 Dec 2026).**
+    - **2.2b2a (`05ca96a`, CI run 48621655332 green on every job):** migration 15, the checked loader and its
+      cache (`search-core`, `page_index.rs`; ADR 0012, "Built in part 2.2b2a"). Local `make ui-seed` could not
+      run while the owner's own UI stack held its container name; CI's UI job ran it.
+    - **2.2b2b (this part, owner's go 11 Dec 2026):** the lookup read path (`search-core`, `lookup.rs`): row
+      groups by footer statistics, pages by the checked page index, planned reads merged within 64 KiB and read
+      before decoding, every row tested, matching rows' positions and the cost returned (ADR 0012, "Built in part
+      2.2b2b"). **Owner, 10 Dec 2026, decision B:** a segment with no region hash (written before 2.2b) is read
+      with row-group statistics only, never its unchecked page index; the test
+      `a_segment_without_a_region_hash_is_read_by_statistics_only_and_equals_a_full_scan` shows its answers equal
+      a full scan.
+  - **Next, 2.2b3:** metrics (per search, fallbacks by reason, checksum failures, cache) and the periodic
+    whole-file SHA-256 scrub.
   - **The real sample** is read in place, outside the repository, with counts only.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`

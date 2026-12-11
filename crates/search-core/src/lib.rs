@@ -10,15 +10,23 @@
 //! - **The page index** (part 2.2b2a, `page_index`, ADR 0012): a segment's page-index region read once, its
 //!   SHA-256 checked against the catalog, only the four sort columns' entries decoded, and kept in a cache bounded
 //!   in bytes. A segment without a checked page index is read with row-group statistics, and the reason is counted.
+//! - **The lookup read path** (part 2.2b2b, `lookup`, ADR 0012): in one segment, row groups kept by the footer's
+//!   statistics, pages by the checked page index (or whole row groups on a fallback), the planned reads merged and
+//!   read before decoding, and every row decoded tested against the whole lookup. The answer is the matching rows'
+//!   positions, with what the lookup cost.
 //! - **Session intervals** (Part B2, `sessions`, ADR 0033): `NAT_SESSION` `CREATE` and `DELETE` records paired by
 //!   their full tuple in session-time order; an unknown start or end is unbounded, never guessed.
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod lookup;
 pub mod page_index;
 pub mod prune;
 pub mod segment_file;
 pub mod sessions;
 
+pub use lookup::{
+    Lookup, LookupCost, MERGE_GAP_BYTES, ReadWith, RowRef, SegmentLookup, lookup_segment, stored_ip,
+};
 pub use page_index::{
     CacheLimits, CacheStats, Fallback, PageIndexCache, PageIndexState, SORT_COLUMNS,
 };

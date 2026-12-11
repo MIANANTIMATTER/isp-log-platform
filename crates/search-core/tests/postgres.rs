@@ -759,6 +759,25 @@ fn catalogued_segments_open_and_agree_with_their_footers() {
         );
         let state = search_core::page_index::load(&file, 64 * 1024 * 1024).expect("load");
         assert_eq!(state.fallback(), None, "{}", segment.relative_path);
+        // Part 2.2b2b: catalog, file, checked page index and lookup together. Every row holds the fixture's
+        // address, port and protocol, so a lookup over the segment's event times finds each of its rows.
+        let base = base_event();
+        let port = u16::try_from(base.public_port.expect("port")).expect("port");
+        let lookup = search_core::Lookup {
+            public_ip: search_core::stored_ip(base.public_ip.parse().expect("address")),
+            ports: (port, port),
+            protocol: base.protocol,
+            from_ns: segment.event_time_min_ns,
+            to_ns: segment.event_time_max_ns,
+        };
+        let answer = search_core::lookup_segment(&file, &state, &lookup).expect("lookup");
+        assert_eq!(answer.read_with, search_core::ReadWith::PageIndex);
+        assert_eq!(
+            i64::try_from(answer.rows.len()).expect("count"),
+            segment.row_count,
+            "{}",
+            segment.relative_path
+        );
     }
     // A catalog row that drifts from its file makes that segment unavailable, and only that one.
     let drifted = found
