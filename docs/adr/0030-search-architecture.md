@@ -29,6 +29,32 @@
     through the page index (ADR 0012) and only their output columns read, page by page. Admission-flagged rows are
     excluded and counted (item 4). The answer states what item 2 lists, with `read_limit` in place of
     `memory_limit`.
+  - **2.3a2:** the `isp-search` binary (crate `search-service`): `isp-search run --config platform.yaml`, with a new
+    `search` section in `platform.yaml` (schema and example).
+    - **Socket:** `search.socket_path`, mode 0660. A file already there is replaced only if it is a socket nobody
+      answers on.
+    - **Caller:** its uid from `SO_PEERCRED` must be in `search.allowed_uids` (never 0). Anyone else gets 403, and
+      their request is never parsed.
+    - **HTTP:** hand-written (owner decision 3): one request per connection, an 8 KiB head, a body only with
+      `Content-Length` up to `max_request_bytes`, 10 s for the whole request, `Transfer-Encoding` refused.
+    - **Request id:** `X-Request-Id`, 1 to 64 characters of `A-Z a-z 0-9 . _ : -`. It is required on `/v1/*`,
+      generated for `/health` and `/ready`, and echoed on every answer.
+    - **Endpoints:** `POST /v1/lookup` (the JSON is in `search-service/src/api.rs`), `GET /health` and `GET /ready`.
+      `/ready` is 200 only while the searchable view can be read and the data root is a directory.
+    - **Limits:**
+      - connections are capped (`max_connections`); one more gets `busy` at once;
+      - searches take one of `max_concurrent_searches` slots, each with its own catalog connection;
+      - a search waits at most `queue_wait_ms`, then gets `busy` with `Retry-After`, never an empty answer;
+      - a request is checked before it waits.
+    - **Errors:** one shape, `{"request_id", "error": {"code", "message"}}`. A message never repeats the
+      request's values. An unreachable catalog is `503 catalog_unavailable`, never "no rows".
+    - **Database:** item 5's search-only role is migration 16, `search_reader`: `SELECT` on the two searchable
+      views only. `isp-search` logs in as `search.user`, a member of it, and search-core's own tests now log in
+      the same way. `catalog_reader`'s `INSERT` on `search_audit` stays until audit moves to `isp-api` (part 2.5).
+    - **Logs:** one JSON line per request on stderr (request id, caller uid, path, status, rows, time), never the
+      lookup's values.
+    - **Built ahead of 2.3b:** the concurrency slots and the queue wait of item 6. Still in 2.3b: their metrics,
+      `/metrics`, the scrub on a timer, sessions and port blocks, and the systemd unit (with the socket's group).
 
 ## Owner decisions (11 Dec 2026)
 

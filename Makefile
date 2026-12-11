@@ -22,7 +22,7 @@ FUZZ_CORPUS := fuzz/corpus/parse_record
 
 # Static build for the Rocky Linux 9 server.
 STATIC_TARGET := x86_64-unknown-linux-musl
-STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay target/$(STATIC_TARGET)/release/isp-forward target/$(STATIC_TARGET)/release/isp-ingest-worker target/$(STATIC_TARGET)/release/isp-segment-writer target/$(STATIC_TARGET)/release/isp-monitor
+STATIC_BINS := target/$(STATIC_TARGET)/release/isp-parse target/$(STATIC_TARGET)/release/isp-segment target/$(STATIC_TARGET)/release/isp-catalog target/$(STATIC_TARGET)/release/isp-kafka target/$(STATIC_TARGET)/release/isp-inventory target/$(STATIC_TARGET)/release/isp-replay target/$(STATIC_TARGET)/release/isp-forward target/$(STATIC_TARGET)/release/isp-ingest-worker target/$(STATIC_TARGET)/release/isp-segment-writer target/$(STATIC_TARGET)/release/isp-monitor target/$(STATIC_TARGET)/release/isp-search
 
 # Forward end-to-end test (ADR 0020). Small enough for CI. The rate runs need a real machine:
 #   python3 scripts/e2e_forward.py --only rates --only rate-ladder --rate-lines 3600000
@@ -138,7 +138,7 @@ bench: ## Measure parser throughput (lines per second on one core)
 build-static: ## Build the static platform binaries for Rocky Linux 9 (needs musl-tools)
 	@command -v musl-gcc >/dev/null || { echo "error: musl-gcc missing - run: sudo apt-get install -y musl-tools" >&2; exit 1; }
 	@CC=musl-gcc HOST_CC=gcc CC_x86_64_unknown_linux_gnu=gcc CC_x86_64_unknown_linux_musl=musl-gcc \
-		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver -p ingest-worker -p segment-service -p monitor \
+		cargo build --release --locked --target $(STATIC_TARGET) -p isp-parse -p segment-writer -p catalog -p kafka-io -p inventory -p replay-tool -p forward-receiver -p ingest-worker -p segment-service -p monitor -p search-service \
 		--features ingest-worker/mimalloc,segment-service/mimalloc
 	@for b in $(STATIC_BINS); do file $$b | grep -Eq 'static-pie linked|statically linked' || { echo "error: $$b is not static" >&2; exit 1; }; done
 	@echo "==> static binaries:"
@@ -153,9 +153,10 @@ dev-up: dev-env ## Start the development PostgreSQL and Kafka (needs Docker)
 dev-down: ## Stop development services and keep their data
 	@$(DEV_COMPOSE) down
 
-test-integration: dev-up ## Run catalog, search-core and Kafka tests against the development services
+test-integration: dev-up ## Run catalog, search-core, search-service and Kafka tests against the development services
 	@set -a; . ./$(DEV_ENV); set +a; cargo test --locked -p catalog --test postgres -- --ignored --test-threads=1
 	@set -a; . ./$(DEV_ENV); set +a; cargo test --locked -p search-core --test postgres -- --ignored --test-threads=1
+	@set -a; . ./$(DEV_ENV); set +a; cargo test --locked -p search-service --test postgres -- --ignored --test-threads=1
 	@ISP_TEST_KAFKA_KILL='docker compose -f $(CURDIR)/deploy/dev/compose.yaml kill kafka' \
 		ISP_TEST_KAFKA_START='docker compose -f $(CURDIR)/deploy/dev/compose.yaml start kafka' \
 		cargo test --locked -p kafka-io --test broker -- --ignored --test-threads=1

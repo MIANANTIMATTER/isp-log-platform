@@ -17,6 +17,7 @@ members = [
     "crates/parser-mikrotik",
     "crates/replay-tool",
     "crates/search-core",
+    "crates/search-service",
     "crates/segment-service",
     "crates/segment-writer",
     "crates/ui-seed",
@@ -51,6 +52,7 @@ parser-mikrotik = { path = "crates/parser-mikrotik" }
 segment-writer = { path = "crates/segment-writer" }
 catalog = { path = "crates/catalog" }
 monitor = { path = "crates/monitor" }
+search-core = { path = "crates/search-core" }
 # Segment storage. RUSTSEC-2026-0391 requires zstd >= 0.14.3 (locked in Cargo.lock).
 arrow-array = "=60.2.0"
 arrow-schema = "=60.2.0"

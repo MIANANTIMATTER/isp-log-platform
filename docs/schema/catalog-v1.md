@@ -53,8 +53,9 @@
 ## What search can see
 
 Search reads the views `searchable_segments` and `searchable_segment_ip_ranges`, which contain only
-`published` segments. `catalog_reader` has no access to the base tables. Every query must still
-filter by the caller's tenant (ADR 0010).
+`published` segments. `catalog_reader` has no access to the base tables. `isp-search` logs in as a member of
+`search_reader` (migration 16), which may only read these two views. Every query must still filter by the caller's
+tenant (ADR 0010).
 
 A segment with no row for an IP column **must not be pruned by that column**.
 

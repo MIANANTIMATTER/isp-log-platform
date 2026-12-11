@@ -81,6 +81,23 @@ monitor:                           # ADR 0022: isp-monitor. No Prometheus, Alert
     summary_keep_days: 30          # one-minute summaries (min, max, last, count)
     max_summary_series: 2000       # series summarized per minute
 
+search:                            # ADR 0030: isp-search, read-only, answers isp-api only
+  socket_path: /run/isp-search/search.sock   # mode 0660; group isp-search-clients holds only isp-api's account
+  allowed_uids: [985]              # isp-api's uid, also checked from the kernel (SO_PEERCRED); never 0
+  user: isp_search                 # login role, member of search_reader (migration 16): searchable views only
+  password_file: /etc/isp-log-platform/secrets/search-password   # file contents never in git
+  max_concurrent_searches: 4       # each holds one catalog connection
+  queue_wait_ms: 2000              # then "busy" with Retry-After, never an empty answer
+  max_connections: 32              # one more is answered "busy" at once
+  max_request_bytes: 65536
+  default_tolerance_seconds: 60    # the window is time +- tolerance, never widened
+  max_tolerance_seconds: 3600      # hard maximum 3600
+  max_rows: 100000                 # rows per search; more is a cut-short answer (row_cap)
+  max_read_mib: 4096               # bytes read from segments per search (read_limit)
+  timeout_seconds: 30              # hard maximum 120
+  max_segments: 10000              # more matching segments is an error, never a short list
+  page_index_cache_mib: 256        # checked page indexes kept in memory
+
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT
   #          answer. Use this until the NAT pools and sender IPs are confirmed (D-30).

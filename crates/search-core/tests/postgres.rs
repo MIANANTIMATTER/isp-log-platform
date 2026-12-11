@@ -101,9 +101,9 @@ impl TestDb {
         self.config_for(&self.name, &user).connect().expect("login")
     }
 
-    /// Search's role: it can read only the searchable views.
+    /// Search's role (migration 16): it can read only the searchable views.
     fn reader(&self) -> Client {
-        self.login("catalog_reader")
+        self.login("search_reader")
     }
 
     fn tenants(&self, ids: &[&str]) {
@@ -1355,4 +1355,39 @@ fn segments_without_a_page_index_checksum_answer_the_same_and_say_so() {
             "isp_search_segment_reads_total{path=\"statistics\",reason=\"no_region_hash\"}"
         )
     );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_search_role_reads_the_searchable_views_and_nothing_else() {
+    // Part 2.3a2 (ADR 0030, decision 5): migration 16's search_reader.
+    let db = TestDb::new("role");
+    db.tenants(&["tenant-a"]);
+    db.write("w1", vec![on_time("tenant-a", 0, T0)], true);
+    let mut reader = db.reader();
+    for view in [
+        "isp_catalog.searchable_segments",
+        "isp_catalog.searchable_segment_ip_ranges",
+    ] {
+        let rows = reader
+            .query(&format!("SELECT count(*) FROM {view}"), &[])
+            .expect(view);
+        assert_eq!(rows.len(), 1);
+    }
+    for refused in [
+        "SELECT count(*) FROM isp_catalog.segments",
+        "SELECT count(*) FROM isp_catalog.tenants",
+        "SELECT count(*) FROM isp_catalog.search_audit",
+        "INSERT INTO isp_catalog.search_audit (actor_user_id, tenant_id, request_id, criteria, outcome)
+             VALUES (gen_random_uuid(), 'tenant-a', gen_random_uuid(), '{}', 'success')",
+        "UPDATE isp_catalog.segments SET status = 'quarantined'",
+        "CREATE TABLE isp_catalog.extra (x int)",
+    ] {
+        let error = reader.batch_execute(refused).expect_err(refused);
+        assert_eq!(
+            error.code(),
+            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{refused}: {error}"
+        );
+    }
 }

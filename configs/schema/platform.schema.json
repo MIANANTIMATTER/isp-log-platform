@@ -866,6 +866,107 @@
         }
       }
     },
+    "search": {
+      "description": "isp-search (ADR 0030): read-only search for isp-api, on a Unix socket.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "socket_path",
+        "allowed_uids",
+        "user",
+        "password_file",
+        "max_concurrent_searches",
+        "queue_wait_ms",
+        "max_connections",
+        "max_request_bytes",
+        "default_tolerance_seconds",
+        "max_tolerance_seconds",
+        "max_rows",
+        "max_read_mib",
+        "timeout_seconds",
+        "max_segments",
+        "page_index_cache_mib"
+      ],
+      "properties": {
+        "socket_path": {
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9._/-]{1,106}$"
+        },
+        "allowed_uids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967294
+          }
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$"
+        },
+        "password_file": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "max_concurrent_searches": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "queue_wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "max_connections": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "max_request_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576
+        },
+        "default_tolerance_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "max_tolerance_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "max_rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "max_read_mib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "max_segments": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "page_index_cache_mib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        }
+      }
+    },
     "admission": {
       "description": "Source admission (ADR 0010). monitor keeps failed L5 records flagged; enforce quarantines them.",
       "type": "object",

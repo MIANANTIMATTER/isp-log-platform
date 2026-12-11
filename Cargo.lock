@@ -2108,6 +2108,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "search-service"
+version = "0.1.0"
+dependencies = [
+ "catalog",
+ "common",
+ "jiff",
+ "pbjson-types",
+ "postgres",
+ "rustix",
+ "search-core",
+ "segment-writer",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "signal-hook",
+]
+
+[[package]]
 name = "segment-service"
 version = "0.1.0"
 dependencies = [

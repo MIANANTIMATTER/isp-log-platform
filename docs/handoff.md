@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.3a1 (the exact lookup in search-core); next 2.3a2 after the owner's "go"
+# Handoff: Phase 2, part 2.3a2 (the isp-search binary on its Unix socket); next 2.3b after the owner's "go"
 
 ## Exact state (11 Dec 2026)
 
@@ -112,7 +112,8 @@
   - **The real sample** is read in place, outside the repository, with counts only.
 - **2.3a (owner's go, 11 Dec 2026), in two sub-parts.** **Owner decisions, 11 Dec 2026 (ADR 0030):** Parquet is
   read directly, no DataFusion; the stable row id is the event id; the Unix-socket HTTP is hand-written and bounded.
-  - **2.3a1 (this part):** the exact lookup in `search-core` (`search.rs`, `Searcher::exact`): only
+  - **2.3a1 (`717c52d`, CI run 48799455730: every job green, gate and not-gate; owner's go 11 Dec 2026):** the
+    exact lookup in `search-core` (`search.rs`, `Searcher::exact`): only
     `nat_translation` segments (sessions and port blocks are 2.3b); the output columns' page locations are decoded
     with the page index, so only the matching rows' pages are read. Details in ADR 0030, "Built so far".
   - **A flaky 2.2b3 test, fixed in 2.3a1:** the scrub test changed the byte at half the file's size, meaning to
@@ -120,8 +121,18 @@
     footer, and whether the footer still opened depended on which footer byte it hit (segment ids and times change
     from run to run). It failed once in a local full run. The test now changes a byte halfway through the part
     before the footer. No code changed.
-  - **Next, 2.3a2:** the `isp-search` binary: config, `POST /v1/lookup` over the Unix socket, `SO_PEERCRED`, a
-    request id, `/health` and `/ready`.
+  - **2.3a2 (this part):** the `isp-search` binary, crate `search-service`, with the `search` section of
+    `platform.yaml`:
+    - **Socket and HTTP:** a Unix socket, mode 0660; the caller's uid checked by `SO_PEERCRED`; hand-written
+      bounded HTTP/1.1; `X-Request-Id` on every call.
+    - **Endpoints:** `POST /v1/lookup`, `/health` and `/ready`.
+    - **Search slots:** each with its own catalog connection; a full set answers `busy` with `Retry-After`.
+    - **Database:** migration 16 adds the search-only role `search_reader`.
+    - Details in ADR 0030, "Built so far".
+    - **Not in this part:** the systemd unit and the socket's group, `/metrics`, the scrub timer, sessions and port
+      blocks (2.3b). The RPM and deploy role gain `isp-search` in 2.10.
+  - **Next, 2.3b:** sessions, port blocks, filters, IPv6 and port ranges; `/metrics` and the scrub timer; the
+    systemd unit (priority below ingestion, `CPUQuota`, `MemoryMax`, read-only data).
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

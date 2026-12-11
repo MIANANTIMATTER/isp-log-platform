@@ -1,0 +1,32 @@
+[package]
+name = "search-service"
+version = "0.1.0"
+description = "isp-search (ADR 0030): the read-only search service on a Unix socket, for isp-api only."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "search_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-search"
+path = "src/main.rs"
+
+[dependencies]
+catalog.workspace = true
+jiff.workspace = true
+postgres.workspace = true
+rustix.workspace = true
+search-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+common.workspace = true
+pbjson-types.workspace = true
+segment-writer.workspace = true

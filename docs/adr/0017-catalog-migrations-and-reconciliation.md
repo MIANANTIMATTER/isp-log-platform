@@ -28,6 +28,7 @@ at deployment and are never in a migration.
 |---|---|---|
 | `catalog_writer` | Register segments, change segment status | Delete or rewrite a segment, read audit |
 | `catalog_reader` | Read only searchable views, append audit | Read base tables |
+| `search_reader` (migration 16, ADR 0030) | Read only the two searchable views; `isp-search`'s role | Read base tables, read or append audit, write anything |
 | `catalog_admin` | Manage tenants, devices, parsers, users | Delete, read audit |
 | `catalog_auditor` | Read audit and identity | Change anything |
 

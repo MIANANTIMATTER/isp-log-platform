@@ -86,6 +86,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "searchable_page_index",
         sql: include_str!("../../../migrations/0015_searchable_page_index.sql"),
     },
+    Migration {
+        version: 16,
+        name: "search_reader",
+        sql: include_str!("../../../migrations/0016_search_reader.sql"),
+    },
 ];
 
 const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);
