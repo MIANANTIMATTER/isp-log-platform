@@ -98,6 +98,43 @@ pub enum Reason {
     BadData(String),
 }
 
+impl Reason {
+    /// Every reason's name, for metrics; [`Reason::name`] gives one of these.
+    pub const NAMES: [&'static str; 12] = [
+        "unsafe_path",
+        "outside_root",
+        "missing",
+        "not_a_file",
+        "io",
+        "size_differs",
+        "not_parquet",
+        "footer_too_large",
+        "bad_footer",
+        "footer_differs",
+        "checksum_differs",
+        "bad_data",
+    ];
+
+    /// The reason's name in metrics: a fixed word, without the details.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::UnsafePath(_) => "unsafe_path",
+            Self::OutsideRoot => "outside_root",
+            Self::Missing => "missing",
+            Self::NotAFile => "not_a_file",
+            Self::Io(_) => "io",
+            Self::SizeDiffers { .. } => "size_differs",
+            Self::NotParquet => "not_parquet",
+            Self::FooterTooLarge { .. } => "footer_too_large",
+            Self::BadFooter(_) => "bad_footer",
+            Self::FooterDiffers { .. } => "footer_differs",
+            Self::ChecksumDiffers => "checksum_differs",
+            Self::BadData(_) => "bad_data",
+        }
+    }
+}
+
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -191,6 +228,15 @@ impl SegmentFile {
     /// # Errors
     /// `ChecksumDiffers` if it differs, `Io` if the file cannot be read.
     pub fn verify_sha256(&self) -> Result<(), Unavailable> {
+        self.verify_sha256_paced(&mut |_| {})
+    }
+
+    /// [`Self::verify_sha256`], calling `pace` with the bytes of each chunk after hashing it, so a periodic check
+    /// can keep to a rate (part 2.2b3).
+    ///
+    /// # Errors
+    /// As [`Self::verify_sha256`].
+    pub fn verify_sha256_paced(&self, pace: &mut dyn FnMut(u64)) -> Result<(), Unavailable> {
         let fail = |reason| unavailable(&self.segment, reason);
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; HASH_CHUNK];
@@ -204,6 +250,7 @@ impl SegmentFile {
             };
             hasher.update(buffer.get(..n).unwrap_or_default());
             offset += n as u64;
+            pace(n as u64);
         }
         let mut hex = String::with_capacity(64);
         for byte in hasher.finalize() {

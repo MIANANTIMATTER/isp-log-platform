@@ -23,5 +23,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 catalog.workspace = true
+monitor.workspace = true
 pbjson-types.workspace = true
 serde_json.workspace = true

@@ -15,8 +15,8 @@ use pbjson_types::Timestamp;
 use search_core::page_index::load;
 use search_core::{
     CacheLimits, DEFAULT_MAX_FOOTER_BYTES, DataRoot, Fallback, Lookup, PageIndexCache,
-    PageIndexRef, PageIndexState, ReadWith, RowRef, SegmentFile, SegmentLookup, SegmentRef,
-    lookup_segment, stored_ip,
+    PageIndexRef, PageIndexState, ReadWith, Reason, RowRef, SearchMetrics, SegmentFile,
+    SegmentLookup, SegmentRef, lookup_segment, stored_ip,
 };
 use segment_writer::manifest::read_manifest;
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
@@ -525,4 +525,176 @@ fn lookups_that_no_row_group_can_answer_read_nothing() {
             "{q:?}"
         );
     }
+}
+
+/// The value of one series in a scrape parsed by `isp-monitor`'s own parser.
+fn series(parsed: &monitor::parse::Parsed, name: &str, labels: &[(&str, &str)]) -> u64 {
+    let mut want: Vec<(String, String)> = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    want.sort();
+    let value = parsed
+        .samples
+        .iter()
+        .find(|s| s.name == name && s.labels == want)
+        .unwrap_or_else(|| panic!("no series {name} {labels:?}"))
+        .value;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = value as u64;
+    whole
+}
+
+#[test]
+fn the_metrics_count_what_the_lookups_did_and_isp_monitor_reads_them() {
+    // Part 2.2b3.
+    let sandbox = Sandbox::new("metrics");
+    let row = sandbox.write();
+    let file = sandbox.open(&row);
+    let rows = full_scan(&sandbox.path(&row));
+    let queries = lookups(&rows);
+    let cache = PageIndexCache::new(CacheLimits::default());
+    let metrics = SearchMetrics::default();
+    let mut answers = Vec::new();
+    for q in &queries {
+        metrics.record_search();
+        let state = cache.get(&file).expect("load");
+        let answer = lookup_segment(&file, &state, q).expect("lookup");
+        metrics.record_segment(&answer);
+        answers.push(answer);
+    }
+    // The same file as a segment from before 2.2b: read with statistics, counted by its reason.
+    let mut old = row.clone();
+    old.segment_id = format!("{}-before-2.2b", row.segment_id);
+    old.page_index = None;
+    let old_file = sandbox.open(&old);
+    metrics.record_search();
+    let state = cache.get(&old_file).expect("load");
+    let answer = lookup_segment(&old_file, &state, &queries[0]).expect("lookup");
+    assert_eq!(
+        answer.read_with,
+        ReadWith::Statistics(Fallback::NoRegionHash)
+    );
+    metrics.record_segment(&answer);
+    answers.push(answer);
+    metrics.record_unavailable(&Reason::Missing);
+
+    let text = metrics.render(&cache.stats(), &CacheLimits::default());
+    let parsed = monitor::parse::parse(&text, &monitor::parse::Limits::default());
+    assert_eq!((parsed.malformed, parsed.refused), (0, 0), "{text}");
+    let mut keys: Vec<_> = parsed
+        .samples
+        .iter()
+        .map(|s| (&s.name, &s.labels))
+        .collect();
+    keys.sort();
+    let before = keys.len();
+    keys.dedup();
+    assert_eq!(keys.len(), before, "every series once");
+
+    let n = queries.len() as u64;
+    assert_eq!(series(&parsed, "isp_search_searches_total", &[]), n + 1);
+    let reads = "isp_search_segment_reads_total";
+    assert_eq!(
+        series(
+            &parsed,
+            reads,
+            &[("path", "page_index"), ("reason", "none")]
+        ),
+        n
+    );
+    for reason in Fallback::ALL {
+        let want = u64::from(reason == Fallback::NoRegionHash);
+        assert_eq!(
+            series(
+                &parsed,
+                reads,
+                &[("path", "statistics"), ("reason", reason.name())]
+            ),
+            want,
+            "{reason}"
+        );
+        let loads = "isp_search_page_index_loads_total";
+        assert_eq!(series(&parsed, loads, &[("result", reason.name())]), want);
+    }
+    for reason in Reason::NAMES {
+        assert_eq!(
+            series(
+                &parsed,
+                "isp_search_segments_unavailable_total",
+                &[("reason", reason)]
+            ),
+            u64::from(reason == "missing")
+        );
+    }
+    for (name, total) in [
+        (
+            "isp_search_rows_matched_total",
+            sum(&answers, |a| a.rows.len() as u64),
+        ),
+        (
+            "isp_search_rows_decoded_total",
+            sum(&answers, |a| a.cost.rows_decoded),
+        ),
+        (
+            "isp_search_read_bytes_total",
+            sum(&answers, |a| a.cost.bytes_read),
+        ),
+        (
+            "isp_search_read_requests_total",
+            sum(&answers, |a| a.cost.read_requests),
+        ),
+        (
+            "isp_search_pages_read_total",
+            sum(&answers, |a| a.cost.pages_read),
+        ),
+        (
+            "isp_search_row_groups_kept_total",
+            sum(&answers, |a| a.cost.row_groups_kept),
+        ),
+        (
+            "isp_search_row_groups_read_total",
+            sum(&answers, |a| a.cost.row_groups_read),
+        ),
+    ] {
+        assert_eq!(series(&parsed, name, &[]), total, "{name}");
+        assert!(total > 0, "{name}");
+    }
+    assert_eq!(
+        series(&parsed, "isp_search_unplanned_read_requests_total", &[]),
+        0
+    );
+    assert_eq!(
+        series(&parsed, "isp_search_page_index_cache_hits_total", &[]),
+        n - 1
+    );
+    assert_eq!(
+        series(
+            &parsed,
+            "isp_search_page_index_loads_total",
+            &[("result", "checked")]
+        ),
+        1
+    );
+    assert_eq!(
+        series(
+            &parsed,
+            "isp_search_page_index_checksum_failures_total",
+            &[]
+        ),
+        0
+    );
+    assert_eq!(
+        series(&parsed, "isp_search_page_index_cache_entries", &[]),
+        2
+    );
+    assert_eq!(
+        series(&parsed, "isp_search_page_index_cache_limit_bytes", &[]),
+        256 * 1024 * 1024
+    );
+    assert_eq!(series(&parsed, "isp_search_scrub_passes_total", &[]), 0);
+    assert_eq!(
+        series(&parsed, "isp_search_scrub_last_pass_end_seconds", &[]),
+        0
+    );
 }

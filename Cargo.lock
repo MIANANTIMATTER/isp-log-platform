@@ -2097,6 +2097,7 @@ dependencies = [
  "bytes",
  "catalog",
  "common",
+ "monitor",
  "parquet",
  "pbjson-types",
  "postgres",

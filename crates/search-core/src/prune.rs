@@ -22,17 +22,28 @@ pub const MAX_SEGMENTS: u32 = 1_000_000;
 
 /// The pruning query. Read only through the searchable view (published segments, never the self-test tenant).
 /// `$3` is `from - LONGEST_WINDOW_NS`: implied by the overlap and the span constraint, it bounds the index scan.
-const PRUNE_SQL: &str =
-    "SELECT segment_id::text, tenant_id, event_type, relative_path, schema_version,
+/// The columns of a [`SegmentRef`], in the order [`segment_ref`] reads them.
+macro_rules! segment_columns {
+    () => {
+        "segment_id::text, tenant_id, event_type, relative_path, schema_version,
         segment_format_version, extract(epoch FROM window_start)::bigint, window_minutes, is_late,
         event_time_min_ns, event_time_max_ns, size_bytes, row_count, row_groups, sha256, codec,
-        page_index_offset, page_index_length, page_index_sha256
+        page_index_offset, page_index_length, page_index_sha256"
+    };
+}
+pub(crate) use segment_columns;
+
+const PRUNE_SQL: &str = concat!(
+    "SELECT ",
+    segment_columns!(),
+    "
     FROM isp_catalog.searchable_segments
     WHERE tenant_id = ANY($1) AND event_type = ANY($2)
       AND event_time_min_ns >= $3 AND event_time_min_ns <= $4
       AND event_time_max_ns >= $5
     ORDER BY event_time_min_ns, relative_path
-    LIMIT $6";
+    LIMIT $6"
+);
 
 /// What to prune for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,40 +253,42 @@ pub fn prune_in(
             limit: request.max_segments,
         });
     }
-    let segments = rows
-        .iter()
-        .map(|row| SegmentRef {
-            segment_id: row.get(0),
-            tenant_id: row.get(1),
-            event_type: row.get(2),
-            relative_path: row.get(3),
-            schema_version: row.get(4),
-            segment_format_version: row.get(5),
-            window_start_seconds: row.get(6),
-            window_minutes: row.get(7),
-            is_late: row.get(8),
-            event_time_min_ns: row.get(9),
-            event_time_max_ns: row.get(10),
-            size_bytes: row.get(11),
-            row_count: row.get(12),
-            row_groups: row.get(13),
-            sha256: row.get(14),
-            codec: row.get(15),
-            page_index: match (row.get(16), row.get(17), row.get(18)) {
-                (Some(offset), Some(length), Some(sha256)) => Some(PageIndexRef {
-                    offset,
-                    length,
-                    sha256,
-                }),
-                // The catalog keeps all three or none (migration 14).
-                _ => None,
-            },
-        })
-        .collect();
+    let segments = rows.iter().map(segment_ref).collect();
     Ok(Pruned {
         snapshot_micros,
         segments,
     })
+}
+
+/// A catalog row selected with [`segment_columns`].
+pub(crate) fn segment_ref(row: &postgres::Row) -> SegmentRef {
+    SegmentRef {
+        segment_id: row.get(0),
+        tenant_id: row.get(1),
+        event_type: row.get(2),
+        relative_path: row.get(3),
+        schema_version: row.get(4),
+        segment_format_version: row.get(5),
+        window_start_seconds: row.get(6),
+        window_minutes: row.get(7),
+        is_late: row.get(8),
+        event_time_min_ns: row.get(9),
+        event_time_max_ns: row.get(10),
+        size_bytes: row.get(11),
+        row_count: row.get(12),
+        row_groups: row.get(13),
+        sha256: row.get(14),
+        codec: row.get(15),
+        page_index: match (row.get(16), row.get(17), row.get(18)) {
+            (Some(offset), Some(length), Some(sha256)) => Some(PageIndexRef {
+                offset,
+                length,
+                sha256,
+            }),
+            // The catalog keeps all three or none (migration 14).
+            _ => None,
+        },
+    }
 }
 
 /// The plan of the pruning query for a request, as `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` gives it. For tests and

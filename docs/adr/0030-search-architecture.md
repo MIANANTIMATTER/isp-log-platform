@@ -20,6 +20,10 @@
     not made per query (`docs/schema/segment-v1.md`, section 5a).
     - **Paths:** stricter than item 4. Hidden components (`.inprogress`, `.superseded`) are refused, and so is an
       absolute symlink even when it points inside the root.
+  - **2.2b (ADR 0012):** the writer's 1,024-row pages and the page-index region checksum (2.2b1); the checked
+    page-index loader and its cache (2.2b2a); the lookup read path (2.2b2b); search metrics and the whole-file
+    SHA-256 scrub in passes, the periodic check of item 4 (2.2b3). `isp-search` serves the metrics and runs the
+    scrub from part 2.3b.
 
 ## Context
 

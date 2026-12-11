@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.2b2b (the lookup read path); next 2.2b3 after the owner's "go"
+# Handoff: Phase 2, part 2.2b3 (search metrics and the scrub); 2.2b complete; next 2.3a after the owner's "go"
 
 ## Exact state (11 Dec 2026)
 
@@ -87,15 +87,20 @@
     - **2.2b2a (`05ca96a`, CI run 48621655332 green on every job):** migration 15, the checked loader and its
       cache (`search-core`, `page_index.rs`; ADR 0012, "Built in part 2.2b2a"). Local `make ui-seed` could not
       run while the owner's own UI stack held its container name; CI's UI job ran it.
-    - **2.2b2b (this part, owner's go 11 Dec 2026):** the lookup read path (`search-core`, `lookup.rs`): row
+    - **2.2b2b (`fa47b9a`, CI run 48785262041 green on every job, owner's go 11 Dec 2026):** the lookup read path (`search-core`, `lookup.rs`): row
       groups by footer statistics, pages by the checked page index, planned reads merged within 64 KiB and read
       before decoding, every row tested, matching rows' positions and the cost returned (ADR 0012, "Built in part
       2.2b2b"). **Owner, 10 Dec 2026, decision B:** a segment with no region hash (written before 2.2b) is read
       with row-group statistics only, never its unchecked page index; the test
       `a_segment_without_a_region_hash_is_read_by_statistics_only_and_equals_a_full_scan` shows its answers equal
       a full scan.
-  - **Next, 2.2b3:** metrics (per search, fallbacks by reason, checksum failures, cache) and the periodic
-    whole-file SHA-256 scrub.
+  - **2.2b3 (this part, owner's go 11 Dec 2026):** `search-core` `metrics.rs` (searches, segment reads by path
+    and fallback reason, unavailable segments, the page-index cache, checksum failures, the scrub) and `scrub.rs`
+    (the whole-file SHA-256 of every searchable segment in resumable passes within segment, byte and rate limits;
+    it only reports). ADR 0012, "Built in part 2.2b3". No new binary, unit or deploy change: `isp-search` serves
+    the metrics and runs the scrub on a timer from part 2.3b, which also decides what search does with a segment
+    the scrub found changed.
+  - **Next, 2.3a** (`isp-search` exact lookup, spec section 2.3a), after the owner's "go".
   - **The real sample** is read in place, outside the repository, with counts only.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`

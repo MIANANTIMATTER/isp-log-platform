@@ -198,6 +198,41 @@ The spec's 2.2b items, mapped to this decision:
   lookup find every row of each catalogued segment.
 - **Not yet:** IPv6 rows in these tests (part 2.3b covers IPv6 lookups); the output columns (part 2.3a).
 
+### Built in part 2.2b3 (11 Dec 2026): metrics and the scrub
+
+- **Metrics** (`search-core`, `metrics.rs`, `SearchMetrics`), in the Step 1.10a text format, every series written
+  even at zero, every label from a fixed list (never a segment, tenant or query):
+  - **per search:** `isp_search_searches_total`; segments read by path and reason
+    (`isp_search_segment_reads_total{path="page_index"|"statistics",reason}`); unavailable segments by reason
+    (`isp_search_segments_unavailable_total{reason}`); row groups kept and read, pages read, rows decoded and
+    matched, bytes, read requests and unplanned read requests (`isp_search_*_total`);
+  - **the page-index cache:** hits, loads by result (`checked` or the fallback reason), evictions, results too
+    large, entries, bytes and the limit;
+  - **checksum failures:** `isp_search_page_index_checksum_failures_total` (step 5, at load), and the scrub's
+    `isp_search_scrub_failures_total{reason="checksum_differs"}` (whole file);
+  - **the scrub:** passes, completed cycles, segments checked and confirmed, bytes hashed, failures by reason, and
+    the end time of the last pass.
+- **The scrub** (`scrub.rs`, `scrub_pass`): the whole-file SHA-256 of every searchable segment against the
+  catalog, in passes:
+  - segments in segment-id order from `searchable_segments`, a page at a time; a pass resumes after the last
+    segment the previous one checked, and one that reaches the end completes a cycle;
+  - a pass stops after `max_segments` or `max_bytes` (it always checks at least one segment), and hashing keeps to
+    `bytes_per_second`. Defaults: 32 MiB/s and 64 GiB per pass, placeholders until the pilot's disks are measured
+    (part 2.10d);
+  - it only reports: each failure with its segment and reason (up to 1,000 listed, the rest counted). It changes
+    nothing in the catalog or on disk.
+- **Where they run:** `isp-search` (part 2.3) keeps the metrics, serves them on its loopback `/metrics` for
+  `isp-monitor`, and runs scrub passes on a timer (part 2.3b, with its systemd unit). The alert rules for
+  checksum failures come with that scrape.
+- **Open for part 2.3b:** what search does with a segment the scrub found changed. Today it still opens it if its
+  size and footer check out.
+- **Tests:** the metrics count exactly what the lookups did (177 checked page-index reads, one read of the same
+  file as a segment from before 2.2b, an unavailable segment), and `isp-monitor`'s own parser reads every series
+  once, with no malformed line. With PostgreSQL, the scrub confirms all six segments of two tenants, resumes
+  across passes of two segments and of one (a byte limit below one file), keeps to its rate, and reports a byte
+  changed inside the data (size and footer unchanged) as `checksum_differs` and a removed file as `missing`, in
+  segment-id order, counted in the metrics.
+
 ## Owner decision (10 Dec 2026)
 
 **B: segments without a page-index checksum are searched with row-group statistics only,** never with their

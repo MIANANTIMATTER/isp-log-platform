@@ -12,7 +12,8 @@ use pbjson_types::Timestamp;
 use postgres::types::{FromSql, Type};
 use postgres::{Client, IsolationLevel};
 use search_core::{
-    DEFAULT_MAX_FOOTER_BYTES, DataRoot, PruneError, PruneRequest, Reason, prune, prune_in,
+    CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, PruneError, PruneRequest, Reason,
+    ScrubLimits, SearchMetrics, prune, prune_in, scrub_pass,
 };
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 
@@ -807,5 +808,163 @@ fn catalogued_segments_open_and_agree_with_their_footers() {
         ),
         "{}",
         refused[0]
+    );
+}
+
+/// The value of one series in a scrape parsed by `isp-monitor`'s own parser.
+fn series(parsed: &monitor::parse::Parsed, name: &str, labels: &[(&str, &str)]) -> f64 {
+    let mut want: Vec<(String, String)> = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    want.sort();
+    parsed
+        .samples
+        .iter()
+        .find(|s| s.name == name && s.labels == want)
+        .unwrap_or_else(|| panic!("no series {name} {labels:?}"))
+        .value
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_scrub_confirms_every_segment_resumes_and_reports_what_differs() {
+    // Part 2.2b3: the whole-file SHA-256 check over every searchable segment.
+    let db = TestDb::new("scrub");
+    db.tenants(&["tenant-a", "tenant-b"]);
+    for (writer, tenant) in [("w1", "tenant-a"), ("w2", "tenant-b")] {
+        let events: Vec<_> = (0..900u64)
+            .map(|i| on_time(tenant, i, T0 + i64::try_from(i).expect("small")))
+            .collect();
+        db.write(writer, events, true);
+    }
+    let window = request(&["tenant-a", "tenant-b"], T0 * NS, (T0 + 900) * NS);
+    let mut reader = db.reader();
+    let mut segments = prune(&mut reader, &window).expect("prune").segments;
+    assert_eq!(segments.len(), 6, "three windows per tenant");
+    segments.sort_by(|a, b| a.segment_id.cmp(&b.segment_id));
+    let total: u64 = segments.iter().map(|s| s.size_bytes.unsigned_abs()).sum();
+    let root = DataRoot::open(&db.root(), DEFAULT_MAX_FOOTER_BYTES).expect("data root");
+    let unlimited = ScrubLimits {
+        bytes_per_second: 0,
+        ..ScrubLimits::default()
+    };
+
+    // One pass over everything.
+    let pass = scrub_pass(&mut reader, &root, None, &unlimited).expect("scrub");
+    assert_eq!((pass.checked, pass.confirmed), (6, 6), "{pass:?}");
+    assert_eq!(pass.bytes_hashed, total);
+    assert!(pass.failures.is_empty() && pass.cycle_completed && pass.resume_after.is_none());
+
+    // Small passes resume where the last stopped, and only the last completes the cycle; a small page of the
+    // catalog changes nothing. A byte limit below one file still checks one segment per pass.
+    for (limits, most) in [
+        (
+            ScrubLimits {
+                max_segments: 2,
+                page_segments: 1,
+                ..unlimited
+            },
+            2,
+        ),
+        (
+            ScrubLimits {
+                max_bytes: 1,
+                ..unlimited
+            },
+            1,
+        ),
+    ] {
+        let mut resume: Option<String> = None;
+        let mut checked = Vec::new();
+        loop {
+            let pass = scrub_pass(&mut reader, &root, resume.as_deref(), &limits).expect("scrub");
+            checked.push(pass.checked);
+            if pass.cycle_completed {
+                assert!(pass.resume_after.is_none());
+                break;
+            }
+            assert!(pass.resume_after > resume, "it moves forward");
+            resume = pass.resume_after;
+            assert!(checked.len() <= 6, "{checked:?}");
+        }
+        assert_eq!(checked.iter().sum::<u64>(), 6, "{limits:?}: {checked:?}");
+        assert!(checked.iter().all(|c| *c <= most), "{checked:?}");
+    }
+
+    // The rate limit holds: half the bytes per second takes about two seconds.
+    let paced = scrub_pass(
+        &mut reader,
+        &root,
+        None,
+        &ScrubLimits {
+            bytes_per_second: total / 2,
+            ..unlimited
+        },
+    )
+    .expect("scrub");
+    assert_eq!(paced.confirmed, 6);
+    assert!(paced.seconds >= 1.9, "{}", paced.seconds);
+
+    // A changed byte inside the data (same size, same footer) and a missing file: both reported, by reason, in
+    // segment-id order; the others confirmed.
+    let changed = db.root().join(&segments[1].relative_path);
+    let middle = segments[1].size_bytes.unsigned_abs() / 2;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&changed)
+        .expect("open");
+    let mut byte = [0u8; 1];
+    std::os::unix::fs::FileExt::read_exact_at(&handle, &mut byte, middle).expect("read");
+    std::os::unix::fs::FileExt::write_all_at(&handle, &[byte[0] ^ 0x5a], middle).expect("write");
+    drop(handle);
+    assert!(
+        root.open_segment(&segments[1]).is_ok(),
+        "the footer still checks out"
+    );
+    fs::remove_file(db.root().join(&segments[4].relative_path)).expect("remove");
+    let pass = scrub_pass(&mut reader, &root, None, &unlimited).expect("scrub");
+    assert_eq!((pass.checked, pass.confirmed), (6, 4), "{pass:?}");
+    let failed: Vec<_> = pass
+        .failures
+        .iter()
+        .map(|f| (f.segment_id.clone(), f.reason.name()))
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            (segments[1].segment_id.clone(), "checksum_differs"),
+            (segments[4].segment_id.clone(), "missing"),
+        ]
+    );
+    assert_eq!(pass.checksum_failures(), 1);
+    assert_eq!(pass.failures_not_listed, 0);
+
+    // The metrics count it, and isp-monitor's own parser reads them.
+    let metrics = SearchMetrics::default();
+    metrics.record_scrub(&pass, 1_795_030_000);
+    let text = metrics.render(&CacheStats::default(), &CacheLimits::default());
+    let parsed = monitor::parse::parse(&text, &monitor::parse::Limits::default());
+    assert_eq!((parsed.malformed, parsed.refused), (0, 0));
+    let failures = "isp_search_scrub_failures_total";
+    assert_eq!(
+        series(&parsed, failures, &[("reason", "checksum_differs")]),
+        1.0
+    );
+    assert_eq!(series(&parsed, failures, &[("reason", "missing")]), 1.0);
+    assert_eq!(series(&parsed, failures, &[("reason", "io")]), 0.0);
+    assert_eq!(
+        series(&parsed, "isp_search_scrub_segments_checked_total", &[]),
+        6.0
+    );
+    assert_eq!(
+        series(&parsed, "isp_search_scrub_segments_confirmed_total", &[]),
+        4.0
+    );
+    assert_eq!(series(&parsed, "isp_search_scrub_cycles_total", &[]), 1.0);
+    assert_eq!(
+        series(&parsed, "isp_search_scrub_last_pass_end_seconds", &[]),
+        1_795_030_000.0
     );
 }
