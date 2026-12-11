@@ -54,7 +54,9 @@ Other rules:
   stricter test is relaxed. MikroTik keeps `raw_message` until compression is measured (D-20).
 - **Search semantics (Phase 2):** per-packet = exact port; session = exact port and overlapping
   active time; port block = `public_port` **within** the block during its active time. A record
-  missing an end time is never treated as ended.
+  missing an end time is never treated as ended. Built in Phase 2 parts 2.3b1 (sessions) and
+  2.3b2 (port blocks, port ranges, ICMP, filters): see ADR 0030, "Built so far". A port block that
+  logs no protocol matches TCP and UDP lookups; ICMP lookups match no port block.
 - **Vendor syntax is not invented.** Tests in step 1.1 construct these records directly. Cisco,
   Huawei and BNG parsers and fixtures wait for real samples.
 - RADIUS/AAA subscriber joins stay out of scope (D-22).

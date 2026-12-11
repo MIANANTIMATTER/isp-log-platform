@@ -79,6 +79,29 @@
     - **The row cap** counts rows and sessions in the answer, and caps the session records one search reads.
     - **The page-index loader** now keeps every column's page locations, so whole records are read page by page.
     - **ICMP sessions** (found by address and time, no port) come in 2.3b2.
+  - **2.3b2:** port blocks, port ranges, ICMP, filters, IPv4 and IPv6.
+    - **The request:** TCP and UDP take one public port or an inclusive range (`public_port_range`), never both;
+      ICMP and ICMPv6 take none. An empty range, a port on ICMP, or no port on TCP or UDP is refused before
+      anything is read.
+    - **Port blocks** (ADR 0016: the asked port within the block during its active time): `NAT_PORT_BLOCK` records
+      are read over the same widened window as sessions, from the segments of the public IP and protocol (a block
+      that logs no protocol matches TCP and UDP). Only those whose block overlaps the asked port or range are kept.
+      Allocation and release records are paired like sessions; the key also holds the event type and the block's
+      ports, so a block never pairs with a session or another block. An unknown bound is unbounded, as for
+      sessions. ICMP has no ports, so it reads no block segment. No vendor parser writes port blocks yet; the tests
+      construct them (ADR 0016: vendor syntax is not invented).
+    - **ICMP:** rows and sessions by address, protocol and time, with no port test. ICMP sessions carry their
+      vendor's query ids (`bng.icmp_inside_id`, `bng.icmp_outside_id`) in the answer.
+    - **Filters:** destination IP and port, subscriber (the PPPoE user), private IP and port, and router (its
+      inventory id). Each one given must hold, on rows, sessions and blocks alike. A record that does not log the
+      field does not match it, so a destination filter leaves no port block. Text is compared byte for byte;
+      addresses after IPv4-mapped IPv6 is made IPv4. A session's subscriber is the first of its records that has
+      one. Filters narrow the answer; they do not narrow what is read.
+    - **IPv4 and IPv6:** the same paths. A segment that holds both families has a wide `public_ip` range, so the
+      catalog keeps it for most addresses; it is read and gives nothing.
+    - **The answer adds** the port blocks (with their first and last port), the port-block records read, and each
+      session's query ids. The row cap counts rows, sessions and port blocks together, and caps session records and
+      block records each.
 
 ## Owner decisions (11 Dec 2026)
 

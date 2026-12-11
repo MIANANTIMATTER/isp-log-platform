@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.3b1 (sessions in the exact lookup); next 2.3b2 after the owner's "go"
+# Handoff: Phase 2, part 2.3b2 (port blocks, port ranges, ICMP, filters, IPv4 and IPv6); next 2.3b3 after the owner's "go"
 
 ## Exact state (11 Dec 2026)
 
@@ -135,11 +135,14 @@
   - **Owner decisions, 11 Dec 2026 (ADR 0030, items 4 and 5):**
     - The maximum session length is 24 hours by default, configurable up to 7 days.
     - A segment the scrub found changed is treated as unavailable until an operator acts (built in 2.3b3).
-  - **2.3b1 (this part):** sessions in the exact lookup, pruning by the catalog's public-IP ranges, and the page
-    locations of every column. Details in ADR 0030, "Built so far".
-  - **Next, 2.3b2:** port blocks, port ranges, ICMP sessions, filters (destination, PPPoE user, private IP:port,
-    router), IPv4 and IPv6.
-  - **Then 2.3b3:** `/metrics`, the scrub on a timer with changed segments treated as unavailable, and the systemd
+  - **2.3b1 (`5add6d0`):** sessions in the exact lookup, pruning by the catalog's public-IP ranges, and the page
+    locations of every column. CI green on every job (run 48817153075). Details in ADR 0030, "Built so far".
+  - **2.3b2 (this part):** port blocks, port ranges, ICMP and ICMPv6, filters (destination, PPPoE user, private
+    IP:port, router), IPv4 and IPv6. Details in ADR 0030, "Built so far".
+    - **No vendor writes port blocks yet:** the tests construct them, as ADR 0016 says. A real block format needs a
+      parser and real samples first.
+    - **Filters narrow the answer, not the reads;** a record that does not log a filtered field does not match it.
+  - **Next, 2.3b3:** `/metrics`, the scrub on a timer with changed segments treated as unavailable, and the systemd
     unit.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`

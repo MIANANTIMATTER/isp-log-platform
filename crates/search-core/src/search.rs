@@ -1,16 +1,23 @@
 //! The exact lookup (Phase 2 part 2.3a1, ADR 0030): one public IP, port and protocol at a time, with a tolerance,
 //! in the tenants the caller is authorized for, answered from the catalog, the page index and the segments.
 //!
-//! 1. **The request is checked:** TCP or UDP, a tolerance up to the configured maximum (default ± 60 s), a row cap
-//!    no larger than the service's. The window is exactly the time ± the tolerance; it is never widened.
-//! 2. **Catalog pruning** (part 2.1a) lists the tenants' `nat_translation` segments that can hold the window, from
-//!    one snapshot. Sessions and port blocks are matched in part 2.3b.
+//! 1. **The request is checked:** TCP or UDP with a public port or an inclusive port range, or ICMP or ICMPv6 with
+//!    none; IPv4 or IPv6; a tolerance up to the configured maximum (default ± 60 s); a row cap no larger than the
+//!    service's; and the filters. The window is exactly the time ± the tolerance; it is never widened.
+//! 2. **Catalog pruning** (part 2.1a) lists the tenants' `nat_translation` segments that can hold the window, and
+//!    the `nat_session` and `nat_port_block` segments of the wider session window (part 2.3b), from one snapshot.
 //! 3. **Each segment** is opened and checked (part 2.1b), its page index taken from the cache (part 2.2b2a), and
 //!    its matching rows found (part 2.2b2b).
 //! 4. **The output columns of those rows only** are read, page by page through the checked page locations (whole
 //!    column chunks on a fallback), and each row is checked again against the lookup. A row the monitor-mode
 //!    admission check flagged (`VALIDATION_FLAG_ADMISSION_WOULD_QUARANTINE`) is not returned, only counted.
-//! 5. **The answer states** the window and tolerance, the catalog snapshot, segments considered and read, row
+//! 5. **Sessions and port blocks** (part 2.3b, ADR 0016): their `CREATE` and `DELETE` records are read from the window
+//!    widened by the maximum session length, paired, and kept when active at some instant of the window. A port
+//!    block matches when the asked port or range overlaps the block; it may log no protocol, and then matches every
+//!    protocol with ports. ICMP has no ports, so it matches no port block.
+//! 6. **Filters** (part 2.3b2: destination, subscriber such as the PPPoE user, private IP and port, router) apply to
+//!    rows, sessions and port blocks alike. A record that does not log a filtered field does not match it.
+//! 7. **The answer states** the window and tolerance, the catalog snapshot, segments considered and read, row
 //!    groups and bytes read, whether the page index was missing or failed for any segment, and whether it is
 //!    complete. When not, it says why: `timeout`, `row_cap`, `read_limit`, `segment_unavailable`. A cut-short
 //!    answer is never complete, and an unavailable segment is listed, never skipped silently.
@@ -48,12 +55,20 @@ use crate::prune::{PruneError, PruneRequest, Pruned, SegmentRef, prune_in};
 use crate::segment_file::{DataRoot, Reason, SegmentFile, Unavailable, unavailable};
 use crate::sessions::{SessionInterval, pair};
 
-/// The event types an exact lookup searches. Sessions and port blocks are matched by their intervals in part 2.3b.
+/// The event types an exact lookup reads rows from. Sessions and port blocks are matched by their intervals.
 pub const EXACT_EVENT_TYPES: [&str; 1] = ["nat_translation"];
 /// `canonical.v1.Protocol`: the protocols with ports.
 pub const TCP: i32 = 1;
 /// See [`TCP`].
 pub const UDP: i32 = 2;
+/// `canonical.v1.Protocol`: the protocols without ports (part 2.3b2).
+pub const ICMP: i32 = 3;
+/// See [`ICMP`].
+pub const ICMPV6: i32 = 4;
+/// The event types matched as port blocks (ADR 0016): allocation and release records, paired at search time.
+pub const PORT_BLOCK_EVENT_TYPES: [&str; 1] = ["nat_port_block"];
+/// The longest subscriber reference or router id a filter may give: the schema's text limit.
+pub const MAX_FILTER_TEXT_BYTES: usize = 256;
 /// The tolerance no configuration may exceed (ADR 0030, item 6).
 pub const HARD_MAX_TOLERANCE_SECONDS: u32 = 3_600;
 /// The query timeout no configuration may exceed (ADR 0030, item 6).
@@ -142,11 +157,11 @@ impl SearchLimits {
 pub struct ExactLookup {
     /// Tenants the caller is authorized for.
     pub tenants: Vec<String>,
-    /// Public IP.
+    /// Public IP, IPv4 or IPv6.
     pub public_ip: IpAddr,
-    /// Public port.
-    pub public_port: u16,
-    /// [`TCP`] or [`UDP`].
+    /// Public ports, inclusive: `(p, p)` for one port. Required for TCP and UDP, absent for ICMP and ICMPv6.
+    pub public_ports: Option<(u16, u16)>,
+    /// [`TCP`], [`UDP`], [`ICMP`] or [`ICMPV6`].
     pub protocol: i32,
     /// The time asked about, in nanoseconds since the epoch.
     pub time_ns: i64,
@@ -154,6 +169,81 @@ pub struct ExactLookup {
     pub tolerance_seconds: Option<u32>,
     /// Rows wanted, at most the service's cap; the cap when absent.
     pub max_rows: Option<u32>,
+    /// Filters on what is found; none by default.
+    pub filters: Filters,
+}
+
+/// Filters on the rows, sessions and port blocks a lookup finds (part 2.3b2). Every filter given must hold; a record
+/// that does not log the field does not match it, so a destination filter leaves no port block (blocks log none).
+/// Values are compared exactly: text byte for byte, addresses after IPv4-mapped IPv6 is made IPv4.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filters {
+    /// Destination address.
+    pub destination_ip: Option<IpAddr>,
+    /// Destination port.
+    pub destination_port: Option<u16>,
+    /// The subscriber reference, such as the PPPoE user name.
+    pub subscriber_ref: Option<String>,
+    /// Private (inside) address.
+    pub private_ip: Option<IpAddr>,
+    /// Private port.
+    pub private_port: Option<u16>,
+    /// The router: its inventory id.
+    pub device_id: Option<String>,
+}
+
+/// The values a filter looks at, of one row, session or port block.
+#[derive(Debug, Clone, Copy)]
+struct Fields<'a> {
+    destination_ip: Option<IpAddr>,
+    destination_port: Option<u16>,
+    subscriber_ref: Option<&'a str>,
+    private_ip: Option<IpAddr>,
+    private_port: Option<u16>,
+    device_id: &'a str,
+}
+
+impl Filters {
+    /// Checks the filters of a request for `protocol`. The reasons never repeat a value.
+    ///
+    /// # Errors
+    /// What is wrong.
+    pub fn validate(&self, protocol: i32) -> Result<(), String> {
+        let ports_without = protocol == ICMP || protocol == ICMPV6;
+        if ports_without && (self.private_port.is_some() || self.destination_port.is_some()) {
+            return Err("ICMP has no ports to filter on".to_owned());
+        }
+        for (name, text) in [
+            ("subscriber_ref", &self.subscriber_ref),
+            ("device_id", &self.device_id),
+        ] {
+            if text
+                .as_ref()
+                .is_some_and(|t| t.is_empty() || t.len() > MAX_FILTER_TEXT_BYTES)
+            {
+                return Err(format!(
+                    "{name} must be from 1 to {MAX_FILTER_TEXT_BYTES} bytes"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn pass(&self, v: &Fields<'_>) -> bool {
+        let ip = |want: Option<IpAddr>, got: Option<IpAddr>| {
+            want.is_none_or(|w| got.map(|g| g.to_canonical()) == Some(w.to_canonical()))
+        };
+        let same = |want: Option<u16>, got: Option<u16>| want.is_none_or(|w| got == Some(w));
+        ip(self.destination_ip, v.destination_ip)
+            && same(self.destination_port, v.destination_port)
+            && ip(self.private_ip, v.private_ip)
+            && same(self.private_port, v.private_port)
+            && self
+                .subscriber_ref
+                .as_deref()
+                .is_none_or(|w| v.subscriber_ref == Some(w))
+            && self.device_id.as_deref().is_none_or(|w| v.device_id == w)
+    }
 }
 
 /// Why an answer is not complete.
@@ -217,7 +307,8 @@ pub struct ResultRow {
     pub raw_archive_ref: Option<String>,
 }
 
-/// One session of an answer: its `CREATE` and `DELETE` records paired by `sessions::pair` (part 2.3b1).
+/// One session or port block of an answer: its `CREATE` and `DELETE` records paired by `sessions::pair` (parts
+/// 2.3b1 and 2.3b2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionResult {
     /// The tenant.
@@ -226,7 +317,7 @@ pub struct SessionResult {
     pub device_id: String,
     /// The device's hostname.
     pub device_hostname: String,
-    /// The subscriber reference (the BNG username), when logged.
+    /// The subscriber reference (the BNG username), when logged: the first of its records that has one.
     pub subscriber_ref: Option<String>,
     /// The private (inside) address.
     pub private_ip: Option<IpAddr>,
@@ -234,14 +325,20 @@ pub struct SessionResult {
     pub private_port: Option<u16>,
     /// The public (translated) address.
     pub public_ip: Option<IpAddr>,
-    /// The public port.
+    /// The public port; none for a port block or ICMP.
     pub public_port: Option<u16>,
+    /// A port block's first port.
+    pub public_port_start: Option<u16>,
+    /// A port block's last port.
+    pub public_port_end: Option<u16>,
     /// The destination address.
     pub destination_ip: Option<IpAddr>,
     /// The destination port.
     pub destination_port: Option<u16>,
-    /// `canonical.v1.Protocol`.
+    /// `canonical.v1.Protocol`; 0 for a port block that logs none.
     pub protocol: i32,
+    /// A vendor's ICMP query ids (`(extension key, value)`, sorted), which tell ICMP sessions apart.
+    pub query_ids: Vec<(String, String)>,
     /// Session start; `None` when no `CREATE` was read: unknown, and matched as unbounded.
     pub start_ns: Option<i64>,
     /// Session end; `None` when no `DELETE` was read: never treated as ended (ADR 0016).
@@ -286,6 +383,10 @@ pub struct SearchAnswer {
     pub max_session_seconds: u32,
     /// Session records read and paired.
     pub session_records: u64,
+    /// Port blocks active at some instant of the window, sorted as the sessions (part 2.3b2). None for ICMP.
+    pub port_blocks: Vec<SessionResult>,
+    /// Port-block records read and paired: those of the address whose block holds an asked port.
+    pub port_block_records: u64,
     /// Whether every segment was searched and every match returned.
     pub complete: bool,
     /// Why not, when not complete; sorted, each reason once.
@@ -396,9 +497,19 @@ impl Searcher {
     /// `Invalid` with the reason.
     pub fn window(&self, request: &ExactLookup) -> Result<Window, SearchError> {
         let invalid = |why: &str| Err(SearchError::Invalid(why.to_owned()));
-        if request.protocol != TCP && request.protocol != UDP {
-            return invalid("protocol must be TCP or UDP");
+        match (request.protocol, request.public_ports) {
+            (TCP | UDP, None) => return invalid("TCP and UDP need a public port or port range"),
+            (TCP | UDP, Some((from, to))) if from > to => {
+                return invalid("the port range is empty");
+            }
+            (ICMP | ICMPV6, Some(_)) => return invalid("ICMP has no ports"),
+            (TCP | UDP | ICMP | ICMPV6, _) => {}
+            _ => return invalid("protocol must be TCP, UDP, ICMP or ICMPv6"),
         }
+        request
+            .filters
+            .validate(request.protocol)
+            .map_err(SearchError::Invalid)?;
         let tolerance = request
             .tolerance_seconds
             .unwrap_or(self.limits.default_tolerance_seconds);
@@ -430,7 +541,8 @@ impl Searcher {
         })
     }
 
-    /// Runs an exact lookup: translation rows in the window, and sessions active at some instant of it.
+    /// Runs an exact lookup: translation rows in the window, and sessions and port blocks active at some instant of
+    /// it, all passing the filters.
     ///
     /// # Errors
     /// `Invalid` or `Prune` before anything is read. Problems with segments are in the answer, not errors.
@@ -449,18 +561,21 @@ impl Searcher {
             window.from_ns.saturating_sub(reach),
             window.to_ns.saturating_add(reach),
         );
-        let (pruned, session_segments) = self.prune_both(
+        let with_blocks = request.protocol == TCP || request.protocol == UDP;
+        let (pruned, session_segments, block_segments) = self.prune_all(
             client,
             &request.tenants,
             &window,
             ip,
             (session_from, session_to),
+            with_blocks,
         )?;
         self.metrics.record_search();
         let lookup = Lookup {
             public_ip: ip,
-            ports: (request.public_port, request.public_port),
+            ports: request.public_ports,
             protocol: request.protocol,
+            or_unspecified_protocol: false,
             from_ns: window.from_ns,
             to_ns: window.to_ns,
         };
@@ -469,7 +584,9 @@ impl Searcher {
             to_ns: window.to_ns,
             tolerance_seconds: window.tolerance_seconds,
             snapshot_micros: pruned.snapshot_micros,
-            segments_considered: (pruned.segments.len() + session_segments.len()) as u64,
+            segments_considered: (pruned.segments.len()
+                + session_segments.len()
+                + block_segments.len()) as u64,
             segments_read: 0,
             row_groups_read: 0,
             bytes_read: 0,
@@ -479,6 +596,8 @@ impl Searcher {
             session_read_to_ns: session_to,
             max_session_seconds: self.limits.max_session_seconds,
             session_records: 0,
+            port_blocks: Vec::new(),
+            port_block_records: 0,
             complete: true,
             incomplete: Vec::new(),
             unavailable: Vec::new(),
@@ -493,7 +612,7 @@ impl Searcher {
                 stopped = true;
                 break;
             }
-            let found = match self.search_segment(segment, &lookup) {
+            let found = match self.search_segment(segment, &lookup, &request.filters) {
                 Ok(found) => found,
                 Err(e) => {
                     self.unavailable(&mut answer, e);
@@ -510,20 +629,43 @@ impl Searcher {
                 answer.rows.push(row);
             }
         }
+        let session_lookup = Lookup {
+            from_ns: session_from,
+            to_ns: session_to,
+            ..lookup
+        };
         if !stopped {
-            let session_lookup = Lookup {
-                from_ns: session_from,
-                to_ns: session_to,
-                ..lookup
-            };
-            let records = self.session_records(
+            let records = self.records(
                 &session_segments,
                 &session_lookup,
+                |_| true,
                 &mut answer,
                 deadline,
                 cap,
             );
-            self.match_sessions(&records, &window, &mut answer, cap);
+            answer.session_records = records.len() as u64;
+            answer.sessions =
+                self.match_intervals(&records, &window, &request.filters, &mut answer, cap);
+        }
+        if !stopped && with_blocks {
+            // A block record has no public port and may have no protocol: the port is tested on its block.
+            let block_lookup = Lookup {
+                ports: None,
+                or_unspecified_protocol: true,
+                ..session_lookup
+            };
+            let asked = request.public_ports.unwrap_or((0, u16::MAX));
+            let records = self.records(
+                &block_segments,
+                &block_lookup,
+                |e| block_holds(e, asked),
+                &mut answer,
+                deadline,
+                cap,
+            );
+            answer.port_block_records = records.len() as u64;
+            answer.port_blocks =
+                self.match_intervals(&records, &window, &request.filters, &mut answer, cap);
         }
         answer
             .rows
@@ -532,16 +674,17 @@ impl Searcher {
         Ok(answer)
     }
 
-    /// Prunes translation segments for the window and session segments for the wider session window, in one
-    /// catalog snapshot; together they must stay within the segment limit.
-    fn prune_both(
+    /// Prunes translation segments for the window, and session and (for TCP and UDP) port-block segments for the
+    /// wider session window, in one catalog snapshot; together they must stay within the segment limit.
+    fn prune_all(
         &self,
         client: &mut Client,
         tenants: &[String],
         window: &Window,
         ip: [u8; 16],
         (session_from, session_to): (i64, i64),
-    ) -> Result<(Pruned, Vec<SegmentRef>), SearchError> {
+        with_blocks: bool,
+    ) -> Result<(Pruned, Vec<SegmentRef>, Vec<SegmentRef>), SearchError> {
         let db = |e: postgres::Error| SearchError::Prune(PruneError::Database(e));
         let request = |types: &[&str], from_ns, to_ns| PruneRequest {
             tenants: tenants.to_vec(),
@@ -567,13 +710,25 @@ impl Searcher {
             &request(&SESSION_EVENT_TYPES, session_from, session_to),
         )
         .map_err(SearchError::Prune)?;
+        let blocks = if with_blocks {
+            prune_in(
+                &mut tx,
+                &request(&PORT_BLOCK_EVENT_TYPES, session_from, session_to),
+            )
+            .map_err(SearchError::Prune)?
+            .segments
+        } else {
+            Vec::new()
+        };
         tx.commit().map_err(db)?;
-        if exact.segments.len() + sessions.segments.len() > self.limits.max_segments as usize {
+        if exact.segments.len() + sessions.segments.len() + blocks.len()
+            > self.limits.max_segments as usize
+        {
             return Err(SearchError::Prune(PruneError::TooManySegments {
                 limit: self.limits.max_segments,
             }));
         }
-        Ok((exact, sessions.segments))
+        Ok((exact, sessions.segments, blocks))
     }
 
     /// Cuts the answer short when the time or the read limit is spent.
@@ -595,11 +750,12 @@ impl Searcher {
         answer.cut(Incomplete::SegmentUnavailable);
     }
 
-    /// Reads every session record that matches the lookup in the session window, whole, up to `cap` records.
-    fn session_records(
+    /// Reads every record that matches the lookup and `keep` in the session window, whole, up to `cap` records.
+    fn records(
         &self,
         segments: &[SegmentRef],
         lookup: &Lookup,
+        keep: impl Fn(&CanonicalEvent) -> bool + Copy,
         answer: &mut SearchAnswer,
         deadline: Instant,
         cap: usize,
@@ -609,7 +765,7 @@ impl Searcher {
             if self.out_of_budget(answer, deadline) {
                 break;
             }
-            let found = match self.session_segment(segment, lookup) {
+            let found = match self.record_segment(segment, lookup, keep) {
                 Ok(found) => found,
                 Err(e) => {
                     self.unavailable(answer, e);
@@ -623,33 +779,41 @@ impl Searcher {
             }
             records.extend(found.items);
         }
-        answer.session_records = records.len() as u64;
         records
     }
 
-    /// Pairs the records and keeps the sessions active at some instant of the window.
-    fn match_sessions(
+    /// Pairs the records and keeps the intervals active at some instant of the window that pass the filters, within
+    /// the row cap (rows, sessions and port blocks together), sorted by start (unknown first), end, then first ids.
+    fn match_intervals(
         &self,
         records: &[CanonicalEvent],
         window: &Window,
+        filters: &Filters,
         answer: &mut SearchAnswer,
         cap: usize,
-    ) {
+    ) -> Vec<SessionResult> {
         let by_id: HashMap<&str, &CanonicalEvent> =
             records.iter().map(|e| (e.event_id.as_str(), e)).collect();
+        let mut out = Vec::new();
         for interval in pair(records).intervals {
             if !interval.active_during(window.from_ns, window.to_ns) {
                 continue;
             }
-            if answer.rows.len() + answer.sessions.len() >= cap {
+            let Some(found) = session_result(interval, &by_id) else {
+                continue;
+            };
+            if !filters.pass(&found.fields()) {
+                continue;
+            }
+            if answer.rows.len() + answer.sessions.len() + answer.port_blocks.len() + out.len()
+                >= cap
+            {
                 answer.cut(Incomplete::RowCap);
                 break;
             }
-            if let Some(session) = session_result(interval, &by_id) {
-                answer.sessions.push(session);
-            }
+            out.push(found);
         }
-        answer.sessions.sort_by(|a, b| {
+        out.sort_by(|a, b| {
             (
                 a.start_ns,
                 a.end_ns,
@@ -663,12 +827,14 @@ impl Searcher {
                     b.delete_ids.first(),
                 ))
         });
+        out
     }
 
     fn search_segment(
         &self,
         segment: &SegmentRef,
         lookup: &Lookup,
+        filters: &Filters,
     ) -> Result<SegmentFound<ResultRow>, Unavailable> {
         let file = self.root.open_segment(segment)?;
         let state = self.cache.get(&file)?;
@@ -676,7 +842,7 @@ impl Searcher {
         self.metrics.record_segment(&found);
         let mut out = SegmentFound::new(&found);
         if !found.rows.is_empty() {
-            let read = read_output(&file, &state, &found.rows, lookup)
+            let read = read_output(&file, &state, &found.rows, lookup, filters)
                 .map_err(|reason| unavailable(segment, reason))?;
             out.cost.bytes_read += read.bytes;
             out.cost.excluded = read.excluded;
@@ -685,10 +851,11 @@ impl Searcher {
         Ok(out)
     }
 
-    fn session_segment(
+    fn record_segment(
         &self,
         segment: &SegmentRef,
         lookup: &Lookup,
+        keep: impl Fn(&CanonicalEvent) -> bool,
     ) -> Result<SegmentFound<CanonicalEvent>, Unavailable> {
         let file = self.root.open_segment(segment)?;
         let state = self.cache.get(&file)?;
@@ -696,7 +863,7 @@ impl Searcher {
         self.metrics.record_segment(&found);
         let mut out = SegmentFound::new(&found);
         if !found.rows.is_empty() {
-            let read = read_records(&file, &state, &found.rows, lookup)
+            let read = read_records(&file, &state, &found.rows, lookup, keep)
                 .map_err(|reason| unavailable(segment, reason))?;
             out.cost.bytes_read += read.bytes;
             out.cost.excluded = read.excluded;
@@ -719,32 +886,76 @@ fn session_result(
         .find_map(|id| by_id.get(id.as_str()))?;
     let ip = |text: &str| text.parse::<IpAddr>().ok();
     let port = |p: Option<u32>| p.and_then(|p| u16::try_from(p).ok());
-    let raw_archive_refs = interval
+    let records: Vec<&CanonicalEvent> = interval
         .create_ids
         .iter()
         .chain(&interval.delete_ids)
-        .filter_map(|id| by_id.get(id.as_str()))
+        .filter_map(|id| by_id.get(id.as_str()).copied())
+        .collect();
+    let raw_archive_refs = records
+        .iter()
         .filter(|e| !e.raw_archive_ref.is_empty())
         .map(|e| e.raw_archive_ref.clone())
         .collect();
+    let subscriber_ref = records
+        .iter()
+        .find(|e| !e.subscriber_ref.is_empty())
+        .map(|e| e.subscriber_ref.clone());
     Some(SessionResult {
         tenant_id: first.tenant_id.clone(),
         device_id: first.device_id.clone(),
         device_hostname: first.device_hostname.clone(),
-        subscriber_ref: (!first.subscriber_ref.is_empty()).then(|| first.subscriber_ref.clone()),
+        subscriber_ref,
         private_ip: ip(&first.private_ip),
         private_port: port(first.private_port),
         public_ip: ip(&first.public_ip),
         public_port: port(first.public_port),
+        public_port_start: port(first.public_port_start),
+        public_port_end: port(first.public_port_end),
         destination_ip: ip(&first.destination_ip),
         destination_port: port(first.destination_port),
         protocol: first.protocol,
+        query_ids: interval.key.query_ids.clone(),
         start_ns: interval.start_ns,
         end_ns: interval.end_ns,
         create_ids: interval.create_ids,
         delete_ids: interval.delete_ids,
         raw_archive_refs,
     })
+}
+
+/// Whether a port-block record's block holds a port of `asked` (inclusive). A record missing a bound is kept: an
+/// unknown bound is unbounded, as for session times.
+fn block_holds(e: &CanonicalEvent, (from, to): (u16, u16)) -> bool {
+    e.public_port_start
+        .is_none_or(|start| start <= u32::from(to))
+        && e.public_port_end.is_none_or(|end| end >= u32::from(from))
+}
+
+impl ResultRow {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            destination_ip: self.destination_ip,
+            destination_port: self.destination_port,
+            subscriber_ref: self.subscriber_ref.as_deref(),
+            private_ip: self.private_ip,
+            private_port: self.private_port,
+            device_id: &self.device_id,
+        }
+    }
+}
+
+impl SessionResult {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            destination_ip: self.destination_ip,
+            destination_port: self.destination_port,
+            subscriber_ref: self.subscriber_ref.as_deref(),
+            private_ip: self.private_ip,
+            private_port: self.private_port,
+            device_id: &self.device_id,
+        }
+    }
 }
 
 impl SearchAnswer {
@@ -882,12 +1093,13 @@ fn no_longer_matches() -> Reason {
     Reason::BadData("a matched row no longer matches when its output is read".to_owned())
 }
 
-/// Reads the output columns of `rows` and checks each row against the lookup again.
+/// Reads the output columns of `rows`, checks each row against the lookup again, and keeps those the filters pass.
 fn read_output(
     file: &SegmentFile,
     state: &PageIndexState,
     rows: &[RowRef],
     lookup: &Lookup,
+    filters: &Filters,
 ) -> Result<Read<ResultRow>, Reason> {
     let columns = column_indexes(file, state, &OUTPUT_COLUMNS)?;
     let mut out = Read {
@@ -911,6 +1123,9 @@ fn read_output(
             if !same {
                 return Err(no_longer_matches());
             }
+            if !filters.pass(&row.fields()) {
+                continue;
+            }
             if columns.flags.value(i) & ADMISSION_WOULD_QUARANTINE != 0 {
                 out.excluded += 1;
             } else {
@@ -922,12 +1137,13 @@ fn read_output(
     Ok(out)
 }
 
-/// Reads `rows` whole, as canonical events, and checks each against the lookup again.
+/// Reads `rows` whole, as canonical events, checks each against the lookup again, and keeps those `keep` passes.
 fn read_records(
     file: &SegmentFile,
     state: &PageIndexState,
     rows: &[RowRef],
     lookup: &Lookup,
+    keep: impl Fn(&CanonicalEvent) -> bool,
 ) -> Result<Read<CanonicalEvent>, Reason> {
     let (metadata, _) = segment_metadata(file, state);
     let every: Vec<usize> = (0..metadata.file_metadata().schema_descr().num_columns()).collect();
@@ -946,6 +1162,9 @@ fn read_records(
             });
             if !same {
                 return Err(no_longer_matches());
+            }
+            if !keep(&e) {
+                continue;
             }
             if e.validation_flags
                 .contains(&(ValidationFlag::AdmissionWouldQuarantine as i32))
@@ -1042,6 +1261,7 @@ fn decode_ip(bytes: &[u8]) -> Option<IpAddr> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1084,6 +1304,172 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+    }
+
+    fn searcher() -> Searcher {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        Searcher::new(
+            DataRoot::open(dir, crate::DEFAULT_MAX_FOOTER_BYTES).expect("root"),
+            CacheLimits::default(),
+            SearchLimits::default(),
+        )
+        .expect("searcher")
+    }
+
+    fn request(protocol: i32, ports: Option<(u16, u16)>) -> ExactLookup {
+        ExactLookup {
+            tenants: vec!["tenant-a".to_owned()],
+            public_ip: "2001:db8::7".parse().expect("address"),
+            public_ports: ports,
+            protocol,
+            time_ns: 1_795_029_600 * NANOS,
+            tolerance_seconds: None,
+            max_rows: None,
+            filters: Filters::default(),
+        }
+    }
+
+    #[test]
+    fn ports_protocols_and_filters_are_checked() {
+        let search = searcher();
+        for good in [
+            request(TCP, Some((1024, 1024))),
+            request(UDP, Some((0, u16::MAX))),
+            request(ICMP, None),
+            request(ICMPV6, None),
+            ExactLookup {
+                filters: Filters {
+                    destination_ip: Some("192.0.2.1".parse().expect("address")),
+                    destination_port: Some(443),
+                    subscriber_ref: Some("user.Example01".to_owned()),
+                    private_ip: Some("10.0.0.1".parse().expect("address")),
+                    private_port: Some(40_000),
+                    device_id: Some("bng-1".to_owned()),
+                },
+                ..request(TCP, Some((1, 2)))
+            },
+        ] {
+            assert!(search.window(&good).is_ok(), "{good:?}");
+        }
+        let long = "x".repeat(MAX_FILTER_TEXT_BYTES + 1);
+        for (bad, why) in [
+            (request(TCP, None), "TCP and UDP need"),
+            (request(UDP, Some((2, 1))), "port range is empty"),
+            (request(ICMP, Some((1, 1))), "ICMP has no ports"),
+            (request(0, None), "protocol must be"),
+            (request(5, Some((1, 1))), "protocol must be"),
+            (
+                ExactLookup {
+                    filters: Filters {
+                        private_port: Some(1),
+                        ..Filters::default()
+                    },
+                    ..request(ICMP, None)
+                },
+                "ICMP has no ports to filter on",
+            ),
+            (
+                ExactLookup {
+                    filters: Filters {
+                        subscriber_ref: Some(String::new()),
+                        ..Filters::default()
+                    },
+                    ..request(TCP, Some((1, 1)))
+                },
+                "subscriber_ref must be",
+            ),
+            (
+                ExactLookup {
+                    filters: Filters {
+                        device_id: Some(long.clone()),
+                        ..Filters::default()
+                    },
+                    ..request(TCP, Some((1, 1)))
+                },
+                "device_id must be",
+            ),
+        ] {
+            let got = search.window(&bad);
+            assert!(
+                matches!(&got, Err(SearchError::Invalid(text)) if text.contains(why)),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_compare_exactly_and_need_the_field() {
+        let fields = Fields {
+            destination_ip: Some("192.0.2.1".parse().expect("address")),
+            destination_port: Some(443),
+            subscriber_ref: Some("user.Example01"),
+            private_ip: Some("10.0.0.1".parse().expect("address")),
+            private_port: Some(40_000),
+            device_id: "bng-1",
+        };
+        assert!(Filters::default().pass(&fields));
+        let mapped = Filters {
+            destination_ip: Some("::ffff:192.0.2.1".parse().expect("address")),
+            ..Filters::default()
+        };
+        assert!(mapped.pass(&fields), "IPv4-mapped IPv6 is the IPv4 address");
+        for no in [
+            Filters {
+                destination_port: Some(80),
+                ..Filters::default()
+            },
+            Filters {
+                subscriber_ref: Some("USER.Example01".to_owned()),
+                ..Filters::default()
+            },
+            Filters {
+                private_ip: Some("10.0.0.2".parse().expect("address")),
+                ..Filters::default()
+            },
+            Filters {
+                device_id: Some("bng-2".to_owned()),
+                ..Filters::default()
+            },
+        ] {
+            assert!(!no.pass(&fields), "{no:?}");
+        }
+        let unlogged = Fields {
+            destination_ip: None,
+            destination_port: None,
+            subscriber_ref: None,
+            ..fields
+        };
+        for need in [
+            Filters {
+                destination_ip: Some("192.0.2.1".parse().expect("address")),
+                ..Filters::default()
+            },
+            Filters {
+                subscriber_ref: Some("user.Example01".to_owned()),
+                ..Filters::default()
+            },
+        ] {
+            assert!(!need.pass(&unlogged), "{need:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_holds_the_ports_it_overlaps() {
+        let mut e = CanonicalEvent {
+            public_port_start: Some(1024),
+            public_port_end: Some(2047),
+            ..CanonicalEvent::default()
+        };
+        assert!(block_holds(&e, (1024, 1024)));
+        assert!(block_holds(&e, (2047, 2047)));
+        assert!(block_holds(&e, (2000, 3000)));
+        assert!(!block_holds(&e, (2048, 2048)));
+        assert!(!block_holds(&e, (0, 1023)));
+        e.public_port_end = None;
+        assert!(
+            block_holds(&e, (60_000, 60_000)),
+            "an unknown bound is unbounded"
+        );
     }
 
     #[test]

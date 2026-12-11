@@ -231,9 +231,15 @@ fn full_scan(path: &Path) -> Vec<Row> {
 fn expected(rows: &[Row], q: &Lookup) -> Vec<RowRef> {
     rows.iter()
         .filter(|r| {
+            let port = match q.ports {
+                None => true,
+                Some((lo, hi)) => r.port.is_some_and(|p| lo <= p && p <= hi),
+            };
+            let protocol =
+                r.protocol == q.protocol || (q.or_unspecified_protocol && r.protocol == 0);
             r.ip == Some(q.public_ip)
-                && r.port.is_some_and(|p| q.ports.0 <= p && p <= q.ports.1)
-                && r.protocol == q.protocol
+                && port
+                && protocol
                 && q.from_ns <= r.time
                 && r.time <= q.to_ns
         })
@@ -245,8 +251,9 @@ fn ip(text: &str) -> [u8; 16] {
     stored_ip(text.parse::<IpAddr>().expect("address"))
 }
 
-/// Exact lookups (± 60 s and to the nanosecond) and port blocks around sampled rows, and lookups that must find
-/// nothing: an ICMP row has no port, an address and a time outside the data, an empty port range.
+/// Exact lookups (± 60 s and to the nanosecond) and port ranges around sampled rows, lookups with no port (ICMP rows
+/// have none; part 2.3b2), and lookups that must find nothing: an ICMP row has no port, an address and a time outside
+/// the data, an empty port range.
 fn lookups(rows: &[Row]) -> Vec<Lookup> {
     let mut out = Vec::new();
     for row in rows.iter().step_by(97) {
@@ -255,8 +262,9 @@ fn lookups(rows: &[Row]) -> Vec<Lookup> {
         };
         let exact = Lookup {
             public_ip,
-            ports: (port, port),
+            ports: Some((port, port)),
             protocol: row.protocol,
+            or_unspecified_protocol: false,
             from_ns: row.time - 60 * NANOS,
             to_ns: row.time + 60 * NANOS,
         };
@@ -266,7 +274,7 @@ fn lookups(rows: &[Row]) -> Vec<Lookup> {
             ..exact.clone()
         });
         out.push(Lookup {
-            ports: (port & !63, port | 63),
+            ports: Some((port & !63, port | 63)),
             from_ns: row.time - 300 * NANOS,
             to_ns: row.time + 300 * NANOS,
             ..exact.clone()
@@ -276,19 +284,26 @@ fn lookups(rows: &[Row]) -> Vec<Lookup> {
     let everything = (T0 * NANOS, (T0 + 300) * NANOS);
     for address in ADDRESSES {
         for protocol in [TCP, UDP, ICMP] {
-            out.push(Lookup {
+            let all = Lookup {
                 public_ip: ip(address),
-                ports: (0, u16::MAX),
+                ports: Some((0, u16::MAX)),
                 protocol,
+                or_unspecified_protocol: false,
                 from_ns: everything.0,
                 to_ns: everything.1,
+            };
+            out.push(Lookup {
+                ports: None,
+                ..all.clone()
             });
+            out.push(all);
         }
     }
     let outside = Lookup {
         public_ip: ip("192.0.2.99"),
-        ports: (0, u16::MAX),
+        ports: Some((0, u16::MAX)),
         protocol: TCP,
+        or_unspecified_protocol: false,
         from_ns: everything.0,
         to_ns: everything.1,
     };
@@ -301,7 +316,7 @@ fn lookups(rows: &[Row]) -> Vec<Lookup> {
     });
     out.push(Lookup {
         public_ip: ip(ADDRESSES[0]),
-        ports: (2_000, 1_999),
+        ports: Some((2_000, 1_999)),
         ..outside
     });
     out
@@ -350,6 +365,13 @@ fn lookups_through_the_checked_page_index_equal_a_full_scan_and_read_less() {
 
     let paged = run_all(&file, &state, &rows, &queries);
     assert!(paged.iter().all(|a| a.read_with == ReadWith::PageIndex));
+    let icmp: usize = queries
+        .iter()
+        .zip(&paged)
+        .filter(|(q, _)| q.ports.is_none() && q.protocol == ICMP)
+        .map(|(_, a)| a.rows.len())
+        .sum();
+    assert!(icmp > 0, "a lookup with no port finds the ICMP rows");
     let found = sum(&paged, |a| a.rows.len() as u64);
     assert!(
         found > queries.len() as u64,
@@ -393,7 +415,7 @@ fn lookups_through_the_checked_page_index_equal_a_full_scan_and_read_less() {
 
     // An exact lookup decodes a few pages, not its row groups.
     for (q, a) in queries.iter().zip(&paged) {
-        if q.ports.0 == q.ports.1 && a.cost.row_groups_read > 0 {
+        if q.ports.is_some_and(|(lo, hi)| lo == hi) && a.cost.row_groups_read > 0 {
             assert!(
                 a.cost.rows_decoded <= a.cost.row_groups_read * 4 * PAGE_ROWS as u64,
                 "{q:?}: {:?}",
@@ -486,8 +508,9 @@ fn lookups_that_no_row_group_can_answer_read_nothing() {
     let any = Lookup {
         // Below every address in the file, so the footer's statistics skip every row group.
         public_ip: ip("192.0.2.1"),
-        ports: (0, u16::MAX),
+        ports: Some((0, u16::MAX)),
         protocol: TCP,
+        or_unspecified_protocol: false,
         from_ns: T0 * NANOS,
         to_ns: (T0 + 300) * NANOS,
     };
@@ -501,7 +524,7 @@ fn lookups_that_no_row_group_can_answer_read_nothing() {
         },
         Lookup {
             public_ip: ip(ADDRESSES[0]),
-            ports: (9, 8),
+            ports: Some((9, 8)),
             ..any.clone()
         },
         Lookup {

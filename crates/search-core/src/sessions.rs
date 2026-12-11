@@ -1,4 +1,9 @@
-//! Session intervals at search time (Part B2, ADR 0033 decision 3, ADR 0016 search semantics).
+//! Session and port-block intervals at search time (Part B2, ADR 0033 decision 3, ADR 0016 search semantics).
+//!
+//! Port blocks (`NAT_PORT_BLOCK`, part 2.3b2) are paired by the same rules: an allocation is a `CREATE` with
+//! `session_start_utc`, a release a `DELETE` with `session_end_utc`, and the key also holds the event type and the
+//! block's first and last port, so a session never pairs with a block, nor one block with another. No vendor parser
+//! writes port blocks yet; tests construct them (ADR 0016: vendor syntax is not invented).
 //!
 //! A session producer (the BNG today) writes each session as two `NAT_SESSION` records: `CREATE` with
 //! `session_start_utc` and `DELETE` with `session_end_utc`. They are stored separately, in any order and in any
@@ -30,9 +35,11 @@ use segment_writer::schema::to_nanos;
 /// Extension-key endings that carry a vendor's ICMP query ids (`bng.icmp_inside_id`, ADR 0033).
 pub const QUERY_ID_SUFFIXES: [&str; 2] = [".icmp_inside_id", ".icmp_outside_id"];
 
-/// What two session records must share to pair.
+/// What two session (or two port-block) records must share to pair.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionKey {
+    /// `NAT_SESSION` or `NAT_PORT_BLOCK`.
+    pub event_type: i32,
     /// Tenant.
     pub tenant_id: String,
     /// Device.
@@ -55,6 +62,10 @@ pub struct SessionKey {
     pub public_ip: String,
     /// Public port.
     pub public_port: Option<u32>,
+    /// A port block's first port.
+    pub public_port_start: Option<u32>,
+    /// A port block's last port.
+    pub public_port_end: Option<u32>,
     /// Destination address.
     pub destination_ip: String,
     /// Destination port.
@@ -75,6 +86,7 @@ impl SessionKey {
             .collect();
         query_ids.sort();
         Self {
+            event_type: e.event_type,
             tenant_id: e.tenant_id.clone(),
             device_id: e.device_id.clone(),
             vrf: e.vrf.clone(),
@@ -86,6 +98,8 @@ impl SessionKey {
             private_port: e.private_port,
             public_ip: e.public_ip.clone(),
             public_port: e.public_port,
+            public_port_start: e.public_port_start,
+            public_port_end: e.public_port_end,
             destination_ip: e.destination_ip.clone(),
             destination_port: e.destination_port,
             query_ids,
@@ -135,7 +149,7 @@ impl SessionInterval {
 pub struct Paired {
     /// Every session, ordered by its first known time, then by key.
     pub intervals: Vec<SessionInterval>,
-    /// Input records that are not `NAT_SESSION` `CREATE` or `DELETE` records; they are not sessions.
+    /// Input records that are not `NAT_SESSION` or `NAT_PORT_BLOCK` `CREATE` or `DELETE` records.
     pub not_sessions: usize,
     /// Session records with no session time, kept as intervals with both bounds unknown.
     pub untimed: usize,
@@ -149,14 +163,16 @@ enum Kind {
     Delete,
 }
 
-/// Pairs the `NAT_SESSION` records among `events` into session intervals.
+/// Pairs the `NAT_SESSION` and `NAT_PORT_BLOCK` records among `events` into intervals.
 #[must_use]
 pub fn pair(events: &[CanonicalEvent]) -> Paired {
     let mut out = Paired::default();
     let mut points: BTreeMap<SessionKey, Vec<(i64, Kind, String)>> = BTreeMap::new();
     for e in events {
+        let paired_type = e.event_type == EventType::NatSession as i32
+            || e.event_type == EventType::NatPortBlock as i32;
         let kind = match NatEventAction::try_from(e.nat_event_action) {
-            _ if e.event_type != EventType::NatSession as i32 => None,
+            _ if !paired_type => None,
             Ok(NatEventAction::Create) => Some(Kind::Create),
             Ok(NatEventAction::Delete) => Some(Kind::Delete),
             _ => None,

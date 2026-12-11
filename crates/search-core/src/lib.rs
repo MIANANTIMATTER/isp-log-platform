@@ -18,11 +18,14 @@
 //!   path and fallback reason, unavailable segments, the page-index cache and checksum failures, in the Step 1.10a
 //!   text format; and passes of the whole-file SHA-256 check over every searchable segment, resumable and within
 //!   limits. `isp-search` serves the one and runs the other on a timer (part 2.3b).
-//! - **The exact lookup** (part 2.3a1, `search`, ADR 0030): a public IP, port and protocol at a time ± a tolerance,
-//!   in the caller's tenants: the request checked, the catalog pruned, each segment's matching rows found and only
-//!   their output columns read; the answer states its window, what was read, and whether and why it is incomplete.
-//! - **Session intervals** (Part B2, `sessions`, ADR 0033): `NAT_SESSION` `CREATE` and `DELETE` records paired by
-//!   their full tuple in session-time order; an unknown start or end is unbounded, never guessed.
+//! - **The exact lookup** (parts 2.3a1 to 2.3b2, `search`, ADR 0030): a public IPv4 or IPv6 address, a port or port
+//!   range (none for ICMP) and a protocol at a time ± a tolerance, in the caller's tenants, with optional filters:
+//!   the request checked, the catalog pruned, each segment's matching rows found and only their output columns
+//!   read, and the sessions and port blocks active in the window; the answer states its window, what was read, and
+//!   whether and why it is incomplete.
+//! - **Session and port-block intervals** (Part B2 and part 2.3b2, `sessions`, ADR 0033): `NAT_SESSION` and
+//!   `NAT_PORT_BLOCK` `CREATE` and `DELETE` records paired by their full key in session-time order; an unknown start
+//!   or end is unbounded, never guessed.
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod lookup;
@@ -47,10 +50,10 @@ pub use prune::{
 };
 pub use scrub::{MAX_LISTED_FAILURES, ScrubFailure, ScrubLimits, ScrubPass, scrub_pass};
 pub use search::{
-    DEFAULT_MAX_SESSION_SECONDS, EXACT_EVENT_TYPES, ExactLookup, HARD_MAX_SESSION_SECONDS,
-    HARD_MAX_TIMEOUT, HARD_MAX_TOLERANCE_SECONDS, Incomplete, ResultRow,
-    SESSION_CLOCK_SLACK_SECONDS, SESSION_EVENT_TYPES, SearchAnswer, SearchError, SearchLimits,
-    Searcher, SessionResult, Window,
+    DEFAULT_MAX_SESSION_SECONDS, EXACT_EVENT_TYPES, ExactLookup, Filters, HARD_MAX_SESSION_SECONDS,
+    HARD_MAX_TIMEOUT, HARD_MAX_TOLERANCE_SECONDS, ICMP, ICMPV6, Incomplete, MAX_FILTER_TEXT_BYTES,
+    PORT_BLOCK_EVENT_TYPES, ResultRow, SESSION_CLOCK_SLACK_SECONDS, SESSION_EVENT_TYPES,
+    SearchAnswer, SearchError, SearchLimits, Searcher, SessionResult, TCP, UDP, Window,
 };
 pub use segment_file::{
     DEFAULT_MAX_FOOTER_BYTES, DataRoot, Reason, RowGroupInfo, SegmentFile, Unavailable,

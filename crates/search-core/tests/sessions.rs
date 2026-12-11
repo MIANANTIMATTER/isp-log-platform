@@ -1,5 +1,5 @@
 //! Session pairing (Part B2, ADR 0033 decision 3): the BNG golden events, arrival order, port reuse, lost and
-//! unmatched records, duplicates, and conservative matching of unknown bounds.
+//! unmatched records, duplicates, and conservative matching of unknown bounds; and port blocks (part 2.3b2).
 
 use common::canonical::v1::{CanonicalEvent, EventType, NatEventAction, Protocol};
 use pbjson_types::Timestamp;
@@ -248,6 +248,9 @@ fn records_pair_only_on_the_whole_key() {
         Box::new(|e| {
             e.extensions.insert("bng.icmp_inside_id".into(), "7".into());
         }),
+        Box::new(|e| e.event_type = EventType::NatPortBlock as i32),
+        Box::new(|e| e.public_port_start = Some(1024)),
+        Box::new(|e| e.public_port_end = Some(2047)),
     ];
     for change in changes.drain(..) {
         let mut delete = record(NatEventAction::Delete, 120, "d");
@@ -276,4 +279,61 @@ fn other_records_are_counted_and_untimed_ones_kept() {
     assert!(kept.active_during(i64::MIN, i64::MIN));
     assert!(kept.active_during(i64::MAX, i64::MAX));
     assert_eq!(kept.create_ids, ["c"]);
+}
+
+/// A port-block record: the session record made a block of `start..=end`, with no public port and no protocol.
+fn block(action: NatEventAction, seconds: i64, id: &str, start: u32, end: u32) -> CanonicalEvent {
+    let mut e = record(action, seconds, id);
+    e.event_type = EventType::NatPortBlock as i32;
+    e.public_port = None;
+    e.public_port_start = Some(start);
+    e.public_port_end = Some(end);
+    e.protocol = Protocol::Unspecified as i32;
+    e
+}
+
+#[test]
+fn port_blocks_pair_with_their_own_release_only() {
+    let events = [
+        block(NatEventAction::Delete, 500, "b1-release", 1024, 2047),
+        block(NatEventAction::Create, 100, "b1-allocate", 1024, 2047),
+        // Another block of the same address: never paired with the first.
+        block(NatEventAction::Create, 200, "b2-allocate", 2048, 3071),
+        // A session with the same key otherwise: never paired with a block.
+        record(NatEventAction::Delete, 600, "s-delete"),
+    ];
+    let paired = pair(&events);
+    assert_eq!(paired.not_sessions, 0);
+    let mut got: Vec<_> = paired
+        .intervals
+        .iter()
+        .map(|i| {
+            (
+                bounds(i),
+                i.create_ids.clone(),
+                i.delete_ids.clone(),
+                i.key.public_port_start,
+            )
+        })
+        .collect();
+    got.sort();
+    let ids = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        got,
+        [
+            ((None, Some(600)), ids(&[]), ids(&["s-delete"]), None),
+            (
+                (Some(100), Some(500)),
+                ids(&["b1-allocate"]),
+                ids(&["b1-release"]),
+                Some(1024)
+            ),
+            (
+                (Some(200), None),
+                ids(&["b2-allocate"]),
+                ids(&[]),
+                Some(2048)
+            ),
+        ]
+    );
 }

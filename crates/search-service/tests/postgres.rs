@@ -298,6 +298,46 @@ fn lookups_over_the_socket_return_the_callers_rows_with_their_ids_and_window() {
     );
     assert_eq!(cut["incomplete"], json!(["row_cap"]));
 
+    // Part 2.3b2 over the socket: a port range, filters, ICMP without a port; a TCP lookup without one is refused.
+    let mut range = lookup(&["tenant-a"]);
+    range.as_object_mut().expect("object").remove("public_port");
+    range["public_port_range"] = json!({"from": 57_000, "to": 57_200});
+    assert_eq!(
+        row_ids(&search(&server.socket, "it-range", &range)),
+        row_ids(&a)
+    );
+    for (filters, rows) in [
+        (
+            json!({"private_ip": "198.18.173.17", "private_port": 57144}),
+            3,
+        ),
+        (
+            json!({"destination_ip": "198.51.100.1", "destination_port": 443}),
+            3,
+        ),
+        (json!({"device_id": "dev-bras-r6"}), 3),
+        (json!({"device_id": "dev-other"}), 0),
+        (json!({"destination_port": 80}), 0),
+    ] {
+        let mut filtered = range.clone();
+        filtered["filters"] = filters;
+        let answer = search(&server.socket, "it-filter", &filtered);
+        assert_eq!(answer["row_count"], rows, "{filtered}");
+        assert_eq!(answer["port_block_count"], 0);
+    }
+    let mut icmp = lookup(&["tenant-a"]);
+    icmp.as_object_mut().expect("object").remove("public_port");
+    icmp["protocol"] = json!("icmp");
+    let answer = search(&server.socket, "it-icmp", &icmp);
+    assert_eq!(
+        (answer["row_count"].as_u64(), answer["complete"].as_bool()),
+        (Some(0), Some(true))
+    );
+    icmp["protocol"] = json!("tcp");
+    let (status, _, text) = call(&server.socket, &post("it-noport", &icmp.to_string()));
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("TCP and UDP need a public port"), "{text}");
+
     // A missing segment is listed by reason, and the answer is not complete.
     let path: String = db
         .admin()

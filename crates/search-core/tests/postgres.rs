@@ -7,13 +7,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use catalog::{CatalogConfig, CatalogSink, ReconcileOptions, migrate, reconcile};
-use common::canonical::v1::{CanonicalEvent, IngestRef, NatEventAction, ValidationFlag};
+use common::canonical::v1::{
+    CanonicalEvent, EventType, IngestRef, IpFamily, NatEventAction, Protocol, ValidationFlag,
+};
 use pbjson_types::Timestamp;
 use postgres::types::{FromSql, Type};
 use postgres::{Client, IsolationLevel};
 use search_core::sessions::pair;
 use search_core::{
-    CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Incomplete,
+    CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Filters, Incomplete,
     PruneError, PruneRequest, Reason, ResultRow, ScrubLimits, SearchAnswer, SearchError,
     SearchLimits, SearchMetrics, Searcher, SessionResult, prune, prune_in, scrub_pass,
 };
@@ -769,8 +771,9 @@ fn catalogued_segments_open_and_agree_with_their_footers() {
         let port = u16::try_from(base.public_port.expect("port")).expect("port");
         let lookup = search_core::Lookup {
             public_ip: search_core::stored_ip(base.public_ip.parse().expect("address")),
-            ports: (port, port),
+            ports: Some((port, port)),
             protocol: base.protocol,
+            or_unspecified_protocol: false,
             from_ns: segment.event_time_min_ns,
             to_ns: segment.event_time_max_ns,
         };
@@ -1038,11 +1041,19 @@ fn oracle(
     let mut rows = Vec::new();
     let mut flagged = 0;
     for e in events {
-        let hit = q.tenants.contains(&e.tenant_id)
+        let port_hit = match q.public_ports {
+            None => true,
+            Some((lo, hi)) => e
+                .public_port
+                .is_some_and(|p| u32::from(lo) <= p && p <= u32::from(hi)),
+        };
+        let hit = e.event_type == EventType::NatTranslation as i32
+            && q.tenants.contains(&e.tenant_id)
             && e.public_ip.parse().ok() == Some(q.public_ip)
-            && e.public_port == Some(u32::from(q.public_port))
+            && port_hit
             && e.protocol == q.protocol
-            && (answer.from_ns..=answer.to_ns).contains(&nanos(e));
+            && (answer.from_ns..=answer.to_ns).contains(&nanos(e))
+            && filtered_in(e, &q.filters);
         if !hit {
             continue;
         }
@@ -1072,15 +1083,33 @@ fn oracle(
     (rows, flagged)
 }
 
+/// Whether an event passes the filters, decided here from the event's own fields.
+fn filtered_in(e: &CanonicalEvent, f: &Filters) -> bool {
+    let ip = |want: Option<std::net::IpAddr>, got: &str| {
+        want.is_none_or(|w| got.parse::<std::net::IpAddr>().ok() == Some(w))
+    };
+    let port = |want: Option<u16>, got: Option<u32>| want.is_none_or(|w| got == Some(u32::from(w)));
+    ip(f.destination_ip, &e.destination_ip)
+        && port(f.destination_port, e.destination_port)
+        && ip(f.private_ip, &e.private_ip)
+        && port(f.private_port, e.private_port)
+        && f.subscriber_ref
+            .as_ref()
+            .is_none_or(|w| !e.subscriber_ref.is_empty() && *w == e.subscriber_ref)
+        && f.device_id.as_ref().is_none_or(|w| *w == e.device_id)
+}
+
 fn exact(e: &CanonicalEvent, tenants: &[&str], tolerance: Option<u32>) -> ExactLookup {
+    let port = u16::try_from(e.public_port.expect("port")).expect("port");
     ExactLookup {
         tenants: tenants.iter().map(|t| (*t).to_owned()).collect(),
         public_ip: e.public_ip.parse().expect("address"),
-        public_port: u16::try_from(e.public_port.expect("port")).expect("port"),
+        public_ports: Some((port, port)),
         protocol: e.protocol,
         time_ns: nanos(e),
         tolerance_seconds: tolerance,
         max_rows: None,
+        filters: Filters::default(),
     }
 }
 
@@ -1497,11 +1526,15 @@ fn sessions_active_in_the_window_are_paired_from_records_read_up_to_the_maximum_
     let lookup = |tenants: &[&str]| ExactLookup {
         tenants: tenants.iter().map(|t| (*t).to_owned()).collect(),
         public_ip: "203.0.113.130".parse().expect("address"),
-        public_port: u16::try_from(BNG_PORT).expect("port"),
+        public_ports: Some((
+            u16::try_from(BNG_PORT).expect("port"),
+            u16::try_from(BNG_PORT).expect("port"),
+        )),
         protocol: search_core::search::TCP,
         time_ns: T0 * NS,
         tolerance_seconds: Some(60),
         max_rows: None,
+        filters: Filters::default(),
     };
     let answer = search
         .exact(&mut reader, &lookup(&["tenant-a"]))
@@ -1682,4 +1715,518 @@ fn pruning_by_address_keeps_segments_without_a_catalogued_range() {
         };
         assert_eq!(paths(&mut reader, &by_ip).len(), want, "{ip}");
     }
+}
+
+// Part 2.3b2: port ranges, port blocks, ICMP, filters, IPv4 and IPv6; every answer checked against the events.
+
+const BLOCK_V4: &str = "203.0.113.140";
+const BLOCK_V6: &str = "2001:db8::140";
+
+/// Seconds since the epoch as a timestamp.
+fn ts(seconds: i64) -> Option<Timestamp> {
+    Some(Timestamp { seconds, nanos: 0 })
+}
+
+/// The same event in IPv6, with fictional documentation and unique-local addresses: the last IPv4 octet is kept as
+/// the last IPv6 group, so distinct addresses stay distinct.
+fn in_ipv6(mut e: CanonicalEvent, public: &str) -> CanonicalEvent {
+    let last = |ip: &str| ip.rsplit('.').next().unwrap_or("1").to_owned();
+    e.ip_family = IpFamily::Ipv6 as i32;
+    let private = format!("fd00::{}", last(&e.private_ip));
+    e.private_ip.clone_from(&private);
+    e.source_ip = private;
+    if !e.destination_ip.is_empty() {
+        e.destination_ip = format!("2001:db8:ffff::{}", last(&e.destination_ip));
+    }
+    e.public_ip = public.to_owned();
+    if e.protocol == Protocol::Icmp as i32 {
+        e.protocol = Protocol::Icmpv6 as i32;
+        e.protocol_number = Some(58);
+    }
+    e
+}
+
+/// Gives an event its own stream position, id and archive reference.
+fn placed(mut e: CanonicalEvent, stream: &str, position: u64) -> CanonicalEvent {
+    e.ingest_ref = Some(IngestRef {
+        stream: stream.to_owned(),
+        position,
+    });
+    e.event_id = format!("{stream}@{position}");
+    e.raw_archive_ref = format!("test/{stream}.log:{position}");
+    e
+}
+
+/// The IPv6 copies of the translations of `tenant`, on three IPv6 public addresses.
+fn translations_v6(tenant: &str) -> Vec<CanonicalEvent> {
+    const V6: [&str; 3] = ["2001:db8::7", "2001:db8::8", "2001:db8:1::20"];
+    translations(tenant)
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let position = u64::try_from(i).expect("position");
+            placed(in_ipv6(e, V6[i % 3]), &format!("v6-{tenant}"), position)
+        })
+        .collect()
+}
+
+/// ICMP translations every 10 seconds from T0 on 203.0.113.7, and their ICMPv6 copies on 2001:db8::7.
+fn icmp_translations(tenant: &str) -> Vec<CanonicalEvent> {
+    let text = include_str!("../../../tests/fixtures/mikrotik/icmp.expected.json");
+    let v: serde_json::Value = serde_json::from_str(text).expect("fixture");
+    let base: CanonicalEvent = serde_json::from_value(v["events"][0].clone()).expect("event");
+    let mut out = Vec::new();
+    for position in 0..30u64 {
+        let mut e = base.clone();
+        e.tenant_id = tenant.to_owned();
+        e.public_ip = "203.0.113.7".to_owned();
+        e.event_time_utc = ts(T0 + i64::try_from(position).expect("small") * 10);
+        e.receive_time_utc = e.event_time_utc;
+        e.validation_flags.retain(|f| *f < 5);
+        let v6 = in_ipv6(e.clone(), "2001:db8::7");
+        out.push(placed(e, &format!("icmp-{tenant}"), position));
+        out.push(placed(v6, &format!("icmp6-{tenant}"), position));
+    }
+    out
+}
+
+/// The fixture's ICMP session (query ids 512 and 3072) on 203.0.113.7, from T0 - 30 to T0 + 30.
+fn icmp_session(tenant: &str) -> Vec<CanonicalEvent> {
+    let text = include_str!("../../../tests/fixtures/bng/session-pairs.expected.json");
+    let v: serde_json::Value = serde_json::from_str(text).expect("fixture");
+    [(4, T0 - 30), (5, T0 + 30)]
+        .into_iter()
+        .map(|(i, at)| {
+            let mut e: CanonicalEvent =
+                serde_json::from_value(v["events"][i].clone()).expect("event");
+            e.tenant_id = tenant.to_owned();
+            e.public_ip = "203.0.113.7".to_owned();
+            if e.session_start_utc.is_some() {
+                e.session_start_utc = ts(at);
+            } else {
+                e.session_end_utc = ts(at);
+            }
+            e.event_time_utc = ts(at + 1);
+            e.receive_time_utc = e.event_time_utc;
+            e.validation_flags.retain(|f| *f < 5);
+            placed(
+                e,
+                &format!("bng-icmp-{tenant}"),
+                u64::try_from(i).expect("index"),
+            )
+        })
+        .collect()
+}
+
+/// One fictional port-block record (ADR 0016) from the BNG fixture: no public, private or destination port, no
+/// destination, the block `start..=end`, and an allocation (`CREATE` with its start) or a release (`DELETE` with its
+/// end) logged one second later.
+struct Block {
+    position: u64,
+    create: bool,
+    at: i64,
+    ports: (u32, u32),
+    protocol: Protocol,
+    subscriber: &'static str,
+    private_last: u8,
+}
+
+fn block(tenant: &str, public: &str, b: &Block) -> CanonicalEvent {
+    let text = include_str!("../../../tests/fixtures/bng/session-pairs.expected.json");
+    let v: serde_json::Value = serde_json::from_str(text).expect("fixture");
+    let mut e: CanonicalEvent = serde_json::from_value(v["events"][0].clone()).expect("event");
+    e.tenant_id = tenant.to_owned();
+    e.event_type = EventType::NatPortBlock as i32;
+    e.public_port = None;
+    e.private_port = None;
+    e.source_port = None;
+    e.destination_ip = String::new();
+    e.destination_port = None;
+    e.public_port_start = Some(b.ports.0);
+    e.public_port_end = Some(b.ports.1);
+    e.protocol = b.protocol as i32;
+    e.protocol_number = match b.protocol {
+        Protocol::Tcp => Some(6),
+        Protocol::Udp => Some(17),
+        _ => None,
+    };
+    e.subscriber_ref = b.subscriber.to_owned();
+    e.private_ip = format!("100.64.12.{}", b.private_last);
+    e.source_ip.clone_from(&e.private_ip);
+    e.public_ip = BLOCK_V4.to_owned();
+    if b.create {
+        e.nat_event_action = NatEventAction::Create as i32;
+        e.session_start_utc = ts(b.at);
+        e.session_end_utc = None;
+    } else {
+        e.nat_event_action = NatEventAction::Delete as i32;
+        e.session_start_utc = None;
+        e.session_end_utc = ts(b.at);
+    }
+    e.event_time_utc = ts(b.at + 1);
+    e.receive_time_utc = e.event_time_utc;
+    e.validation_flags.retain(|f| *f < 5);
+    if public == BLOCK_V6 {
+        e = in_ipv6(e, BLOCK_V6);
+        return placed(e, &format!("block6-{tenant}"), b.position);
+    }
+    placed(e, &format!("block-{tenant}"), b.position)
+}
+
+/// b1: 1024-2047, no protocol, across T0. b2: 2048-3071, TCP, allocated ten minutes before T0, not released. b3:
+/// b1's ports, released 90 minutes before T0. b4: 3072-4095, UDP, a minute either side of T0. Stored releases first.
+fn blocks() -> Vec<Block> {
+    const H: i64 = 3_600;
+    let b = |position, create, at, ports, protocol, subscriber, private_last| Block {
+        position,
+        create,
+        at,
+        ports,
+        protocol,
+        subscriber,
+        private_last,
+    };
+    vec![
+        b(
+            1,
+            false,
+            T0 + H,
+            (1024, 2047),
+            Protocol::Unspecified,
+            "user.Example01",
+            34,
+        ),
+        b(
+            0,
+            true,
+            T0 - H,
+            (1024, 2047),
+            Protocol::Unspecified,
+            "user.Example01",
+            34,
+        ),
+        b(
+            2,
+            true,
+            T0 - 600,
+            (2048, 3071),
+            Protocol::Tcp,
+            "user.Example02",
+            35,
+        ),
+        b(
+            4,
+            false,
+            T0 - 5_400,
+            (1024, 2047),
+            Protocol::Unspecified,
+            "user.Example03",
+            36,
+        ),
+        b(
+            3,
+            true,
+            T0 - 2 * H,
+            (1024, 2047),
+            Protocol::Unspecified,
+            "user.Example03",
+            36,
+        ),
+        b(
+            6,
+            false,
+            T0 + 60,
+            (3072, 4095),
+            Protocol::Udp,
+            "user.Example04",
+            37,
+        ),
+        b(
+            5,
+            true,
+            T0 - 60,
+            (3072, 4095),
+            Protocol::Udp,
+            "user.Example04",
+            37,
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn port_ranges_port_blocks_icmp_and_filters_in_ipv4_and_ipv6() {
+    let db = TestDb::new("blocks");
+    db.tenants(&["tenant-a"]);
+    let t = "tenant-a";
+    let mut events = translations(t);
+    events.extend(translations_v6(t));
+    events.extend(icmp_translations(t));
+    events.extend(icmp_session(t));
+    let mut all_blocks = Vec::new();
+    for public in [BLOCK_V4, BLOCK_V6] {
+        all_blocks.extend(blocks().iter().map(|b| block(t, public, b)));
+    }
+    events.extend(all_blocks.iter().cloned());
+    db.write("w1", events.clone(), true);
+    let mut reader = db.reader();
+    let search = searcher(&db, SearchLimits::default());
+    let tcp = Protocol::Tcp as i32;
+    let udp = Protocol::Udp as i32;
+    let icmp = Protocol::Icmp as i32;
+
+    // Translations in IPv4 and IPv6: one port, a port range, and each filter set to the event's own value, every
+    // answer equal to what the events themselves hold.
+    let mut checked = 0;
+    for e in events
+        .iter()
+        .filter(|e| e.event_type == EventType::NatTranslation as i32 && e.public_port.is_some())
+        .step_by(53)
+    {
+        let port = u16::try_from(e.public_port.expect("port")).expect("port");
+        let one = exact(e, &[t], Some(300));
+        let own = |f: Filters| ExactLookup {
+            filters: f,
+            ..one.clone()
+        };
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().ok();
+        let narrow = |p: Option<u32>| p.map(|p| u16::try_from(p).expect("port"));
+        for q in [
+            one.clone(),
+            ExactLookup {
+                public_ports: Some((port & !15, port | 15)),
+                ..one.clone()
+            },
+            own(Filters {
+                destination_ip: ip(&e.destination_ip),
+                destination_port: narrow(e.destination_port),
+                ..Filters::default()
+            }),
+            own(Filters {
+                private_ip: ip(&e.private_ip),
+                private_port: narrow(e.private_port),
+                ..Filters::default()
+            }),
+            own(Filters {
+                subscriber_ref: Some(e.subscriber_ref.clone()),
+                device_id: Some(e.device_id.clone()),
+                ..Filters::default()
+            }),
+            own(Filters {
+                destination_port: Some(1),
+                ..Filters::default()
+            }),
+        ] {
+            let answer = search.exact(&mut reader, &q).expect("search");
+            let (rows, excluded) = oracle(&events, &q, &answer);
+            assert_eq!(answer.rows, rows, "{q:?}");
+            assert_eq!(answer.excluded_rows, excluded, "{q:?}");
+            assert!(answer.complete, "{q:?}");
+            let own_row = q.filters.destination_port != Some(1) && !e.validation_flags.contains(&9);
+            assert_eq!(
+                answer.rows.iter().any(|r| r.row_id == e.event_id),
+                own_row,
+                "the event is found by its own lookup unless a filter excludes it: {q:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 60, "{checked} lookups");
+
+    // ICMP and ICMPv6 have no ports: rows by address and time, and the ICMP session told apart by its query ids.
+    for (address, protocol) in [
+        ("203.0.113.7", icmp),
+        ("2001:db8::7", Protocol::Icmpv6 as i32),
+    ] {
+        let q = ExactLookup {
+            tenants: vec![t.to_owned()],
+            public_ip: address.parse().expect("address"),
+            public_ports: None,
+            protocol,
+            time_ns: (T0 + 150) * NS,
+            tolerance_seconds: Some(200),
+            max_rows: None,
+            filters: Filters::default(),
+        };
+        let answer = search.exact(&mut reader, &q).expect("search");
+        let (rows, _) = oracle(&events, &q, &answer);
+        assert_eq!(answer.rows, rows);
+        assert_eq!(
+            answer.rows.len(),
+            30,
+            "{address}: every ICMP row of the window"
+        );
+        assert!(answer.port_blocks.is_empty() && answer.port_block_records == 0);
+        if protocol == icmp {
+            assert_eq!(answer.sessions.len(), 1, "{answer:?}");
+            let s = &answer.sessions[0];
+            assert_eq!(
+                (s.start_ns, s.end_ns, s.public_port),
+                (Some((T0 - 30) * NS), Some((T0 + 30) * NS), None)
+            );
+            assert_eq!(
+                s.query_ids,
+                [
+                    ("bng.icmp_inside_id".to_owned(), "512".to_owned()),
+                    ("bng.icmp_outside_id".to_owned(), "3072".to_owned())
+                ]
+            );
+        } else {
+            assert!(answer.sessions.is_empty());
+        }
+    }
+
+    // Port blocks: the asked port within the block while it is allocated, in IPv4 and IPv6.
+    let at_block = |public: &str, protocol: i32, ports: (u16, u16), filters: Filters| ExactLookup {
+        tenants: vec![t.to_owned()],
+        public_ip: public.parse().expect("address"),
+        public_ports: Some(ports),
+        protocol,
+        time_ns: T0 * NS,
+        tolerance_seconds: Some(60),
+        max_rows: None,
+        filters,
+    };
+    for public in [BLOCK_V4, BLOCK_V6] {
+        let stream = if public == BLOCK_V4 {
+            "block-tenant-a"
+        } else {
+            "block6-tenant-a"
+        };
+        let id = |position: u64| format!("{stream}@{position}");
+        let mut found = |q: &ExactLookup| {
+            let answer = search.exact(&mut reader, q).expect("search");
+            assert!(answer.complete, "{answer:?}");
+            assert!(answer.rows.is_empty() && answer.sessions.is_empty());
+            let blocks: Vec<_> = answer
+                .port_blocks
+                .iter()
+                .map(|b| (b.create_ids.clone(), b.delete_ids.clone()))
+                .collect();
+            (blocks, answer)
+        };
+        let b1 = (vec![id(0)], vec![id(1)]);
+        let b2 = (vec![id(2)], vec![]);
+        let b4 = (vec![id(5)], vec![id(6)]);
+        let none = Filters::default;
+
+        let (got, answer) = found(&at_block(public, tcp, (1500, 1500), none()));
+        assert_eq!(
+            got,
+            std::slice::from_ref(&b1),
+            "b3 was released before the window"
+        );
+        assert_eq!(answer.port_block_records, 4, "b1 and b3 hold port 1500");
+        let b = &answer.port_blocks[0];
+        assert_eq!(
+            (
+                b.public_port,
+                b.public_port_start,
+                b.public_port_end,
+                b.protocol
+            ),
+            (None, Some(1024), Some(2047), 0)
+        );
+        assert_eq!(
+            (b.start_ns, b.end_ns),
+            (Some((T0 - 3_600) * NS), Some((T0 + 3_600) * NS))
+        );
+        assert_eq!(b.subscriber_ref.as_deref(), Some("user.Example01"));
+        assert_eq!(b.raw_archive_refs.len(), 2);
+
+        assert_eq!(
+            found(&at_block(public, tcp, (2000, 2100), none())).0,
+            [b1.clone(), b2.clone()],
+            "a range overlapping two blocks; b2 is open"
+        );
+        assert_eq!(
+            found(&at_block(public, udp, (1500, 1500), none())).0,
+            std::slice::from_ref(&b1),
+            "a block without a protocol holds UDP too"
+        );
+        assert_eq!(found(&at_block(public, udp, (3500, 3500), none())).0, [b4]);
+        assert!(
+            found(&at_block(public, tcp, (3500, 3500), none()))
+                .0
+                .is_empty(),
+            "b4 is UDP"
+        );
+        assert!(
+            found(&at_block(public, tcp, (5000, 6000), none()))
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            found(&at_block(
+                public,
+                tcp,
+                (0, u16::MAX),
+                Filters {
+                    subscriber_ref: Some("user.Example02".to_owned()),
+                    ..Filters::default()
+                }
+            ))
+            .0,
+            [b2]
+        );
+        let private = if public == BLOCK_V4 {
+            "100.64.12.34"
+        } else {
+            "fd00::34"
+        };
+        assert_eq!(
+            found(&at_block(
+                public,
+                tcp,
+                (0, u16::MAX),
+                Filters {
+                    private_ip: private.parse().ok(),
+                    device_id: Some(all_blocks[0].device_id.clone()),
+                    ..Filters::default()
+                }
+            ))
+            .0,
+            [b1]
+        );
+        for excluding in [
+            Filters {
+                destination_ip: "198.51.100.20".parse().ok(),
+                ..Filters::default()
+            },
+            Filters {
+                device_id: Some("dev-other".to_owned()),
+                ..Filters::default()
+            },
+        ] {
+            assert!(
+                found(&at_block(public, tcp, (1500, 1500), excluding))
+                    .0
+                    .is_empty(),
+                "a block logs no destination, and is of one router"
+            );
+        }
+    }
+
+    // ICMP never reads port blocks: no block segment is even considered.
+    let icmp_answer = search
+        .exact(
+            &mut reader,
+            &ExactLookup {
+                public_ports: None,
+                protocol: icmp,
+                ..at_block(BLOCK_V4, tcp, (1, 1), Filters::default())
+            },
+        )
+        .expect("search");
+    let tcp_answer = search
+        .exact(
+            &mut reader,
+            &at_block(BLOCK_V4, tcp, (1, 1), Filters::default()),
+        )
+        .expect("search");
+    assert!(tcp_answer.segments_considered > icmp_answer.segments_considered);
+    // Segments holding both IPv4 and IPv6 addresses have a wide address range, so the catalog keeps some; they are
+    // read and give nothing.
+    assert!(icmp_answer.complete && icmp_answer.rows.is_empty() && icmp_answer.sessions.is_empty());
+    assert!(icmp_answer.port_blocks.is_empty() && icmp_answer.port_block_records == 0);
 }

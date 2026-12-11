@@ -1,7 +1,7 @@
 //! The lookup read path of one segment (Phase 2 part 2.2b2b, ADR 0012 steps 2, 4 and 6).
 //!
-//! A lookup asks for the rows of one public IP, a port or port block, one protocol and an event-time range. In one
-//! segment that the catalog kept (part 2.1a) and that opened and checked (part 2.1b):
+//! A lookup asks for the rows of one public IP, a port or port range (or no port: ICMP and port blocks, part 2.3b2),
+//! one protocol and an event-time range. In one segment that the catalog kept (part 2.1a) and that opened and checked (part 2.1b):
 //!
 //! 1. **Row groups** are kept by the footer's statistics of the four sort columns.
 //! 2. **Pages** are kept by the checked page index ([`PageIndexState::Checked`], part 2.2b2a): only the pages of
@@ -60,10 +60,14 @@ const UNPLANNED_HEADER_BYTES: u64 = 64 * 1024;
 pub struct Lookup {
     /// The public IP as stored: IPv6, or IPv4 mapped into IPv6 ([`stored_ip`]).
     pub public_ip: [u8; 16],
-    /// Public ports, inclusive: one port, or a port block.
-    pub ports: (u16, u16),
-    /// The protocol, as in `canonical.v1.Protocol` (1 TCP, 2 UDP).
+    /// Public ports, inclusive: one port or a range. `None` does not test the port at all: ICMP rows and port-block
+    /// records have none (part 2.3b2).
+    pub ports: Option<(u16, u16)>,
+    /// The protocol, as in `canonical.v1.Protocol` (1 TCP, 2 UDP, 3 ICMP, 4 ICMPv6).
     pub protocol: i32,
+    /// Whether a row with no protocol (`PROTOCOL_UNSPECIFIED`, 0) also matches: a port-block record may not log one
+    /// (ADR 0016).
+    pub or_unspecified_protocol: bool,
     /// Event time from, in nanoseconds since the epoch, inclusive.
     pub from_ns: i64,
     /// Event time to, in nanoseconds since the epoch, inclusive.
@@ -81,23 +85,33 @@ impl Lookup {
         time_ns: i64,
     ) -> bool {
         ip == Some(self.public_ip.as_slice())
-            && port.is_some_and(|p| (self.ports.0..=self.ports.1).contains(&p))
-            && protocol == self.protocol
+            && self
+                .ports
+                .is_none_or(|(lo, hi)| port.is_some_and(|p| (lo..=hi).contains(&p)))
+            && (protocol == self.protocol || (self.or_unspecified_protocol && protocol == 0))
             && (self.from_ns..=self.to_ns).contains(&time_ns)
     }
 
     /// Whether no row can match: an empty port or time range.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.ports.0 > self.ports.1 || self.from_ns > self.to_ns
+    pub fn is_empty(&self) -> bool {
+        self.ports.is_some_and(|(lo, hi)| lo > hi) || self.from_ns > self.to_ns
     }
 
-    /// The tests of [`SORT_COLUMNS`], in that order.
+    /// The tests of [`SORT_COLUMNS`], in that order. A protocol that may also be unspecified is tested as the range
+    /// from 0 to it: wider, and every row decoded is tested exactly.
     fn tests(&self) -> [Test<'_>; 4] {
+        let protocol = i64::from(self.protocol);
         [
             Test::Bytes(&self.public_ip),
-            Test::Int(i64::from(self.ports.0), i64::from(self.ports.1)),
-            Test::Int(i64::from(self.protocol), i64::from(self.protocol)),
+            self.ports.map_or(Test::Any, |(lo, hi)| {
+                Test::Int(i64::from(lo), i64::from(hi))
+            }),
+            if self.or_unspecified_protocol {
+                Test::Int(protocol.min(0), protocol.max(0))
+            } else {
+                Test::Int(protocol, protocol)
+            },
             Test::Int(self.from_ns, self.to_ns),
         ]
     }
@@ -112,25 +126,26 @@ pub fn stored_ip(ip: IpAddr) -> [u8; 16] {
     }
 }
 
-/// One test on one column's min/max: equal bytes, or an inclusive integer range.
+/// One test on one column's min/max: equal bytes, an inclusive integer range, or none (every value and null).
 #[derive(Debug, Clone, Copy)]
 enum Test<'a> {
     Bytes(&'a [u8]),
     Int(i64, i64),
+    Any,
 }
 
 impl Test<'_> {
     fn bytes_may_match(self, min: &[u8], max: &[u8]) -> bool {
         match self {
             Self::Bytes(v) => min <= v && v <= max,
-            Self::Int(..) => true,
+            Self::Int(..) | Self::Any => true,
         }
     }
 
     fn int_may_match(self, min: i64, max: i64) -> bool {
         match self {
             Self::Int(lo, hi) => max >= lo && min <= hi,
-            Self::Bytes(_) => true,
+            Self::Bytes(_) | Self::Any => true,
         }
     }
 }
@@ -154,8 +169,12 @@ fn chunk_may_match(stats: Option<&Statistics>, test: Test<'_>) -> bool {
     }
 }
 
-/// Whether page `page` of a column index may hold a match. A page of nulls never does.
+/// Whether page `page` of a column index may hold a match. A page of nulls never does, unless the column is not
+/// tested (a port lookup of ICMP rows or port blocks, whose ports are null).
 fn page_may_match(index: &ColumnIndexMetaData, page: usize, test: Test<'_>) -> bool {
+    if matches!(test, Test::Any) {
+        return true;
+    }
     if index.is_null_page(page) {
         return false;
     }
