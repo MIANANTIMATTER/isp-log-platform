@@ -24,6 +24,22 @@
     page-index loader and its cache (2.2b2a); the lookup read path (2.2b2b); search metrics and the whole-file
     SHA-256 scrub in passes, the periodic check of item 4 (2.2b3). `isp-search` serves the metrics and runs the
     scrub from part 2.3b.
+  - **2.3a1:** the exact lookup in `search-core` (`Searcher::exact`, `search.rs`): the request checked, the window
+    exactly the time ± the tolerance, `nat_translation` segments pruned from one snapshot, the matching rows found
+    through the page index (ADR 0012) and only their output columns read, page by page. Admission-flagged rows are
+    excluded and counted (item 4). The answer states what item 2 lists, with `read_limit` in place of
+    `memory_limit`.
+
+## Owner decisions (11 Dec 2026)
+
+1. **No DataFusion: Parquet is read directly,** as the lookup path of part 2.2b does: only the row groups and pages
+   that may match, then only the matching rows' output columns. Item 6's DataFusion memory pool is replaced by the
+   row cap, a per-search read limit (bytes read from segment files; a cut answer says `read_limit`) and systemd's
+   `MemoryMax`. `target_partitions` does not apply.
+2. **The stable row id is the event id,** `<ingest_stream>@<ingest_position>` (ADR 0008): one per received line,
+   unchanged if a segment is ever rewritten.
+3. **The Unix-socket HTTP/1.1 is hand-written and bounded,** like the pipeline services' `/metrics` endpoint: no
+   HTTP library and no async runtime (part 2.3a2).
 
 ## Context
 

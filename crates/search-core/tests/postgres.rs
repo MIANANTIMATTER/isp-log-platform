@@ -12,8 +12,9 @@ use pbjson_types::Timestamp;
 use postgres::types::{FromSql, Type};
 use postgres::{Client, IsolationLevel};
 use search_core::{
-    CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, PruneError, PruneRequest, Reason,
-    ScrubLimits, SearchMetrics, prune, prune_in, scrub_pass,
+    CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Incomplete,
+    PruneError, PruneRequest, Reason, ResultRow, ScrubLimits, SearchAnswer, SearchError,
+    SearchLimits, SearchMetrics, Searcher, prune, prune_in, scrub_pass,
 };
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 
@@ -908,8 +909,14 @@ fn the_scrub_confirms_every_segment_resumes_and_reports_what_differs() {
 
     // A changed byte inside the data (same size, same footer) and a missing file: both reported, by reason, in
     // segment-id order; the others confirmed.
+    // The byte is taken halfway through the part before the footer, never from the footer: in files this small the
+    // footer is more than half the file, and a changed footer byte may or may not still decode.
     let changed = db.root().join(&segments[1].relative_path);
-    let middle = segments[1].size_bytes.unsigned_abs() / 2;
+    let contents = fs::read(&changed).expect("read");
+    let tail = contents.len() - 8;
+    let footer_len = u32::from_le_bytes(contents[tail..tail + 4].try_into().expect("four bytes"));
+    let data_end = u64::try_from(tail).expect("small") - u64::from(footer_len);
+    let middle = (4 + data_end) / 2;
     let handle = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -966,5 +973,386 @@ fn the_scrub_confirms_every_segment_resumes_and_reports_what_differs() {
     assert_eq!(
         series(&parsed, "isp_search_scrub_last_pass_end_seconds", &[]),
         1_795_030_000.0
+    );
+}
+
+// Part 2.3a1: the exact lookup, against the events the test wrote.
+
+const ADDRESSES: [&str; 3] = ["203.0.113.7", "203.0.113.8", "198.51.100.20"];
+
+/// Fictional NAT translations of `tenant` from the golden fixtures, spread over three 5-minute windows: three
+/// addresses, ports that repeat, TCP and UDP, an archive reference each, and every 37th one flagged by the
+/// monitor-mode admission check.
+fn translations(tenant: &str) -> Vec<CanonicalEvent> {
+    (0..900u64)
+        .map(|position| {
+            let tcp = position % 3 == 0;
+            let text = if tcp {
+                include_str!("../../../tests/fixtures/mikrotik/tcp-flags-syn.expected.json")
+            } else {
+                include_str!("../../../tests/fixtures/mikrotik/udp-snat-basic.expected.json")
+            };
+            let v: serde_json::Value = serde_json::from_str(text).expect("fixture");
+            let mut e: CanonicalEvent =
+                serde_json::from_value(v["events"][0].clone()).expect("event");
+            let at = T0 + i64::try_from(position).expect("small");
+            e.tenant_id = tenant.to_owned();
+            e.public_ip = ADDRESSES[usize::try_from(position % 3).expect("index")].to_owned();
+            e.public_port = Some(u32::try_from(1_024 + position * 7 % 40).expect("port"));
+            e.event_time_utc = Some(Timestamp {
+                seconds: at,
+                nanos: i32::try_from(position * 1_000).expect("nanos"),
+            });
+            e.receive_time_utc = e.event_time_utc;
+            e.raw_archive_ref = format!("test/{tenant}/19-20.log:{position}");
+            e.ingest_ref = Some(IngestRef {
+                stream: format!("test-{tenant}"),
+                position,
+            });
+            e.event_id = format!("test-{tenant}@{position}");
+            e.validation_flags.retain(|f| *f < 5);
+            if position % 37 == 0 {
+                e.validation_flags.push(9);
+            }
+            e
+        })
+        .collect()
+}
+
+fn nanos(e: &CanonicalEvent) -> i64 {
+    let t = e.event_time_utc.as_ref().expect("time");
+    t.seconds * NS + i64::from(t.nanos)
+}
+
+/// What the answer must hold, from the events themselves: (rows, admission-flagged matches).
+fn oracle(
+    events: &[CanonicalEvent],
+    q: &ExactLookup,
+    answer: &SearchAnswer,
+) -> (Vec<ResultRow>, u64) {
+    let text = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    let ip = |s: &str| s.parse().ok();
+    let port = |p: Option<u32>| p.map(|p| u16::try_from(p).expect("port"));
+    let mut rows = Vec::new();
+    let mut flagged = 0;
+    for e in events {
+        let hit = q.tenants.contains(&e.tenant_id)
+            && e.public_ip.parse().ok() == Some(q.public_ip)
+            && e.public_port == Some(u32::from(q.public_port))
+            && e.protocol == q.protocol
+            && (answer.from_ns..=answer.to_ns).contains(&nanos(e));
+        if !hit {
+            continue;
+        }
+        if e.validation_flags.contains(&9) {
+            flagged += 1;
+            continue;
+        }
+        rows.push(ResultRow {
+            row_id: e.event_id.clone(),
+            tenant_id: e.tenant_id.clone(),
+            event_time_ns: nanos(e),
+            device_id: e.device_id.clone(),
+            device_hostname: e.device_hostname.clone(),
+            subscriber_ref: text(&e.subscriber_ref),
+            private_ip: ip(&e.private_ip),
+            private_port: port(e.private_port),
+            public_ip: ip(&e.public_ip),
+            public_port: port(e.public_port),
+            destination_ip: ip(&e.destination_ip),
+            destination_port: port(e.destination_port),
+            protocol: e.protocol,
+            event_type: e.event_type,
+            raw_archive_ref: text(&e.raw_archive_ref),
+        });
+    }
+    rows.sort_by(|a, b| (a.event_time_ns, &a.row_id).cmp(&(b.event_time_ns, &b.row_id)));
+    (rows, flagged)
+}
+
+fn exact(e: &CanonicalEvent, tenants: &[&str], tolerance: Option<u32>) -> ExactLookup {
+    ExactLookup {
+        tenants: tenants.iter().map(|t| (*t).to_owned()).collect(),
+        public_ip: e.public_ip.parse().expect("address"),
+        public_port: u16::try_from(e.public_port.expect("port")).expect("port"),
+        protocol: e.protocol,
+        time_ns: nanos(e),
+        tolerance_seconds: tolerance,
+        max_rows: None,
+    }
+}
+
+/// Two tenants with the same addresses and ports, registered in the catalog.
+fn search_db(name: &str) -> (TestDb, Vec<CanonicalEvent>) {
+    let db = TestDb::new(name);
+    db.tenants(&["tenant-a", "tenant-b"]);
+    let mut all = Vec::new();
+    for (writer, tenant) in [("w1", "tenant-a"), ("w2", "tenant-b")] {
+        let events = translations(tenant);
+        db.write(writer, events.clone(), true);
+        all.extend(events);
+    }
+    (db, all)
+}
+
+fn searcher(db: &TestDb, limits: SearchLimits) -> Searcher {
+    Searcher::new(
+        DataRoot::open(&db.root(), DEFAULT_MAX_FOOTER_BYTES).expect("data root"),
+        CacheLimits::default(),
+        limits,
+    )
+    .expect("searcher")
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn exact_lookups_return_exactly_the_matching_events_of_the_callers_tenants() {
+    let (db, events) = search_db("exact");
+    let mut reader = db.reader();
+    let search = searcher(&db, SearchLimits::default());
+    let (mut found, mut flagged, mut lookups) = (0, 0, 0);
+    for e in events
+        .iter()
+        .filter(|e| e.tenant_id == "tenant-a")
+        .step_by(13)
+    {
+        for (tenants, tolerance) in [
+            (&["tenant-a"][..], None),
+            (&["tenant-a"][..], Some(0)),
+            (&["tenant-a", "tenant-b"][..], Some(300)),
+            (&["tenant-b"][..], Some(3_600)),
+        ] {
+            let q = exact(e, tenants, tolerance);
+            let answer = search.exact(&mut reader, &q).expect("search");
+            let tolerance = i64::from(tolerance.unwrap_or(60));
+            assert_eq!(
+                (
+                    answer.from_ns,
+                    answer.to_ns,
+                    i64::from(answer.tolerance_seconds)
+                ),
+                (
+                    q.time_ns - tolerance * NS,
+                    q.time_ns + tolerance * NS,
+                    tolerance
+                ),
+                "the window is exactly the time ± the tolerance"
+            );
+            let (rows, excluded) = oracle(&events, &q, &answer);
+            assert_eq!(answer.rows, rows, "{q:?}");
+            assert_eq!(answer.excluded_rows, excluded);
+            assert!(
+                answer.complete && answer.incomplete.is_empty() && answer.unavailable.is_empty()
+            );
+            assert!(!answer.index_fallback);
+            assert!(answer.segments_read <= answer.segments_considered);
+            assert!(
+                answer
+                    .rows
+                    .iter()
+                    .all(|r| tenants.contains(&r.tenant_id.as_str()))
+            );
+            if tenants == ["tenant-a"] && tolerance == 0 && !e.validation_flags.contains(&9) {
+                assert_eq!(answer.rows.len(), 1, "the event itself, to the nanosecond");
+                assert_eq!(answer.rows[0].row_id, e.event_id);
+            }
+            found += answer.rows.len();
+            flagged += excluded;
+            lookups += 1;
+        }
+    }
+    assert!(
+        found > lookups && flagged > 0,
+        "{found} rows, {flagged} flagged"
+    );
+    let metrics = search
+        .metrics()
+        .render(&search.cache().stats(), &CacheLimits::default());
+    assert!(metrics.contains(&format!("isp_search_searches_total {lookups}\n")));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn bad_requests_are_refused_before_anything_is_read() {
+    let (db, events) = search_db("refused");
+    let mut reader = db.reader();
+    let search = searcher(&db, SearchLimits::default());
+    let good = exact(&events[1], &["tenant-a"], None);
+    let invalid = |q: ExactLookup| {
+        matches!(
+            search.exact(&mut db.reader(), &q),
+            Err(SearchError::Invalid(_))
+        )
+    };
+    assert!(
+        invalid(ExactLookup {
+            protocol: 3,
+            ..good.clone()
+        }),
+        "ICMP has no port"
+    );
+    assert!(invalid(ExactLookup {
+        tolerance_seconds: Some(3_601),
+        ..good.clone()
+    }));
+    assert!(invalid(ExactLookup {
+        max_rows: Some(0),
+        ..good.clone()
+    }));
+    assert!(invalid(ExactLookup {
+        max_rows: Some(100_001),
+        ..good.clone()
+    }));
+    assert!(invalid(ExactLookup {
+        time_ns: i64::MAX,
+        ..good.clone()
+    }));
+    for tenants in [vec![], vec!["_selftest".to_owned()]] {
+        let q = ExactLookup {
+            tenants,
+            ..good.clone()
+        };
+        assert!(matches!(
+            search.exact(&mut reader, &q),
+            Err(SearchError::Prune(PruneError::Invalid(_)))
+        ));
+    }
+    assert!(search.exact(&mut reader, &good).is_ok());
+    let stats = search.cache().stats();
+    assert_eq!(
+        stats.loads + stats.hits,
+        1,
+        "only the good request opened segments"
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn cut_short_answers_say_why_and_are_never_complete() {
+    let (db, events) = search_db("cut");
+    let mut reader = db.reader();
+    let wide = ExactLookup {
+        tolerance_seconds: Some(3_600),
+        ..exact(&events[2], &["tenant-a", "tenant-b"], None)
+    };
+    let full = searcher(&db, SearchLimits::default())
+        .exact(&mut reader, &wide)
+        .expect("search");
+    assert!(full.complete && full.segments_considered == 6 && full.rows.len() > 3);
+
+    // Row cap: the first rows, and the answer says it was cut.
+    let capped = searcher(&db, SearchLimits::default())
+        .exact(
+            &mut reader,
+            &ExactLookup {
+                max_rows: Some(3),
+                ..wide.clone()
+            },
+        )
+        .expect("search");
+    assert_eq!(capped.rows.len(), 3);
+    assert!(!capped.complete);
+    assert_eq!(capped.incomplete, vec![Incomplete::RowCap]);
+    assert!(capped.rows.iter().all(|r| full.rows.contains(r)));
+    // Exactly as many rows as match is not a cut.
+    let exact_cap = u32::try_from(full.rows.len()).expect("small");
+    let all = searcher(&db, SearchLimits::default())
+        .exact(
+            &mut reader,
+            &ExactLookup {
+                max_rows: Some(exact_cap),
+                ..wide.clone()
+            },
+        )
+        .expect("search");
+    assert!(all.complete && all.rows == full.rows);
+
+    // Time and read limits stop between segments.
+    let timed_out = searcher(
+        &db,
+        SearchLimits {
+            timeout: std::time::Duration::from_nanos(1),
+            ..SearchLimits::default()
+        },
+    )
+    .exact(&mut reader, &wide)
+    .expect("search");
+    assert_eq!(
+        (timed_out.complete, timed_out.incomplete.clone()),
+        (false, vec![Incomplete::Timeout])
+    );
+    assert_eq!(timed_out.segments_considered, 6);
+    let read_limited = searcher(
+        &db,
+        SearchLimits {
+            max_read_bytes: 1,
+            ..SearchLimits::default()
+        },
+    )
+    .exact(&mut reader, &wide)
+    .expect("search");
+    assert_eq!(read_limited.segments_read, 1);
+    assert_eq!(read_limited.incomplete, vec![Incomplete::ReadLimit]);
+
+    // An unreadable segment is listed and makes the answer incomplete; the others still answer.
+    let mut segments = prune(
+        &mut reader,
+        &request(&["tenant-b"], T0 * NS, (T0 + 1_000) * NS),
+    )
+    .expect("prune")
+    .segments;
+    segments.sort_by_key(|s| s.event_time_min_ns);
+    fs::remove_file(db.root().join(&segments[0].relative_path)).expect("remove");
+    let partial = searcher(&db, SearchLimits::default())
+        .exact(&mut reader, &wide)
+        .expect("search");
+    assert!(!partial.complete);
+    assert_eq!(partial.incomplete, vec![Incomplete::SegmentUnavailable]);
+    assert_eq!(partial.unavailable.len(), 1);
+    assert_eq!(partial.unavailable[0].segment_id, segments[0].segment_id);
+    assert_eq!(partial.unavailable[0].reason, Reason::Missing);
+    assert!(!partial.rows.is_empty() && partial.rows.len() < full.rows.len());
+    assert!(partial.rows.iter().all(|r| full.rows.contains(r)));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn segments_without_a_page_index_checksum_answer_the_same_and_say_so() {
+    let (db, events) = search_db("fallback");
+    let mut reader = db.reader();
+    let q = ExactLookup {
+        tolerance_seconds: Some(600),
+        ..exact(&events[5], &["tenant-a"], None)
+    };
+    let checked = searcher(&db, SearchLimits::default())
+        .exact(&mut reader, &q)
+        .expect("search");
+    assert!(!checked.index_fallback);
+    // As for segments written before part 2.2b (decision B).
+    db.admin()
+        .execute(
+            "UPDATE isp_catalog.segments
+                SET page_index_offset = NULL, page_index_length = NULL, page_index_sha256 = NULL",
+            &[],
+        )
+        .expect("update");
+    let search = searcher(&db, SearchLimits::default());
+    let fallback = search.exact(&mut reader, &q).expect("search");
+    assert!(fallback.index_fallback && fallback.complete);
+    assert_eq!(fallback.rows, checked.rows);
+    assert_eq!(fallback.rows, oracle(&events, &q, &fallback).0);
+    // Never cheaper. With 300 rows a segment every column chunk is one page, so here the two paths read the same
+    // bytes; the saving on production-size files was measured in part 2.2a.
+    assert!(
+        fallback.bytes_read >= checked.bytes_read,
+        "whole column chunks never cost less"
+    );
+    let text = search
+        .metrics()
+        .render(&search.cache().stats(), &CacheLimits::default());
+    assert!(
+        text.contains(
+            "isp_search_segment_reads_total{path=\"statistics\",reason=\"no_region_hash\"}"
+        )
     );
 }

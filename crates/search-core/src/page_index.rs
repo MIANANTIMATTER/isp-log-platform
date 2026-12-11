@@ -29,6 +29,7 @@ use parquet::file::metadata::{
     ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::reader::{ChunkReader, Length};
 use segment_writer::manifest::{page_index_bounds, sha256_hex};
 
@@ -36,6 +37,26 @@ use crate::segment_file::{Reason, SegmentFile, Unavailable, unavailable};
 
 /// The four sort columns a lookup tests, in this order (ADR 0021).
 pub const SORT_COLUMNS: [&str; 4] = ["public_ip", "public_port", "protocol", "event_time_utc"];
+/// The columns a search returns (part 2.3a1), the sort columns included. Their page locations (offset index) are
+/// decoded too, so a search reads only the pages that hold its rows; their min/max are not needed.
+pub const OUTPUT_COLUMNS: [&str; 16] = [
+    "event_time_utc",
+    "device_id",
+    "device_hostname",
+    "subscriber_ref",
+    "private_ip",
+    "private_port",
+    "public_ip",
+    "public_port",
+    "destination_ip",
+    "destination_port",
+    "protocol",
+    "event_type",
+    "raw_archive_ref",
+    "ingest_stream",
+    "ingest_position",
+    "validation_flags",
+];
 /// Default limit of the cache: footers and decoded page indexes of the sort columns.
 pub const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// Default limit on one page-index region that is read and hashed. A production file's region is about 7.3 MB
@@ -219,12 +240,13 @@ pub fn load(file: &SegmentFile, max_region_bytes: u64) -> Result<PageIndexState,
         bytes: Bytes::from(buffer),
         file_length,
     };
-    let mask = ColumnChunkMask::columns(columns);
+    // Page locations also for the output columns that have them in every row group (Parquet always writes them).
+    let located = located_columns(&file.metadata, &columns);
     let decoded = ParquetMetaDataReader::new_with_metadata((*file.metadata).clone())
         .with_column_index_policy(PageIndexPolicy::Required)
         .with_offset_index_policy(PageIndexPolicy::Required)
-        .with_column_index_mask(mask.clone())
-        .with_offset_index_mask(mask)
+        .with_column_index_mask(ColumnChunkMask::columns(columns))
+        .with_offset_index_mask(ColumnChunkMask::columns(located.iter().copied()))
         .read_page_index_sized_and_finish(&reader, file_length);
     let Ok((metadata, Some(index))) = decoded else {
         return fallback(Fallback::Undecodable);
@@ -233,15 +255,39 @@ pub fn load(file: &SegmentFile, max_region_bytes: u64) -> Result<PageIndexState,
         .into_builder()
         .set_page_index(Some(Arc::new(index)))
         .build();
-    if !fits_row_groups(&metadata, &columns) {
+    if !fits_row_groups(&metadata, &columns, &located) {
         return fallback(Fallback::Undecodable);
     }
     Ok(PageIndexState::Checked(Arc::new(metadata)))
 }
 
+/// The sort columns, then the other output columns whose offset index every row group's footer points to.
+fn located_columns(metadata: &ParquetMetaData, sort: &[usize; 4]) -> Vec<usize> {
+    let schema = metadata.file_metadata().schema_descr();
+    let mut out = sort.to_vec();
+    for name in OUTPUT_COLUMNS {
+        let Some(c) = schema
+            .columns()
+            .iter()
+            .position(|column| column.path().string() == name)
+        else {
+            continue;
+        };
+        let everywhere = metadata
+            .row_groups()
+            .iter()
+            .all(|group| group.column(c).offset_index_offset().is_some());
+        if everywhere && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Every sort column of every row group has a column index and an offset index of the same number of pages, the
-/// first page starts at row 0, and pages start in increasing order inside the row group.
-fn fits_row_groups(metadata: &ParquetMetaData, columns: &[usize; 4]) -> bool {
+/// first page starts at row 0, and pages start in increasing order inside the row group; every other located column
+/// has an offset index of that shape.
+fn fits_row_groups(metadata: &ParquetMetaData, columns: &[usize; 4], located: &[usize]) -> bool {
     metadata
         .row_groups()
         .iter()
@@ -249,21 +295,24 @@ fn fits_row_groups(metadata: &ParquetMetaData, columns: &[usize; 4]) -> bool {
         .all(|(number, group)| {
             let rows = group.num_rows();
             let index = metadata.page_index_for_row_group(number);
+            let in_order = |locations: &[PageLocation]| {
+                !locations.is_empty()
+                    && locations.first().is_some_and(|p| p.first_row_index == 0)
+                    && locations
+                        .windows(2)
+                        .all(|w| w[0].first_row_index < w[1].first_row_index)
+                    && locations.last().is_some_and(|p| p.first_row_index < rows)
+            };
             columns.iter().all(|c| {
                 let (Some(column_index), Some(locations)) =
                     (index.column_index(*c), index.page_locations(*c))
                 else {
                     return false;
                 };
-                let pages = locations.len();
-                pages > 0
-                    && pages_of(column_index) == Some(pages)
-                    && locations.first().is_some_and(|p| p.first_row_index == 0)
-                    && locations
-                        .windows(2)
-                        .all(|w| w[0].first_row_index < w[1].first_row_index)
-                    && locations.last().is_some_and(|p| p.first_row_index < rows)
-            })
+                pages_of(column_index) == Some(locations.len()) && in_order(locations)
+            }) && located
+                .iter()
+                .all(|c| index.page_locations(*c).is_some_and(|l| in_order(l)))
         })
 }
 

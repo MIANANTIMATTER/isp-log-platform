@@ -18,6 +18,9 @@
 //!   path and fallback reason, unavailable segments, the page-index cache and checksum failures, in the Step 1.10a
 //!   text format; and passes of the whole-file SHA-256 check over every searchable segment, resumable and within
 //!   limits. `isp-search` serves the one and runs the other on a timer (part 2.3b).
+//! - **The exact lookup** (part 2.3a1, `search`, ADR 0030): a public IP, port and protocol at a time ± a tolerance,
+//!   in the caller's tenants: the request checked, the catalog pruned, each segment's matching rows found and only
+//!   their output columns read; the answer states its window, what was read, and whether and why it is incomplete.
 //! - **Session intervals** (Part B2, `sessions`, ADR 0033): `NAT_SESSION` `CREATE` and `DELETE` records paired by
 //!   their full tuple in session-time order; an unknown start or end is unbounded, never guessed.
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,6 +30,7 @@ pub mod metrics;
 pub mod page_index;
 pub mod prune;
 pub mod scrub;
+pub mod search;
 pub mod segment_file;
 pub mod sessions;
 
@@ -35,13 +39,17 @@ pub use lookup::{
 };
 pub use metrics::SearchMetrics;
 pub use page_index::{
-    CacheLimits, CacheStats, Fallback, PageIndexCache, PageIndexState, SORT_COLUMNS,
+    CacheLimits, CacheStats, Fallback, OUTPUT_COLUMNS, PageIndexCache, PageIndexState, SORT_COLUMNS,
 };
 pub use prune::{
     LONGEST_WINDOW_NS, MAX_EVENT_TYPES, MAX_SEGMENTS, MAX_TENANTS, PageIndexRef, PruneError,
     PruneRequest, Pruned, SegmentRef, explain, prune, prune_in,
 };
 pub use scrub::{MAX_LISTED_FAILURES, ScrubFailure, ScrubLimits, ScrubPass, scrub_pass};
+pub use search::{
+    EXACT_EVENT_TYPES, ExactLookup, HARD_MAX_TIMEOUT, HARD_MAX_TOLERANCE_SECONDS, Incomplete,
+    ResultRow, SearchAnswer, SearchError, SearchLimits, Searcher, Window,
+};
 pub use segment_file::{
     DEFAULT_MAX_FOOTER_BYTES, DataRoot, Reason, RowGroupInfo, SegmentFile, Unavailable,
     check_relative_path,

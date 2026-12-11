@@ -238,22 +238,7 @@ pub fn lookup_segment(
     lookup: &Lookup,
 ) -> Result<SegmentLookup, Unavailable> {
     let fail = |reason| unavailable(&file.segment, reason);
-    let (metadata, read_with) = match state {
-        // The checked index is of this file's footer (the cache keys it by the file's SHA-256); one with another
-        // shape is never used.
-        PageIndexState::Checked(checked)
-            if checked.num_row_groups() == file.metadata.num_row_groups() =>
-        {
-            (Arc::clone(checked), ReadWith::PageIndex)
-        }
-        PageIndexState::Checked(_) => (
-            Arc::clone(&file.metadata),
-            ReadWith::Statistics(Fallback::Undecodable),
-        ),
-        PageIndexState::Fallback(reason) => {
-            (Arc::clone(&file.metadata), ReadWith::Statistics(*reason))
-        }
-    };
+    let (metadata, read_with) = segment_metadata(file, state);
     let columns = sort_columns(&metadata)
         .map_err(|name| fail(Reason::BadFooter(format!("no sort column {name}"))))?;
     let mut cost = LookupCost {
@@ -271,13 +256,7 @@ pub fn lookup_segment(
     let arrow = ArrowReaderMetadata::try_new(Arc::clone(&metadata), ArrowReaderOptions::new())
         .map_err(|e| fail(Reason::BadFooter(e.to_string())))?;
     let projection = ProjectionMask::leaves(metadata.file_metadata().schema_descr(), columns);
-    let shared = Arc::new(
-        file.file
-            .try_clone()
-            .map_err(|e| fail(Reason::Io(e.to_string())))?,
-    );
-    let file_length = u64::try_from(file.segment.size_bytes)
-        .map_err(|_| fail(Reason::Io("negative size".to_owned())))?;
+    let (shared, file_length) = shared_file(file).map_err(fail)?;
     let tests = lookup.tests();
     for group in 0..metadata.num_row_groups() {
         let meta = metadata.row_group(group);
@@ -302,21 +281,8 @@ pub fn lookup_segment(
         cost.row_groups_read += 1;
         let mut planned = Vec::new();
         for c in columns {
-            let chunk = meta.column(c);
-            match read_with {
-                ReadWith::PageIndex => {
-                    let locations = metadata
-                        .page_index_for_row_group(group)
-                        .page_locations(c)
-                        .cloned()
-                        .unwrap_or_default();
-                    cost.pages_read += plan_pages(chunk, &locations, total, &ranges, &mut planned)
-                        .map_err(|why| fail(Reason::BadFooter(why.to_owned())))?;
-                }
-                ReadWith::Statistics(_) => planned.push(
-                    chunk_range(chunk).map_err(|why| fail(Reason::BadFooter(why.to_owned())))?,
-                ),
-            }
+            cost.pages_read += plan_column(&metadata, group, c, total, &ranges, &mut planned)
+                .map_err(|why| fail(Reason::BadFooter(why.to_owned())))?;
         }
         let merged = merge(planned, MERGE_GAP_BYTES);
         let reader = Prefetched::read(&shared, file_length, &merged).map_err(fail)?;
@@ -340,6 +306,62 @@ pub fn lookup_segment(
         read_with,
         cost,
     })
+}
+
+/// What a segment is read with: its checked page index, or its footer alone (which has no page index) and why.
+pub(crate) fn segment_metadata(
+    file: &SegmentFile,
+    state: &PageIndexState,
+) -> (Arc<ParquetMetaData>, ReadWith) {
+    match state {
+        // The checked index is of this file's footer (the cache keys it by the file's SHA-256); one with another
+        // shape is never used.
+        PageIndexState::Checked(checked)
+            if checked.num_row_groups() == file.metadata.num_row_groups() =>
+        {
+            (Arc::clone(checked), ReadWith::PageIndex)
+        }
+        PageIndexState::Checked(_) => (
+            Arc::clone(&file.metadata),
+            ReadWith::Statistics(Fallback::Undecodable),
+        ),
+        PageIndexState::Fallback(reason) => {
+            (Arc::clone(&file.metadata), ReadWith::Statistics(*reason))
+        }
+    }
+}
+
+/// A handle on the segment's open file for the reader, and the file's length.
+pub(crate) fn shared_file(file: &SegmentFile) -> Result<(Arc<File>, u64), Reason> {
+    let shared = Arc::new(
+        file.file
+            .try_clone()
+            .map_err(|e| Reason::Io(e.to_string()))?,
+    );
+    let length = u64::try_from(file.segment.size_bytes)
+        .map_err(|_| Reason::Io("negative size".to_owned()))?;
+    Ok((shared, length))
+}
+
+/// Adds the byte ranges of column `c` that the page reader will read for `ranges` of a row group: the pages that
+/// hold those rows when the metadata has the column's page locations, else the whole column chunk. Returns the
+/// data pages planned (0 for a whole chunk).
+pub(crate) fn plan_column(
+    metadata: &ParquetMetaData,
+    group: usize,
+    c: usize,
+    total: usize,
+    ranges: &[Range<usize>],
+    out: &mut Vec<Range<u64>>,
+) -> Result<u64, &'static str> {
+    let chunk = metadata.row_group(group).column(c);
+    match metadata.page_index_for_row_group(group).page_locations(c) {
+        Some(locations) => plan_pages(chunk, locations, total, ranges, out),
+        None => {
+            out.push(chunk_range(chunk)?);
+            Ok(0)
+        }
+    }
 }
 
 /// The rows of a row group that the page index may match, as sorted row ranges: for each sort column the pages
@@ -404,7 +426,7 @@ fn intersect(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
 }
 
 /// Adds a range to a sorted list, merging it with the last one when they touch.
-fn push_range(list: &mut Vec<Range<usize>>, range: Range<usize>) {
+pub(crate) fn push_range(list: &mut Vec<Range<usize>>, range: Range<usize>) {
     if let Some(last) = list.last_mut()
         && last.end >= range.start
     {
@@ -465,7 +487,7 @@ fn plan_pages(
 }
 
 /// Sorts byte ranges and merges those at most `gap` bytes apart.
-fn merge(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>> {
+pub(crate) fn merge(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>> {
     ranges.sort_by_key(|r| r.start);
     let mut out: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -482,7 +504,7 @@ fn merge(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>> {
 
 /// Reads not in the plan: requests and bytes.
 #[derive(Default)]
-struct Unplanned {
+pub(crate) struct Unplanned {
     requests: AtomicU64,
     bytes: AtomicU64,
 }
@@ -493,7 +515,7 @@ impl Unplanned {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn take(&self) -> (u64, u64) {
+    pub(crate) fn take(&self) -> (u64, u64) {
         (
             self.requests.swap(0, Ordering::Relaxed),
             self.bytes.swap(0, Ordering::Relaxed),
@@ -504,16 +526,20 @@ impl Unplanned {
 /// The planned byte ranges of one row group, read before decoding; the Parquet reader is served from them, and
 /// anything else is read from the file and counted. Cloning shares the bytes.
 #[derive(Clone)]
-struct Prefetched {
+pub(crate) struct Prefetched {
     file: Arc<File>,
     file_length: u64,
     /// Sorted, disjoint: start and bytes.
     buffers: Vec<(u64, Bytes)>,
-    unplanned: Arc<Unplanned>,
+    pub(crate) unplanned: Arc<Unplanned>,
 }
 
 impl Prefetched {
-    fn read(file: &Arc<File>, file_length: u64, ranges: &[Range<u64>]) -> Result<Self, Reason> {
+    pub(crate) fn read(
+        file: &Arc<File>,
+        file_length: u64,
+        ranges: &[Range<u64>],
+    ) -> Result<Self, Reason> {
         let mut buffers = Vec::with_capacity(ranges.len());
         for range in ranges {
             if range.end > file_length {
@@ -584,7 +610,7 @@ impl ChunkReader for Prefetched {
 }
 
 /// The row selection covering `ranges` in a row group of `total` rows.
-fn selection(ranges: &[Range<usize>], total: usize) -> RowSelection {
+pub(crate) fn selection(ranges: &[Range<usize>], total: usize) -> RowSelection {
     let mut selectors = Vec::with_capacity(ranges.len() * 2 + 1);
     let mut at = 0;
     for r in ranges {

@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.2b3 (search metrics and the scrub); 2.2b complete; next 2.3a after the owner's "go"
+# Handoff: Phase 2, part 2.3a1 (the exact lookup in search-core); next 2.3a2 after the owner's "go"
 
 ## Exact state (11 Dec 2026)
 
@@ -94,14 +94,34 @@
       with row-group statistics only, never its unchecked page index; the test
       `a_segment_without_a_region_hash_is_read_by_statistics_only_and_equals_a_full_scan` shows its answers equal
       a full scan.
-  - **2.2b3 (this part, owner's go 11 Dec 2026):** `search-core` `metrics.rs` (searches, segment reads by path
-    and fallback reason, unavailable segments, the page-index cache, checksum failures, the scrub) and `scrub.rs`
+  - **2.2b3 (`176ca12`, CI run 48791673890: every gate job green, the not-gate job failed in setup as below;
+    owner's go 11 Dec 2026):** `search-core` `metrics.rs` (searches, segment reads by path and fallback reason,
+    unavailable segments, the page-index cache, checksum failures, the scrub) and `scrub.rs`
     (the whole-file SHA-256 of every searchable segment in resumable passes within segment, byte and rate limits;
     it only reports). ADR 0012, "Built in part 2.2b3". No new binary, unit or deploy change: `isp-search` serves
     the metrics and runs the scrub on a timer from part 2.3b, which also decides what search does with a segment
     the scrub found changed.
-  - **Next, 2.3a** (`isp-search` exact lookup, spec section 2.3a), after the owner's "go".
+  - **Not-gate failure on CI 176ca12 (run 48791673890, 11 Dec 2026): cause found, outside the code; diagnostics
+    in place (job 150006090152's log).** `crash and outage (not a gate)` failed in its setup step, before any
+    scenario ran: `sudo apt-get update` got `403 Forbidden` from the runner image's preinstalled Microsoft package
+    repository (`packages.microsoft.com/ubuntu/26.04/prod`) and apt exited with 100. No scenario ran, so no data
+    was lost and nothing was discarded. The other jobs that run `apt-get update` (`make check`, forward, pipeline,
+    UI) passed it in the same run, so the repository's refusal was intermittent. Not re-run. **If it recurs,
+    and on a gate job:** a CI change for the owner to decide, such as removing that preinstalled repository
+    before `apt-get update`, because the build needs only Ubuntu's own `musl-tools`.
   - **The real sample** is read in place, outside the repository, with counts only.
+- **2.3a (owner's go, 11 Dec 2026), in two sub-parts.** **Owner decisions, 11 Dec 2026 (ADR 0030):** Parquet is
+  read directly, no DataFusion; the stable row id is the event id; the Unix-socket HTTP is hand-written and bounded.
+  - **2.3a1 (this part):** the exact lookup in `search-core` (`search.rs`, `Searcher::exact`): only
+    `nat_translation` segments (sessions and port blocks are 2.3b); the output columns' page locations are decoded
+    with the page index, so only the matching rows' pages are read. Details in ADR 0030, "Built so far".
+  - **A flaky 2.2b3 test, fixed in 2.3a1:** the scrub test changed the byte at half the file's size, meaning to
+    change the data. In its small test files the footer is more than half the file, so that byte was in the
+    footer, and whether the footer still opened depended on which footer byte it hit (segment ids and times change
+    from run to run). It failed once in a local full run. The test now changes a byte halfway through the part
+    before the footer. No code changed.
+  - **Next, 2.3a2:** the `isp-search` binary: config, `POST /v1/lookup` over the Unix socket, `SO_PEERCRED`, a
+    request id, `/health` and `/ready`.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
