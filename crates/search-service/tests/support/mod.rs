@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +76,35 @@ pub fn call(socket: &Path, raw: &str) -> (u16, String, String) {
     let (head, body) = text.split_once("\r\n\r\n").expect("a head");
     let status = head[9..12].parse().expect("status");
     (status, head.to_owned(), body.to_owned())
+}
+
+/// A loopback address with a port nobody listens on now, for `search.metrics_listen`.
+pub fn free_port() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+}
+
+/// `GET path` on the monitoring port: the status and the body.
+pub fn get(address: SocketAddr, raw: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(address).expect("connect");
+    stream.write_all(raw.as_bytes()).expect("write");
+    let mut text = String::new();
+    stream.read_to_string(&mut text).expect("read");
+    let (head, body) = text.split_once("\r\n\r\n").expect("a head");
+    (head[9..12].parse().expect("status"), body.to_owned())
+}
+
+/// Waits until the monitoring port answers.
+pub fn wait_listening(address: SocketAddr) {
+    let started = Instant::now();
+    while TcpStream::connect(address).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the monitoring port never opened"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 pub const BODY: &str = r#"{"tenants":["tenant-a"],"public_ip":"203.0.113.7","public_port":1,"protocol":"tcp","time":"2026-11-18T19:20:00Z"}"#;

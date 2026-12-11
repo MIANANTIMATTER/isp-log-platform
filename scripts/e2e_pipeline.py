@@ -39,7 +39,9 @@ SECOND_WORKER_PORT = 9597
 WRITER_PORT = 9610
 FORWARD_PORT = 9598
 MONITOR_PORT = 9620
-MONITOR_TARGETS = ["isp-forward", "isp-ingest-worker", "isp-segment-writer@0", "isp-segment-writer@1"]
+SEARCH_PORT = 9640
+SEARCH_SOCKET = "/run/isp-search.sock"
+MONITOR_TARGETS = ["isp-forward", "isp-ingest-worker", "isp-segment-writer@0", "isp-segment-writer@1", "isp-search"]
 SHARDS = 2
 PARTITIONS = 12   # kafka.partitions in configs/platform.example.yaml
 # Step 1.10a: every service must expose these on /metrics.
@@ -58,6 +60,13 @@ REQUIRED_METRICS = {
                   "isp_writer_bytes_consumed_total", "isp_writer_bytes_committed_total",
                   "isp_writer_consumer_lag_records", "isp_writer_disk_free_bytes", "isp_writer_disk_free_percent",
                   "isp_writer_ready"),
+    # Part 2.3b3: isp-search's loopback port.
+    SEARCH_PORT: ("isp_search_requests_total", "isp_search_busy_total", "isp_search_slots_in_use",
+                  "isp_search_ready", "isp_search_searches_total", "isp_search_answers_total",
+                  "isp_search_incomplete_answers_total", "isp_search_answer_seconds_bucket",
+                  "isp_search_segments_changed", "isp_search_scrub_passes_total",
+                  "isp_search_scrub_segments_confirmed_total", "isp_search_scrub_failures_total",
+                  "isp_search_build_info"),
 }
 
 
@@ -103,7 +112,7 @@ def diagnose():
                                      "writers": p.writer_counter("session_failures")},
         "log_tails": lambda: {name: e.shell(p.collector, f"tail -n 4 {LOG_DIR}/{name}.log 2>/dev/null | cut -c1-200",
                                             check=False, timeout=20)[1].strip().splitlines()
-                              for name in ("worker", "writer0", "writer1")},
+                              for name in ("worker", "writer0", "writer1", "search")},
         # Step 1.12c (the kafka-restart stall): each thread's current Kafka call and how long it has run.
         "worker_calls": lambda: [line for line in p.http(WORKER_PORT, "/metrics")[1].splitlines()
                                  if line.startswith("isp_worker_call_seconds{")],
@@ -198,6 +207,10 @@ def write_configs(workspace, changes=()):
                      ("checkpoint_seconds: 30 ", "checkpoint_seconds: 3 "),
                      ("smtp: 127.0.0.1:25 ", "smtp: 127.0.0.1:2525 "),
                      ("control_socket: /run/isp-monitor/control.sock", "control_socket: /run/isp-monitor.sock"),
+                     # Part 2.3b3: isp-search, as root in the test stack, with a short pause between scrub passes.
+                     ("password_file: /etc/isp-log-platform/secrets/search-password", f"password_file: {PASSWORD_FILE}"),
+                     ("socket_path: /run/isp-search/search.sock", f"socket_path: {SEARCH_SOCKET}"),
+                     ("pause_seconds: 600 ", "pause_seconds: 2 "),
                      *changes):
         if old not in base:
             raise e.Failure(f"platform example no longer contains {old}")
@@ -257,7 +270,9 @@ class Pipeline:
                                   f"CREATE ROLE isp_log_writer LOGIN PASSWORD '{password}'; "
                                   "GRANT catalog_writer TO isp_log_writer; "
                                   f"CREATE ROLE isp_log_monitor LOGIN PASSWORD '{password}'; "
-                                  "GRANT monitor_writer TO isp_log_monitor;"])
+                                  "GRANT monitor_writer TO isp_log_monitor; "
+                                  f"CREATE ROLE isp_search LOGIN PASSWORD '{password}'; "
+                                  "GRANT search_reader TO isp_search;"])
         e.execute(self.collector, ["/isp/isp-catalog", "load-inventory", "--inventory", "/cfg/devices.yaml",
                                    "--actor", "e2e", *admin])
 
@@ -342,10 +357,16 @@ class Pipeline:
     def store_counter(self, name):
         return gauge_sum(self.http(STORE_PORT, "/metrics")[1], f"isp_quarantine_store_{name}_total")
 
+    def start_search(self):
+        """isp-search (part 2.3b3): read-only, with its scrub. Its data root must exist before it starts."""
+        e.shell(self.collector, "mkdir -p /data/parquet")
+        self.spawn("search", f"/isp/isp-search run --config {CONFIG}")
+
     def start_services(self):
         self.start_worker()
         self.start_writers()
         self.start_store()
+        self.start_search()
         self.start_monitor()
 
     def monitor_value(self, name, target):
@@ -734,14 +755,14 @@ def check_monitor_restart(p):
 def check_endpoints(p, report):
     """Step 1.10a: /metrics, /health and /ready answer on every service, and the counters moved."""
     problems = []
-    ports = [FORWARD_PORT, WORKER_PORT] + [WRITER_PORT + shard for shard in range(SHARDS)]
+    ports = [FORWARD_PORT, WORKER_PORT] + [WRITER_PORT + shard for shard in range(SHARDS)] + [SEARCH_PORT]
     for port in ports:
         for path, want in (("/health", 200), ("/ready", 200), ("/metrics", 200), ("/nope", 404)):
             status, _ = p.http(port, path)
             if status != want:
                 problems.append(f"{port}{path}={status}")
         text = p.http(port, "/metrics")[1]
-        for name in REQUIRED_METRICS[min(port, WRITER_PORT) if port >= WRITER_PORT else port]:
+        for name in REQUIRED_METRICS[port if port in REQUIRED_METRICS else WRITER_PORT]:
             if name not in text:
                 problems.append(f"{port} lacks {name}")
     # Step 1.10b1: isp-monitor answers, and sees every service up and ready.
@@ -814,6 +835,39 @@ def check_endpoints(p, report):
     if lags is None or lags[0] != 0 or any(lag > owned for lag in lags[1:]):
         problems.append(f"lag after drain={lags}")
     return problems, {k: int(v) for k, v in moved.items()}
+
+
+def check_search(p):
+    """Part 2.3b3: isp-search runs beside the pipeline. Once the data is final, two whole scrub cycles confirm every
+    searchable segment the writers published, against the catalog's SHA-256, with no failure of any kind; nothing
+    is marked changed; and no lookup ran, so no answer is counted."""
+    problems = []
+    searchable = int(p.sql("SELECT count(*) FROM isp_catalog.searchable_segments") or 0)
+    start = p.http(SEARCH_PORT, "/metrics")[1]
+    cycles_before = gauge_sum(start, "isp_search_scrub_cycles_total")
+    confirmed_before = gauge_sum(start, "isp_search_scrub_segments_confirmed_total")
+    text = start
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        text = p.http(SEARCH_PORT, "/metrics")[1]
+        if gauge_sum(text, "isp_search_scrub_cycles_total") >= cycles_before + 2:
+            break
+        time.sleep(1)
+    seen = {"searchable_segments": searchable,
+            "scrub_cycles": int(gauge_sum(text, "isp_search_scrub_cycles_total") - cycles_before),
+            "scrub_confirmed": int(gauge_sum(text, "isp_search_scrub_segments_confirmed_total") - confirmed_before),
+            "scrub_failures": int(gauge_sum(text, "isp_search_scrub_failures_total")),
+            "segments_changed": int(gauge_sum(text, "isp_search_segments_changed")),
+            "answers": int(gauge_sum(text, "isp_search_answers_total"))}
+    if seen["scrub_cycles"] < 2:
+        problems.append(f"search scrub cycles={seen['scrub_cycles']}")
+    # A whole cycle confirms each searchable segment once; two cycles' worth includes at least one whole one.
+    if searchable == 0 or seen["scrub_confirmed"] < searchable:
+        problems.append(f"search scrub confirmed {seen['scrub_confirmed']} of {searchable}")
+    for name in ("scrub_failures", "segments_changed", "answers"):
+        if seen[name]:
+            problems.append(f"search {name}={seen[name]}")
+    return problems, seen
 
 
 def kill_worker(p, kills=3):
@@ -1255,6 +1309,8 @@ def scenario_clean(workspace, lines):
     endpoint_problems += check_monitor_restart(p)
     sample_problems, samples = check_samples(p)
     endpoint_problems += sample_problems
+    search_problems, search = check_search(p)
+    endpoint_problems += search_problems
     # A clean stop: SIGTERM, the last checkpoint commits, and nothing changes afterwards.
     started = time.time()
     for name in ("worker", "writer0", "writer1"):
@@ -1265,7 +1321,7 @@ def scenario_clean(workspace, lines):
     return e.result("clean run", clean(report, verify) and exact and unknown > 0 and stopped_clean
                     and not endpoint_problems, endpoint_problems=endpoint_problems, counters=moved,
                     sent=sent["lines"], unknown_sender_lines=unknown, graceful_stop_seconds=stop_seconds,
-                    monitor_samples=samples,
+                    monitor_samples=samples, search=search,
                     **p.column_costs(), **summary(report, verify))
 
 

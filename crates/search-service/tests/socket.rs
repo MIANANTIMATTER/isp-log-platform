@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 mod support;
 
 use catalog::CatalogConfig;
-use search_core::{CacheLimits, SearchLimits};
+use search_core::{CacheLimits, ScrubLimits, SearchLimits};
 use search_service::server::bind;
 use search_service::settings::SearchSettings;
-use support::{BODY, Running, call, lookup, post};
+use support::{BODY, Running, call, free_port, get, lookup, post, wait_listening};
 
 fn sandbox(test: &str) -> PathBuf {
     let dir =
@@ -52,6 +52,9 @@ fn settings(dir: &Path, allowed: u32) -> SearchSettings {
         max_request_bytes: 64 * 1024,
         limits: SearchLimits::default(),
         cache: CacheLimits::default(),
+        metrics_listen: free_port(),
+        scrub_pause: Duration::from_secs(1),
+        scrub: ScrubLimits::default(),
     }
 }
 
@@ -204,5 +207,90 @@ fn answers_without_a_catalog_are_clear_and_never_empty_results() {
 
     server.stop().expect("stopped");
     assert!(!socket.exists(), "the socket is removed on the way out");
+    fs::remove_dir_all(&dir).expect("clean");
+}
+
+#[test]
+fn the_monitoring_port_answers_and_counts_what_the_socket_did() {
+    // Part 2.3b3: /metrics, /health and /ready on search.metrics_listen, for isp-monitor.
+    let dir = sandbox("monitoring");
+    let settings = settings(&dir, my_uid(&dir));
+    let metrics = settings.metrics_listen;
+    let server = Running::start(settings);
+    wait_listening(metrics);
+    assert_eq!(
+        get(metrics, "GET /health HTTP/1.1\r\n\r\n"),
+        (200, "ok\n".to_owned())
+    );
+    let (status, why) = get(metrics, "GET /ready HTTP/1.1\r\n\r\n");
+    assert_eq!(status, 503, "no catalog: {why}");
+    assert_eq!(get(metrics, "GET /nope HTTP/1.1\r\n\r\n").0, 404);
+    assert_eq!(get(metrics, "POST /metrics HTTP/1.1\r\n\r\n").0, 405);
+    let (status, head_only) = get(metrics, "HEAD /metrics HTTP/1.1\r\n\r\n");
+    assert_eq!((status, head_only.as_str()), (200, ""));
+
+    // What the socket did shows on the port: a lookup the catalog could not answer, and an unknown path.
+    assert_eq!(call(&server.socket, &lookup("mon-1")).0, 503);
+    assert_eq!(call(&server.socket, "GET /nope HTTP/1.1\r\n\r\n").0, 404);
+    let (status, text) = get(metrics, "GET /metrics HTTP/1.1\r\n\r\n");
+    assert_eq!(status, 200);
+    let parsed = monitor::parse::parse(&text, &monitor::parse::Limits::default());
+    assert_eq!((parsed.malformed, parsed.refused), (0, 0), "{text}");
+    let mut keys: Vec<_> = parsed
+        .samples
+        .iter()
+        .map(|s| (&s.name, &s.labels))
+        .collect();
+    keys.sort();
+    let all = keys.len();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "every series once");
+    let value = |name: &str, labels: &[(&str, &str)]| {
+        let want: Vec<(String, String)> = labels
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        parsed
+            .samples
+            .iter()
+            .find(|s| s.name == name && s.labels == want)
+            .unwrap_or_else(|| panic!("no series {name} {labels:?}"))
+            .value
+    };
+    let requests = "isp_search_requests_total";
+    assert_eq!(value(requests, &[("status", "503")]), 1.0);
+    assert_eq!(value(requests, &[("status", "404")]), 1.0);
+    assert_eq!(value(requests, &[("status", "200")]), 0.0);
+    assert_eq!(value(requests, &[("status", "other")]), 0.0);
+    assert_eq!(value("isp_search_ready", &[]), 0.0);
+    assert_eq!(value("isp_search_slots", &[]), 1.0);
+    assert_eq!(value("isp_search_slots_in_use", &[]), 0.0);
+    assert_eq!(value("isp_search_connections_limit", &[]), 1.0);
+    assert_eq!(
+        value("isp_search_busy_total", &[("reason", "queue_wait")]),
+        0.0
+    );
+    assert_eq!(value("isp_search_segments_changed", &[]), 0.0);
+    assert_eq!(
+        value("isp_search_answers_total", &[("result", "complete")]),
+        0.0
+    );
+    assert_eq!(value("isp_search_answer_seconds_count", &[]), 0.0);
+    server.stop().expect("stopped");
+    fs::remove_dir_all(&dir).expect("clean");
+}
+
+#[test]
+fn a_monitoring_port_off_loopback_stops_the_start() {
+    let dir = sandbox("off-loopback");
+    let mut settings = settings(&dir, my_uid(&dir));
+    settings.metrics_listen = "0.0.0.0:9640".parse().expect("address");
+    let err = search_service::server::run(
+        settings,
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .expect_err("refused");
+    assert!(err.to_string().contains("metrics_listen"), "{err}");
+    assert!(!dir.join("search.sock").exists(), "nothing was bound");
     fs::remove_dir_all(&dir).expect("clean");
 }

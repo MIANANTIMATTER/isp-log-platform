@@ -18,6 +18,7 @@ struct Doc {
     worker: Option<Listen>,
     writer_service: Option<Listen>,
     quarantine_store: Option<Listen>,
+    search: Option<Listen>,
     segments: Segments,
     monitor: Option<MonitorDoc>,
     kafka: Option<Kafka>,
@@ -258,6 +259,13 @@ impl MonitorSettings {
                 partitions,
             });
         }
+        if let Some(search) = doc.search {
+            targets.push(Target {
+                name: "isp-search".to_owned(),
+                address: loopback(&search.metrics_listen, "search.metrics_listen")?,
+                partitions: 0,
+            });
+        }
         if targets.is_empty() {
             return Err(MonitorError::Config(
                 "no service to monitor: configure forward, worker or writer_service".to_owned(),
@@ -424,6 +432,17 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
         );
         assert_eq!(settings.notify_groups, BTreeSet::from(["noc".to_owned()]));
         assert_eq!(settings.history, None);
+        // Part 2.3b3: isp-search from its own search.metrics_listen, loopback only.
+        let search = with_monitor("") + "search: {metrics_listen: '127.0.0.1:9640'}\n";
+        let settings_with_search = MonitorSettings::parse(&search).expect("search");
+        let last = settings_with_search.targets.last().expect("a target");
+        assert_eq!(
+            (last.name.as_str(), last.address.port()),
+            ("isp-search", 9640)
+        );
+        assert!(
+            MonitorSettings::parse(&search.replace("127.0.0.1:9640", "192.0.2.1:9640")).is_err()
+        );
         let catalog =
             "catalog: {host: 127.0.0.1, port: 5432, database: isp_log_catalog, sslmode: disable}\n";
         let history = ", history: {user: isp_log_monitor, password_file: /run/monitor-password}";

@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.3b2 (port blocks, port ranges, ICMP, filters, IPv4 and IPv6); next 2.3b3 after the owner's "go"
+# Handoff: Phase 2, part 2.3b3 (search metrics, the scrub timer, the systemd unit, segment read access); next 2.3c after the owner's "go"
 
 ## Exact state (11 Dec 2026)
 
@@ -137,13 +137,39 @@
     - A segment the scrub found changed is treated as unavailable until an operator acts (built in 2.3b3).
   - **2.3b1 (`5add6d0`):** sessions in the exact lookup, pruning by the catalog's public-IP ranges, and the page
     locations of every column. CI green on every job (run 48817153075). Details in ADR 0030, "Built so far".
-  - **2.3b2 (this part):** port blocks, port ranges, ICMP and ICMPv6, filters (destination, PPPoE user, private
-    IP:port, router), IPv4 and IPv6. Details in ADR 0030, "Built so far".
+  - **2.3b2 (`b53b664`, CI run 48825719626: every job green, gate and not-gate; owner's go 11 Dec 2026):** port
+    blocks, port ranges, ICMP and ICMPv6, filters (destination, PPPoE user, private IP:port, router), IPv4 and
+    IPv6. Details in ADR 0030, "Built so far".
     - **No vendor writes port blocks yet:** the tests construct them, as ADR 0016 says. A real block format needs a
       parser and real samples first.
     - **Filters narrow the answer, not the reads;** a record that does not log a filtered field does not match it.
-  - **Next, 2.3b3:** `/metrics`, the scrub on a timer with changed segments treated as unavailable, and the systemd
-    unit.
+  - **2.3b3 (this part):** details in ADR 0030, "Built so far", and `docs/runbooks/search.md`.
+    - **Metrics:** `/metrics`, `/health` and `/ready` on `search.metrics_listen` (`127.0.0.1:9640`).
+      `docs/runbooks/metrics.md` section 4 lists every series.
+    - **The scrub on a timer:** paced, resumable passes (`search.scrub`); a pass stops within one hashed chunk at
+      shutdown.
+    - **Changed segments (owner decision 5):** a segment the scrub found changed is not read again until a
+      restart; answers that need it say `segment_unavailable` with `checksum_differs`. The journal has a
+      `segment_changed` line for each.
+    - **`isp-monitor`:** polls `isp-search` whenever `platform.yaml` has a `search` section, and ships the rules
+      `search_down` and `segments_changed` (a new built-in check, the eleventh).
+    - **The unit:** `deploy/systemd/isp-search.service`, below ingestion's CPU and I/O weight, `CPUQuota=200%`,
+      `MemoryMax=2G`, `/data/parquet` read-only.
+    - **Read access (owner decision 6, 11 Dec 2026):** the group `isp-data-read`. Segment files are 0640 and
+      partition directories 0750; manifests, `.inprogress` and `.superseded` stay private. The writer's unit has
+      `UMask=0027`.
+    - **Found while writing the docs:** `make test-deploy` (local only, not in CI) has failed since 2.3a2. The
+      example `platform.yaml` names `search-password`, which the deploy preflight requires and the test never
+      created. The test now leaves out the `search` section, as a deploy must until 2.10. `docs/runbooks/deploy.md`
+      says so.
+  - **Left for 2.10, with the RPM and the deploy role:**
+    - the RPM gains `isp-search` and its unit; the account `isp-search`, the groups `isp-search-clients` and
+      `isp-data-read`, its secret and its PostgreSQL login (`docs/runbooks/search.md`, section 2);
+    - Ansible makes `/data/parquet` `isp-writer:isp-data-read` mode 2750 (today 0700, in
+      `roles/configure_host`), and `e2e_deploy.py`'s `data_private` check changes with it;
+    - `isp-monitor`'s `isp-search` target and the `search` section are deployed together with `isp-search`;
+    - `status.sh` and the SELinux policy cover `isp-search`;
+    - the deploy test keeps the `search` section again.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

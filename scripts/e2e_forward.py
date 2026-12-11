@@ -721,7 +721,8 @@ def check_units(checker):
     """systemd-analyze verify and security --offline, in the Rocky 9 image. The binaries are stand-ins, because
     verify checks that each ExecStart path is executable."""
     shell(checker, "mkdir -p /opt/isp-log-platform/bin && for b in isp-forward isp-ingest-worker isp-segment-writer "
-                   "isp-monitor; do printf '#!/bin/sh\\n' > /opt/isp-log-platform/bin/$b; chmod 755 /opt/isp-log-platform/bin/$b; "
+                   "isp-monitor isp-search; do printf '#!/bin/sh\\n' > /opt/isp-log-platform/bin/$b; "
+                   "chmod 755 /opt/isp-log-platform/bin/$b; "
                    "done; cp /cfg/systemd/*.service /etc/systemd/system/ && cd /etc/systemd/system && "
                    "cp isp-segment-writer@.service isp-segment-writer@0.service")
     units = sorted(p.name.replace("@.service", "@0.service") for p in (ROOT / "deploy/systemd").glob("*.service"))

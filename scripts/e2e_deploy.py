@@ -136,8 +136,10 @@ HEALTHY = r'''set -e
 echo Enforcing > /etc/isp-test/selinux; touch /etc/isp-test/chrony-synced /etc/isp-test/active-firewalld
 cp -a /bundle-src /var/tmp/isp-deploy
 mkdir -p /etc/isp-log-platform/secrets
-sed 's#archive_timezone: Asia/Karachi#archive_timezone: UTC#' /var/tmp/isp-deploy/ansible/../examples/platform.example.yaml \
-  > /etc/isp-log-platform/platform.yaml
+# The RPM gains isp-search in part 2.10. Until then its optional section is left out: preflight would demand its
+# secret, and isp-monitor would poll a service that is not installed.
+sed -e 's#archive_timezone: Asia/Karachi#archive_timezone: UTC#' -e '/^search:/,/^[a-z]/{/^search:/d;/^[a-z]/!d}' \
+  /var/tmp/isp-deploy/ansible/../examples/platform.example.yaml > /etc/isp-log-platform/platform.yaml
 cp /var/tmp/isp-deploy/examples/devices.example.yaml /etc/isp-log-platform/devices.yaml
 for s in catalog-password monitor-password; do
   printf 'fictional-%s\n' "$s" > /etc/isp-log-platform/secrets/$s; chmod 0640 /etc/isp-log-platform/secrets/$s

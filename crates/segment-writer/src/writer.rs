@@ -30,6 +30,12 @@ const ROW_OVERHEAD_BYTES: usize = 900;
 const MAX_INPUT_RANGES: usize = 4096;
 const MAX_SEQUENCE_RETRIES: u64 = 1_000_000;
 
+/// Mode of a published segment file: the shared read group may read it (ADR 0030, decision 6).
+/// Manifests, temporary directories and the root stay private.
+pub const SEGMENT_FILE_MODE: u32 = 0o640;
+/// Mode of the partition directories that hold published segments.
+pub const PARTITION_DIR_MODE: u32 = 0o750;
+
 /// Writer settings (`segments` and `ingest` sections of the platform config).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentConfig {
@@ -267,6 +273,8 @@ impl SegmentWriter {
     /// Fails on an invalid configuration or unusable output directory.
     pub fn new(config: SegmentConfig) -> Result<Self, SegmentError> {
         config.validate()?;
+        // A missing root is created private. Who else may read it is the operator's choice: on
+        // the server Ansible makes it group `isp-data-read`, mode 2750 (ADR 0030, decision 6).
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -482,10 +490,12 @@ impl SegmentWriter {
             std::process::id(),
             self.temp_counter
         ));
+        // Group-readable so `isp-search` can read the published file through the shared read
+        // group (ADR 0030, decision 6). Until then it sits in `.inprogress`, which is private.
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(SEGMENT_FILE_MODE)
             .open(&temp_path)
             .map_err(|e| io("cannot create", &temp_path, e))?;
         let sync_handle = file
@@ -622,11 +632,13 @@ impl SegmentWriter {
             )))
     }
 
-    /// Creates the partition directories and makes them durable.
+    /// Creates the partition directories and makes them durable. They are group-readable so
+    /// `isp-search` can reach the segments (ADR 0030, decision 6). Their group comes from the
+    /// root's set-group-ID bit; they are never `chmod`ed, which would clear that bit.
     fn create_final_dir(&self, dir: &Path) -> Result<(), SegmentError> {
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(PARTITION_DIR_MODE)
             .create(dir)
             .map_err(|e| io("cannot create", dir, e))?;
         for ancestor in dir.ancestors() {

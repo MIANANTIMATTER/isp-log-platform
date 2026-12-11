@@ -41,10 +41,13 @@ pub enum Check {
     /// Too large a share of one vendor's records is quarantined (ADR 0033 decision 6): for example a BNG
     /// firmware change, while the other vendors keep the overall share low.
     VendorUnparsed,
+    /// `isp-search`'s scrub found segments whose whole file no longer matches the catalog's SHA-256; search stops
+    /// reading them until an operator acts (ADR 0030, owner decision 5; part 2.3b3).
+    SegmentsChanged,
 }
 
 /// Every built-in check.
-pub const CHECKS: [Check; 10] = [
+pub const CHECKS: [Check; 11] = [
     Check::DeviceSilent,
     Check::DeviceAllQuarantined,
     Check::ServiceNotReady,
@@ -55,6 +58,7 @@ pub const CHECKS: [Check; 10] = [
     Check::UnknownSender,
     Check::OffsetsUnstable,
     Check::VendorUnparsed,
+    Check::SegmentsChanged,
 ];
 
 impl Check {
@@ -72,6 +76,7 @@ impl Check {
             Self::UnknownSender => "unknown_sender",
             Self::OffsetsUnstable => "offsets_unstable",
             Self::VendorUnparsed => "vendor_unparsed",
+            Self::SegmentsChanged => "segments_changed",
         }
     }
 
@@ -85,9 +90,10 @@ impl Check {
     fn filters(self) -> (bool, bool, bool) {
         match self {
             Self::DiskUsedPercent => (true, false, false),
-            Self::ServiceNotReady | Self::ConsumerLag | Self::OffsetsUnstable => {
-                (false, true, false)
-            }
+            Self::ServiceNotReady
+            | Self::ConsumerLag
+            | Self::OffsetsUnstable
+            | Self::SegmentsChanged => (false, true, false),
             Self::DeviceSilent | Self::DeviceAllQuarantined | Self::NatPoolMismatch => {
                 (false, false, true)
             }

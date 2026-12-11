@@ -3,9 +3,9 @@
 //! `make test-integration`. Each test has its own database and sandbox.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod support;
 
@@ -13,11 +13,11 @@ use catalog::{CatalogConfig, CatalogSink, migrate};
 use common::canonical::v1::{CanonicalEvent, IngestRef};
 use pbjson_types::Timestamp;
 use postgres::Client;
-use search_core::{CacheLimits, SearchLimits};
+use search_core::{CacheLimits, ScrubLimits, SearchLimits};
 use search_service::settings::SearchSettings;
 use segment_writer::{SegmentConfig, SegmentWriter};
 use serde_json::{Value, json};
-use support::{Running, call, post, wait_ready};
+use support::{Running, call, free_port, get, post, wait_ready};
 
 const ADMIN: &str = "isp_dev_admin";
 /// 2026-11-18T19:20:00Z, the fixture's own time, on a 5-minute boundary.
@@ -173,7 +173,29 @@ fn settings(db: &TestDb) -> SearchSettings {
         max_request_bytes: 64 * 1024,
         limits: SearchLimits::default(),
         cache: CacheLimits::default(),
+        metrics_listen: free_port(),
+        scrub_pause: Duration::from_secs(1),
+        scrub: ScrubLimits::default(),
     }
+}
+
+/// Changes one byte halfway through the part of a segment file before its footer: the size and the footer still
+/// check out, so only the whole-file SHA-256 sees it.
+fn change_a_data_byte(path: &Path) {
+    let contents = fs::read(path).expect("read");
+    let tail = contents.len() - 8;
+    let footer_len = u32::from_le_bytes(contents[tail..tail + 4].try_into().expect("four bytes"));
+    let middle = (4 + u64::try_from(tail).expect("small") - u64::from(footer_len)) / 2;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open");
+    let mut byte = [0u8; 1];
+    handle.read_exact_at(&mut byte, middle).expect("read");
+    handle
+        .write_all_at(&[byte[0] ^ 0x5a], middle)
+        .expect("write");
 }
 
 fn search(socket: &Path, id: &str, body: &Value) -> Value {
@@ -205,7 +227,9 @@ fn lookups_over_the_socket_return_the_callers_rows_with_their_ids_and_window() {
     events.push(event("tenant-a", 3, T0 + 600));
     events.push(event("tenant-b", 0, T0 + 1));
     db.write(events);
-    let server = Running::start(settings(&db));
+    let settings = settings(&db);
+    let metrics = settings.metrics_listen;
+    let server = Running::start(settings);
     wait_ready(&server.socket);
 
     let lookup = |tenants: &[&str]| {
@@ -355,6 +379,59 @@ fn lookups_over_the_socket_return_the_callers_rows_with_their_ids_and_window() {
     );
     assert_eq!(gone["incomplete"], json!(["segment_unavailable"]));
     assert_eq!(gone["segments_unavailable"][0]["reason"], "missing");
+
+    // Part 2.3b3: the scrub, on its timer, finds tenant-b's segment changed (size and footer unchanged), and search
+    // stops reading it at once: the answer lists it as checksum_differs and is not complete (owner decision 5).
+    let b_path: String = db
+        .admin()
+        .query_one(
+            "SELECT relative_path FROM isp_catalog.segments WHERE tenant_id = 'tenant-b'",
+            &[],
+        )
+        .expect("tenant-b's segment")
+        .get(0);
+    change_a_data_byte(&db.root().join(b_path));
+    let started = Instant::now();
+    let scraped = loop {
+        let (status, text) = get(metrics, "GET /metrics HTTP/1.1\r\n\r\n");
+        assert_eq!(status, 200);
+        if text.contains("\nisp_search_segments_changed 1\n") {
+            break text;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the scrub never found it: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for line in [
+        "isp_search_scrub_failures_total{reason=\"checksum_differs\"} ",
+        "isp_search_scrub_failures_total{reason=\"missing\"} ",
+    ] {
+        assert!(
+            scraped
+                .lines()
+                .any(|l| l.starts_with(line) && !l.ends_with(" 0")),
+            "{line}: {scraped}"
+        );
+    }
+    let changed = search(&server.socket, "it-changed", &lookup(&["tenant-b"]));
+    assert_eq!(
+        (changed["row_count"].as_u64(), changed["complete"].as_bool()),
+        (Some(0), Some(false))
+    );
+    assert_eq!(changed["incomplete"], json!(["segment_unavailable"]));
+    assert_eq!(
+        changed["segments_unavailable"][0]["reason"],
+        "checksum_differs"
+    );
+    let (_, after) = get(metrics, "GET /metrics HTTP/1.1\r\n\r\n");
+    assert!(
+        after.contains("isp_search_segments_unavailable_total{reason=\"checksum_differs\"} 1\n"),
+        "{after}"
+    );
+    assert!(after.contains("isp_search_ready 1\n"), "{after}");
+    assert_eq!(get(metrics, "GET /ready HTTP/1.1\r\n\r\n").0, 200);
 
     let (status, _, _) = call(&server.socket, "GET /ready HTTP/1.1\r\n\r\n");
     assert_eq!(status, 200);

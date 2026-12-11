@@ -13,8 +13,12 @@
 //!   ingestion needs. A pass always checks at least one segment.
 //! - **It only reports:** each failure is listed with its segment and reason (a fixed number of them; the rest are
 //!   counted), and counted in the metrics. It changes nothing in the catalog or on disk.
+//! - **Changed segments are reported at once** (part 2.3b3): `changed` is called for each segment whose contents
+//!   differ, listed or not, so `isp-search` stops reading it before the pass ends (ADR 0030, owner decision 5).
+//! - **It can stop at any chunk** (part 2.3b3): `stop` is asked before each segment and after each hashed chunk. A
+//!   segment cut short is not counted, and the next pass resumes before it.
 //!
-//! `isp-search` runs passes on a timer and serves their metrics (part 2.3b).
+//! `isp-search` runs passes on a timer and serves their metrics (part 2.3b3).
 
 use std::time::{Duration, Instant};
 
@@ -155,7 +159,8 @@ impl Pacer {
     }
 }
 
-/// Runs one pass, resuming after `resume_after` (or from the start).
+/// Runs one pass, resuming after `resume_after` (or from the start). `stop` ends it early (see the module docs);
+/// `changed` is called at once for each segment whose contents differ from the catalog.
 ///
 /// # Errors
 /// The catalog query failed. Segments that cannot be read are failures in the pass, not errors.
@@ -164,6 +169,8 @@ pub fn scrub_pass(
     root: &DataRoot,
     resume_after: Option<&str>,
     limits: &ScrubLimits,
+    stop: &dyn Fn() -> bool,
+    changed: &dyn Fn(&SegmentRef),
 ) -> Result<ScrubPass, postgres::Error> {
     let started = Instant::now();
     let mut pass = ScrubPass::default();
@@ -181,10 +188,9 @@ pub fn scrub_pass(
             let size = segment.size_bytes.unsigned_abs();
             let over = pass.checked >= limits.max_segments
                 || pass.bytes_hashed.saturating_add(size) > limits.max_bytes;
-            if pass.checked > 0 && over {
+            if (pass.checked > 0 && over) || stop() {
                 break 'pages;
             }
-            pass.checked += 1;
             match root.open_segment(&segment) {
                 Err(e) => pass.fail(&segment, e.reason),
                 Ok(file) => {
@@ -192,14 +198,23 @@ pub fn scrub_pass(
                     let result = file.verify_sha256_paced(&mut |n| {
                         hashed += n;
                         pacer.pace(n);
+                        !stop()
                     });
                     pass.bytes_hashed += hashed;
                     match result {
-                        Ok(()) => pass.confirmed += 1,
-                        Err(e) => pass.fail(&segment, e.reason),
+                        Ok(true) => pass.confirmed += 1,
+                        // Stopped inside the file: not counted, and the next pass resumes before it.
+                        Ok(false) => break 'pages,
+                        Err(e) => {
+                            if e.reason == Reason::ChecksumDiffers {
+                                changed(&segment);
+                            }
+                            pass.fail(&segment, e.reason);
+                        }
                     }
                 }
             }
+            pass.checked += 1;
             cursor = Some(segment.segment_id);
         }
         if rows.len() < usize::try_from(page).unwrap_or(usize::MAX) {

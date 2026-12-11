@@ -22,6 +22,8 @@ pub const FORWARD: &str = "isp-forward";
 /// The ingest worker's target name.
 pub const WORKER: &str = "isp-ingest-worker";
 const WRITER: &str = "isp-segment-writer";
+/// The search service's target name (part 2.3b3).
+pub const SEARCH: &str = "isp-search";
 const UNKNOWN: &str = "unknown";
 const NAT_POOL_MISMATCH: &str = "nat_pool_mismatch";
 /// Most buckets in one window.
@@ -619,6 +621,43 @@ fn offsets_unstable(rule: &Rule, view: &View<'_>) -> Checked {
     Ok(findings)
 }
 
+/// Segments each matching `isp-search` found changed and no longer reads (ADR 0030, owner decision 5). The gauge
+/// stays up until that `isp-search` restarts, so the alert lasts until an operator acts.
+fn segments_changed(rule: &Rule, view: &View<'_>) -> Checked {
+    let above = rule.condition.above.unwrap_or(0.0);
+    let searches: Vec<&String> = view
+        .targets
+        .keys()
+        .filter(|name| service_matches(&rule.filter.service, name))
+        .filter(|name| name.as_str() == SEARCH)
+        .collect();
+    if searches.is_empty() {
+        return Err("no configured isp-search matches where.service".to_owned());
+    }
+    let (mut findings, mut silent) = (Vec::new(), Vec::new());
+    for name in searches {
+        let Some(count) = view
+            .fresh(name, "isp_search_segments_changed")
+            .first()
+            .map(|(_, r)| r.value)
+        else {
+            silent.push(name.as_str());
+            continue;
+        };
+        if count > above {
+            let summary = format!(
+                "{name} found {count:.0} segment(s) whose contents differ from the catalog and no longer reads \
+                 them; answers that need them say segment_unavailable. See the search runbook"
+            );
+            findings.push(finding(rule, None, name, summary, count));
+        }
+    }
+    if findings.is_empty() && !silent.is_empty() {
+        return Err(format!("{} did not answer", silent.join(", ")));
+    }
+    Ok(findings)
+}
+
 fn quarantine_spike(rule: &Rule, state: &mut RuleState, view: &View<'_>) -> Checked {
     if !view.answered(WORKER) {
         return Err(not_answering(WORKER));
@@ -860,6 +899,7 @@ impl Evaluator {
                     Check::UnknownSender => unknown_sender(rule, state, view),
                     Check::OffsetsUnstable => offsets_unstable(rule, view),
                     Check::VendorUnparsed => vendor_unparsed(rule, state, view),
+                    Check::SegmentsChanged => segments_changed(rule, view),
                 };
                 let (missing, findings) = match checked {
                     Ok(findings) => (None, findings),
@@ -1313,6 +1353,44 @@ mod tests {
             outcome.missing.as_deref(),
             Some("isp-ingest-worker did not answer")
         );
+    }
+
+    #[test]
+    fn segments_changed_fires_while_isp_search_reports_any_and_needs_isp_search() {
+        let rule = "  - {id: segments_changed, check: segments_changed, severity: critical, notify: [noc]}\n";
+        let mut fake = Fake::new(rule);
+        assert_eq!(
+            fake.evaluate(START).missing.as_deref(),
+            Some("no configured isp-search matches where.service")
+        );
+        fake.targets
+            .insert(SEARCH.to_owned(), TargetState::default());
+        let changed = |count| vec![sample("isp_search_segments_changed", &[], count)];
+        fake.answer(SEARCH, START, changed(0.0));
+        assert!(fake.subjects(START).is_empty());
+        fake.answer(SEARCH, START + MINUTE, changed(2.0));
+        let outcome = fake.evaluate(START + MINUTE);
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(outcome.findings[0].subject, SEARCH);
+        assert!(
+            outcome.findings[0]
+                .summary
+                .contains("found 2 segment(s) whose contents differ"),
+            "{}",
+            outcome.findings[0].summary
+        );
+        // After a restart the gauge is 0 again until the scrub finds the segment.
+        fake.answer(SEARCH, START + 2 * MINUTE, changed(0.0));
+        assert!(fake.subjects(START + 2 * MINUTE).is_empty());
+        fake.fail(SEARCH);
+        assert_eq!(
+            fake.evaluate(START + 3 * MINUTE).missing.as_deref(),
+            Some("isp-search did not answer")
+        );
+        // Only isp-search is read: where.service may not pick another service.
+        let other = "  - {id: segments_changed, check: segments_changed, where: {service: isp-forward}, \
+                     severity: critical, notify: [noc]}\n";
+        assert!(Fake::new(other).evaluate(START).missing.is_some());
     }
 
     fn worker_totals(parsed: f64, quarantined: f64) -> Vec<Sample> {

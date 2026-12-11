@@ -10,6 +10,8 @@ Rocky's own `ansible-core`; every run is logged in `/var/log/isp-log/deploy-run-
 - **A mail relay on `monitor.email.smtp`** (usually `127.0.0.1:25`, for example Postfix relaying to the ISP's
   mail server). Preflight blocks without one.
 - `platform.yaml`, `devices.yaml` and the secret files under `/etc/isp-log-platform/`.
+- **Leave out the `search` section of `platform.yaml` until part 2.10 packages `isp-search`.** With it, preflight
+  demands its secret, and `isp-monitor` alerts that `isp-search` is down (`docs/runbooks/search.md`).
 
 ## 2. Deploy or upgrade
 

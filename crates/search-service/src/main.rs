@@ -17,7 +17,9 @@ USAGE:
 
 `run` serves POST /v1/lookup, GET /health and GET /ready as HTTP/1.1 with JSON on search.socket_path, to the
 uids in search.allowed_uids only, until SIGTERM or SIGINT. It reads the catalog as search.user (a member of
-search_reader) and the segments under storage.data_root, and never writes to either.
+search_reader) and the segments under storage.data_root, and never writes to either. /metrics, /health and
+/ready for isp-monitor are on search.metrics_listen (loopback). In the background it checks every segment's
+whole-file SHA-256 in paced passes (search.scrub) and stops reading a segment whose contents changed.
 `check-config` loads and checks the search section and exits.
 
 EXIT CODES:

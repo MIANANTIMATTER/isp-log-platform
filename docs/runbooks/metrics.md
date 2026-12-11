@@ -10,6 +10,7 @@ Prometheus, Alertmanager, Grafana or exporter (owner decision, 2026-11-25).
 | `isp-ingest-worker` | `127.0.0.1:9599` | `worker.metrics_listen` |
 | `isp-segment-writer@N` | `127.0.0.1:9610 + N` | `writer_service.metrics_listen` |
 | `isp-monitor` | `127.0.0.1:9620` | `monitor.listen` |
+| `isp-search` | `127.0.0.1:9640` | `search.metrics_listen` (section 4) |
 
 `isp-forward` also answers `GET /health` on its ingest port `127.0.0.1:5514`, for rsyslog's `checkpath`.
 
@@ -32,6 +33,7 @@ curl -s http://127.0.0.1:9610/ready        # e.g. "paused: free disk space is be
 | `isp-forward` | Kafka answers a metadata request for `raw.syslog` within 2 s, and the producer has no fatal error |
 | `isp-ingest-worker` | Its Kafka session is up with partitions assigned, and its loop made progress in the last 60 s |
 | `isp-segment-writer` | Its catalog and Kafka sessions are up, it is not paused for low disk, and its loop made progress in the last 60 s |
+| `isp-search` | Its data root is a directory and it can read the catalog's searchable view, checked every 2 s |
 
 The 10-minute liveness limit is above the longest Kafka retry, so a slow broker makes a service not ready,
 not dead.
@@ -109,7 +111,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 - **The rules file** starts as a copy of `configs/alert-rules.example.yaml`. It is checked against
   `configs/schema/alert-rules.schema.json` at start. An invalid file, or one that names an unknown check, stops
   the start with a clear error.
-- **Each rule names one of ten built-in checks.** There is no expression language.
+- **Each rule names one of eleven built-in checks.** There is no expression language.
 - **Device settings:** the device rules read each device's threshold, severity, groups and mute from the
   monitor's own copy of the inventory (spec section 2.1).
 
@@ -125,6 +127,7 @@ isp-monitor run --config /etc/isp-log-platform/platform.yaml \
 | `offsets_unstable` | Worker `isp_worker_committed_offsets_failing_seconds` | The worker has failed to read its committed offsets for more than `above_minutes` (a stuck transactional offset commit; see the ingest runbook, section 7) |
 | `vendor_unparsed` | Worker `isp_worker_vendor_records_total{vendor,outcome}` | More than `above` percent of one vendor's records in the window were quarantined, once that vendor's window holds `min_records`; records of unknown devices (`UNSPECIFIED`) are left to `unknown_sender`. `QuarantineSpike` suppresses it in the shipped rules (ADR 0033) |
 | `unknown_sender` | Forward lines from senders with `device_id="unknown"` and untracked senders; worker lines with `device_id="unknown"` | More than `above` lines in the window matched no inventory device |
+| `segments_changed` | `isp-search` `isp_search_segments_changed` | The scrub found more than `above` (default 0) segments whose whole file differs from the catalog. Search no longer reads them (ADR 0030 decision 5; `docs/runbooks/search.md`, section 5) |
 
 | Metric | Meaning |
 |---|---|
@@ -321,3 +324,40 @@ loopback, because TLS is not built yet.
 | `isp_monitor_history_summaries_written_total`, `isp_monitor_history_summaries_deleted_total` | Summary rows written, and removed after `summary_keep_days` |
 | `isp_monitor_history_summary_minutes_waiting`, `isp_monitor_history_summary_minutes_dropped_total` | Closed minutes waiting for the database, and dropped because the queue was full |
 
+## 4. `isp-search` (ADR 0030)
+
+- **Where:** `/metrics`, `/health` and `/ready` are on `search.metrics_listen` (`127.0.0.1:9640`), a loopback port
+  of their own. The search socket itself answers only `isp-api`.
+- **`/health`** is 200 while the process serves this port.
+- **`/ready`** is as in section 1, checked every 2 s.
+- **Polling:** `isp-monitor` polls it as the target `isp-search` whenever `platform.yaml` has a `search` section.
+  The shipped rules `search_down` (`service_not_ready` for 120 s, warning) and `segments_changed` (critical) read
+  it. `docs/runbooks/search.md` says what to do for each.
+- **Every series is there from the start,** at 0, and its labels take values from fixed lists only.
+
+| Metric | Meaning |
+|---|---|
+| `isp_search_requests_total{status}` | Answers on the socket by HTTP status, refusals included. A status outside the fixed list counts as `other` |
+| `isp_search_busy_total{reason}` | Requests answered "busy": `queue_wait` (no slot within `search.queue_wait_ms`) or `connections` (`search.max_connections` reached) |
+| `isp_search_slots`, `isp_search_slots_in_use` | Search slots (`search.max_concurrent_searches`), and those taken now |
+| `isp_search_connections_limit`, `isp_search_connections_open` | Connections allowed (`search.max_connections`), and open now |
+| `isp_search_ready` | 1 while `/ready` is 200 |
+| `isp_search_build_info{version}` | The running version |
+| `isp_search_searches_total` | Searches run |
+| `isp_search_answers_total{result}` | Answers, `complete` or `incomplete`. An incomplete answer is never shown as complete |
+| `isp_search_incomplete_answers_total{reason}` | Incomplete answers, by each reason they give: `timeout`, `row_cap`, `read_limit`, `segment_unavailable` |
+| `isp_search_answer_seconds` | Histogram of answer times, buckets from 0.05 s to 120 s |
+| `isp_search_too_many_segments_total` | Searches refused because more segments match than `search.max_segments` |
+| `isp_search_segments_changed` | Gauge: segments the scrub found changed, not read again until a restart |
+| `isp_search_segment_reads_total{path,reason}` | Segments read through the checked page index, or by row-group statistics with the reason |
+| `isp_search_segments_unavailable_total{reason}` | Segments a search could not read, by reason (`missing`, `io`, `checksum_differs` and the others in `segment_file.rs`) |
+| `isp_search_row_groups_kept_total`, `isp_search_row_groups_read_total`, `isp_search_pages_read_total`, `isp_search_rows_decoded_total`, `isp_search_rows_matched_total` | What the read path did |
+| `isp_search_read_bytes_total`, `isp_search_read_requests_total` | Bytes and read requests to segment files, after nearby reads are merged |
+| `isp_search_unplanned_read_requests_total` | Reads outside the planned ones. Expected 0 |
+| `isp_search_page_index_cache_hits_total`, `isp_search_page_index_loads_total{result}`, `isp_search_page_index_cache_evictions_total`, `isp_search_page_index_cache_too_large_total` | The checked page-index cache. Loads are `checked` or the fallback reason |
+| `isp_search_page_index_cache_entries`, `isp_search_page_index_cache_bytes`, `isp_search_page_index_cache_limit_bytes` | Its size now, and its limit (`search.page_index_cache_mib`) |
+| `isp_search_page_index_checksum_failures_total` | Page-index regions whose SHA-256 differed from the catalog's |
+| `isp_search_scrub_passes_total`, `isp_search_scrub_cycles_total` | Scrub passes, and passes that reached the last segment |
+| `isp_search_scrub_segments_checked_total`, `isp_search_scrub_segments_confirmed_total`, `isp_search_scrub_bytes_hashed_total` | Segments checked, segments whose whole-file SHA-256 matched, and bytes hashed |
+| `isp_search_scrub_failures_total{reason}` | Segments the scrub could not confirm, by reason. `checksum_differs` is changed contents |
+| `isp_search_scrub_last_pass_end_seconds` | Unix time the last scrub pass ended. 0 before the first |

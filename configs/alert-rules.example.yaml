@@ -42,6 +42,22 @@ rules:
     condition: {for_seconds: 300}
     severity: warning
     notify: [noc]
+  # Search (ADR 0030, part 2.3b3). Ingestion does not depend on it, so it inhibits nothing; while it is down,
+  # isp-api answers 503, never "no results".
+  - id: search_down
+    description: isp-search does not answer /ready with 200
+    check: service_not_ready
+    where: {service: isp-search}
+    condition: {for_seconds: 120}
+    severity: warning
+    notify: [noc]
+  # The scrub found a segment whose whole file differs from the catalog (ADR 0030 decision 5). Search no longer
+  # reads it, so answers that need it are incomplete; it lasts until an operator acts (docs/runbooks/search.md).
+  - id: segments_changed
+    description: isp-search found segments whose contents differ from the catalog and no longer reads them
+    check: segments_changed
+    severity: critical
+    notify: [noc]
   # The worker's last-seen times trail its reading. While it is behind, devices only look silent.
   - id: worker_lag
     description: The ingest worker would need more than 5 minutes to read what is waiting in raw.syslog

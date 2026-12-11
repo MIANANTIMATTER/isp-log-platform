@@ -100,6 +100,11 @@ search:                            # ADR 0030: isp-search, read-only, answers is
                                    # T +- (tolerance + this + 5 min); a session longer than about twice this that
                                    # spans T is missed, one longer than this is found with an unknown start or end
   page_index_cache_mib: 256        # checked page indexes kept in memory
+  metrics_listen: 127.0.0.1:9640   # /metrics, /health and /ready for isp-monitor; loopback only
+  scrub:                           # whole-file SHA-256 of every searchable segment (ADR 0012, ADR 0030 decision 5)
+    pause_seconds: 600             # from one pass's end to the next one's start; the first starts at once
+    mib_per_second: 32             # hashing rate; placeholder until the pilot's disks are measured (2.10d)
+    max_pass_gib: 64               # per pass; the next pass resumes where this one stopped
 
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT

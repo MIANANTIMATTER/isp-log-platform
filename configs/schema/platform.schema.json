@@ -886,7 +886,9 @@
         "timeout_seconds",
         "max_segments",
         "max_session_hours",
-        "page_index_cache_mib"
+        "page_index_cache_mib",
+        "metrics_listen",
+        "scrub"
       ],
       "properties": {
         "socket_path": {
@@ -970,6 +972,37 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65536
+        },
+        "metrics_listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "scrub": {
+          "description": "The whole-file SHA-256 check of every searchable segment, in passes (ADR 0012; ADR 0030 decision 5).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pause_seconds",
+            "mib_per_second",
+            "max_pass_gib"
+          ],
+          "properties": {
+            "pause_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 604800
+            },
+            "mib_per_second": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4096
+            },
+            "max_pass_gib": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65536
+            }
+          }
         }
       }
     },

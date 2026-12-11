@@ -1,7 +1,7 @@
 //! End-to-end tests of the `isp-segment` binary.
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use common::canonical::v1::{CanonicalEvent, IngestRef};
 use pbjson_types::Timestamp;
 use segment_writer::manifest::INPROGRESS_DIR;
-use segment_writer::{list_manifests, read_events, verify_segment};
+use segment_writer::{
+    PARTITION_DIR_MODE, SEGMENT_FILE_MODE, list_manifests, read_events, verify_segment,
+};
 
 const T0: i64 = 1_795_029_600;
 
@@ -120,9 +122,29 @@ fn writes_verified_segments_and_reports_compression() {
     assert_eq!(manifest.input_ranges[0].last_position, 999);
     let data = manifests[0].with_file_name(&manifest.file);
     assert_eq!(read_events(&data).expect("read").len(), 1000);
-    for path in [&data, &manifests[0], &report] {
-        let mode = fs::metadata(path).expect("metadata").permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{path:?}");
+    // The writer's own modes, under whatever umask this test runs with (the server's unit sets
+    // UMask=0027, which lets them through). Probed rather than assumed.
+    let probe = s.path("umask-probe");
+    fs::DirBuilder::new()
+        .mode(0o777)
+        .create(&probe)
+        .expect("probe");
+    let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o7777;
+    let allowed = mode(&probe);
+    assert_eq!(
+        mode(&data),
+        SEGMENT_FILE_MODE & allowed,
+        "the segment file is readable by the shared read group only"
+    );
+    let partition = data.parent().expect("partition");
+    for dir in partition.ancestors().take_while(|d| *d != out) {
+        assert_eq!(mode(dir), PARTITION_DIR_MODE & allowed, "{dir:?}");
+    }
+    for private in [&manifests[0], &report] {
+        assert_eq!(mode(private), 0o600, "{private:?} stays private");
+    }
+    for private in [out.clone(), out.join(INPROGRESS_DIR)] {
+        assert_eq!(mode(&private), 0o700, "{private:?} stays private");
     }
     assert_eq!(
         fs::read_dir(out.join(INPROGRESS_DIR))

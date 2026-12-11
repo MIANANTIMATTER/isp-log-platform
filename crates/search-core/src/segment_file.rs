@@ -228,15 +228,20 @@ impl SegmentFile {
     /// # Errors
     /// `ChecksumDiffers` if it differs, `Io` if the file cannot be read.
     pub fn verify_sha256(&self) -> Result<(), Unavailable> {
-        self.verify_sha256_paced(&mut |_| {})
+        self.verify_sha256_paced(&mut |_| true).map(|_| ())
     }
 
     /// [`Self::verify_sha256`], calling `pace` with the bytes of each chunk after hashing it, so a periodic check
-    /// can keep to a rate (part 2.2b3).
+    /// can keep to a rate (part 2.2b3). `pace` returns whether to go on: `false` stops at once, and the answer is
+    /// `Ok(false)`, which says nothing about the file (part 2.3b3, so stopping `isp-search` never waits for a whole
+    /// file). `Ok(true)` means the whole file matches the catalog.
     ///
     /// # Errors
     /// As [`Self::verify_sha256`].
-    pub fn verify_sha256_paced(&self, pace: &mut dyn FnMut(u64)) -> Result<(), Unavailable> {
+    pub fn verify_sha256_paced(
+        &self,
+        pace: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<bool, Unavailable> {
         let fail = |reason| unavailable(&self.segment, reason);
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; HASH_CHUNK];
@@ -250,7 +255,9 @@ impl SegmentFile {
             };
             hasher.update(buffer.get(..n).unwrap_or_default());
             offset += n as u64;
-            pace(n as u64);
+            if !pace(n as u64) {
+                return Ok(false);
+            }
         }
         let mut hex = String::with_capacity(64);
         for byte in hasher.finalize() {
@@ -258,7 +265,7 @@ impl SegmentFile {
         }
         if hex == self.segment.sha256 && i64::try_from(offset).ok() == Some(self.segment.size_bytes)
         {
-            Ok(())
+            Ok(true)
         } else {
             Err(fail(Reason::ChecksumDiffers))
         }

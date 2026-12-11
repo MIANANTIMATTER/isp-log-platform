@@ -3,17 +3,19 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use catalog::CatalogConfig;
-use search_core::{CacheLimits, SearchLimits};
+use search_core::{CacheLimits, ScrubLimits, SearchLimits};
 use serde::Deserialize;
 
 use crate::ServiceError;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 /// Longest socket path a `sockaddr_un` holds, without its terminating zero.
 const MAX_SOCKET_PATH_BYTES: usize = 107;
 
@@ -41,6 +43,16 @@ struct SearchDoc {
     max_segments: u32,
     max_session_hours: u32,
     page_index_cache_mib: u64,
+    metrics_listen: SocketAddr,
+    scrub: ScrubDoc,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrubDoc {
+    pause_seconds: u64,
+    mib_per_second: u64,
+    max_pass_gib: u64,
 }
 
 /// Validated settings of `isp-search`.
@@ -64,6 +76,12 @@ pub struct SearchSettings {
     pub limits: SearchLimits,
     /// The page-index cache.
     pub cache: CacheLimits,
+    /// `/metrics`, `/health` and `/ready` for `isp-monitor`, on loopback only (part 2.3b3).
+    pub metrics_listen: SocketAddr,
+    /// The scrub's pause between one pass's end and the next one's start; the first starts at once.
+    pub scrub_pause: Duration,
+    /// The scrub's rate and bytes per pass.
+    pub scrub: ScrubLimits,
 }
 
 impl SearchSettings {
@@ -117,6 +135,13 @@ impl SearchSettings {
                 max_bytes: s.page_index_cache_mib.saturating_mul(MIB),
                 ..CacheLimits::default()
             },
+            metrics_listen: s.metrics_listen,
+            scrub_pause: Duration::from_secs(s.scrub.pause_seconds),
+            scrub: ScrubLimits {
+                bytes_per_second: s.scrub.mib_per_second.saturating_mul(MIB),
+                max_bytes: s.scrub.max_pass_gib.saturating_mul(GIB),
+                ..ScrubLimits::default()
+            },
         };
         settings.validate()?;
         Ok(settings)
@@ -156,6 +181,19 @@ impl SearchSettings {
         if self.cache.max_bytes == 0 {
             return bad("page_index_cache_mib must be above 0");
         }
+        if !self.metrics_listen.ip().is_loopback() || self.metrics_listen.port() == 0 {
+            return bad("metrics_listen must be a loopback address with a port");
+        }
+        if !(Duration::from_secs(1)..=Duration::from_secs(7 * 86_400)).contains(&self.scrub_pause) {
+            return bad("scrub.pause_seconds must be from 1 to 604800");
+        }
+        // 0 would mean no limit to the library; the service always keeps to a rate (ADR 0030 item 6).
+        if !(MIB..=4096 * MIB).contains(&self.scrub.bytes_per_second) {
+            return bad("scrub.mib_per_second must be from 1 to 4096");
+        }
+        if !(GIB..=65_536 * GIB).contains(&self.scrub.max_bytes) {
+            return bad("scrub.max_pass_gib must be from 1 to 65536");
+        }
         Ok(())
     }
 }
@@ -184,6 +222,13 @@ mod tests {
         assert_eq!(
             (s.max_concurrent_searches, s.queue_wait),
             (4, Duration::from_secs(2))
+        );
+        assert_eq!(s.metrics_listen.to_string(), "127.0.0.1:9640");
+        assert_eq!(s.scrub_pause, Duration::from_secs(600));
+        assert_eq!(
+            (s.scrub.bytes_per_second, s.scrub.max_bytes),
+            (32 * MIB, 64 * GIB),
+            "the scrub's defaults of part 2.2b3"
         );
     }
 
@@ -219,6 +264,17 @@ mod tests {
                 Box::new(|s| s.limits.timeout = Duration::from_secs(121)),
             ),
             ("no cache", Box::new(|s| s.cache.max_bytes = 0)),
+            (
+                "metrics off loopback",
+                Box::new(|s| s.metrics_listen = "0.0.0.0:9640".parse().expect("address")),
+            ),
+            (
+                "metrics without a port",
+                Box::new(|s| s.metrics_listen = "127.0.0.1:0".parse().expect("address")),
+            ),
+            ("no pause", Box::new(|s| s.scrub_pause = Duration::ZERO)),
+            ("unpaced scrub", Box::new(|s| s.scrub.bytes_per_second = 0)),
+            ("empty pass", Box::new(|s| s.scrub.max_bytes = MIB)),
             (
                 "session",
                 Box::new(|s| s.limits.max_session_seconds = 7 * 86_400 + 1),

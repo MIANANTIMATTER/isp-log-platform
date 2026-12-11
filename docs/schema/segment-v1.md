@@ -20,7 +20,14 @@
   .superseded/<run>/...                          uncommitted work moved aside after a crash, never searched
 ```
 
-Partition values are in UTC. Files and directories are private (`0600` and `0700`).
+Partition values are in UTC.
+
+**Modes** (part 2.3b3, ADR 0030 owner decision 6): published segment files are `0640` and partition directories
+`0750`, so `isp-search` reads them through the shared read group `isp-data-read`, which the data root passes on
+(`isp-writer:isp-data-read`, mode 2750, set by Ansible from part 2.10). Manifests are `0600`; `.inprogress`,
+`.superseded` and a root the writer creates itself are `0700`. Others get nothing. The writer's unit sets
+`UMask=0027` so these modes hold, and never `chmod`s a directory, which would clear the inherited set-group-ID bit.
+Segments written before part 2.3b3 keep `0600` and `0700`.
 
 ## 2. Publication protocol (spec 6.4)
 

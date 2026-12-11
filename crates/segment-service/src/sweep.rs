@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use segment_writer::list_manifests;
@@ -36,7 +37,13 @@ fn move_file(from: &Path, to: &Path) -> Result<bool, ServiceError> {
     let parent = to
         .parent()
         .ok_or_else(|| ServiceError::Io(format!("{} has no parent", to.display())))?;
-    fs::create_dir_all(parent).map_err(|e| io("cannot create", parent, &e))?;
+    // `.superseded` is never searched, so it stays private even though the segments moved into it
+    // are group-readable (ADR 0030, decision 6).
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| io("cannot create", parent, &e))?;
     match fs::rename(from, to) {
         Ok(()) => {
             sync_dir(parent)?;

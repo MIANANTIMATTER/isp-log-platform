@@ -30,6 +30,8 @@ raw.syslog --> isp-ingest-worker --> normalized.events --> isp-segment-writer@N 
 useradd --system --no-create-home --shell /sbin/nologin isp-worker
 useradd --system --no-create-home --shell /sbin/nologin isp-writer
 install -d -m 0700 -o isp-writer -g isp-writer /data/parquet
+# With isp-search (part 2.10): the root instead becomes isp-writer:isp-data-read, mode 2750, before the writers'
+# first start, so isp-search reads the published segments (docs/runbooks/search.md, section 2).
 install -m 0755 isp-ingest-worker isp-segment-writer /opt/isp-log-platform/bin/
 
 # platform.yaml needs the worker and writer_service sections (configs/platform.example.yaml).

@@ -17,7 +17,7 @@ use search_core::sessions::pair;
 use search_core::{
     CacheLimits, CacheStats, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Filters, Incomplete,
     PruneError, PruneRequest, Reason, ResultRow, ScrubLimits, SearchAnswer, SearchError,
-    SearchLimits, SearchMetrics, Searcher, SessionResult, prune, prune_in, scrub_pass,
+    SearchLimits, SearchMetrics, Searcher, SegmentRef, SessionResult, prune, prune_in, scrub_pass,
 };
 use segment_writer::{SegmentConfig, SegmentWriter, list_manifests};
 
@@ -817,6 +817,25 @@ fn catalogued_segments_open_and_agree_with_their_footers() {
     );
 }
 
+/// Changes one byte halfway through the part of a segment file before its footer, never in the footer: in files this
+/// small the footer is more than half the file, and a changed footer byte may or may not still decode. The size and
+/// the footer still check out, so only the whole-file SHA-256 sees it.
+fn change_a_data_byte(path: &Path) {
+    let contents = fs::read(path).expect("read");
+    let tail = contents.len() - 8;
+    let footer_len = u32::from_le_bytes(contents[tail..tail + 4].try_into().expect("four bytes"));
+    let data_end = u64::try_from(tail).expect("small") - u64::from(footer_len);
+    let middle = (4 + data_end) / 2;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open");
+    let mut byte = [0u8; 1];
+    std::os::unix::fs::FileExt::read_exact_at(&handle, &mut byte, middle).expect("read");
+    std::os::unix::fs::FileExt::write_all_at(&handle, &[byte[0] ^ 0x5a], middle).expect("write");
+}
+
 /// The value of one series in a scrape parsed by `isp-monitor`'s own parser.
 fn series(parsed: &monitor::parse::Parsed, name: &str, labels: &[(&str, &str)]) -> f64 {
     let mut want: Vec<(String, String)> = labels
@@ -857,7 +876,8 @@ fn the_scrub_confirms_every_segment_resumes_and_reports_what_differs() {
     };
 
     // One pass over everything.
-    let pass = scrub_pass(&mut reader, &root, None, &unlimited).expect("scrub");
+    let (never, ignore) = (&|| false, &|_: &SegmentRef| {});
+    let pass = scrub_pass(&mut reader, &root, None, &unlimited, never, ignore).expect("scrub");
     assert_eq!((pass.checked, pass.confirmed), (6, 6), "{pass:?}");
     assert_eq!(pass.bytes_hashed, total);
     assert!(pass.failures.is_empty() && pass.cycle_completed && pass.resume_after.is_none());
@@ -884,7 +904,15 @@ fn the_scrub_confirms_every_segment_resumes_and_reports_what_differs() {
         let mut resume: Option<String> = None;
         let mut checked = Vec::new();
         loop {
-            let pass = scrub_pass(&mut reader, &root, resume.as_deref(), &limits).expect("scrub");
+            let pass = scrub_pass(
+                &mut reader,
+                &root,
+                resume.as_deref(),
+                &limits,
+                never,
+                ignore,
+            )
+            .expect("scrub");
             checked.push(pass.checked);
             if pass.cycle_completed {
                 assert!(pass.resume_after.is_none());
@@ -907,36 +935,68 @@ fn the_scrub_confirms_every_segment_resumes_and_reports_what_differs() {
             bytes_per_second: total / 2,
             ..unlimited
         },
+        never,
+        ignore,
     )
     .expect("scrub");
     assert_eq!(paced.confirmed, 6);
     assert!(paced.seconds >= 1.9, "{}", paced.seconds);
 
+    // Part 2.3b3: a stop ends the pass at once, even inside a file (asked after its first chunk): that segment is
+    // not counted, and the next pass starts before it. A stop asked before any segment checks none.
+    for resume in [None, Some(segments[0].segment_id.clone())] {
+        let asked = std::cell::Cell::new(0u32);
+        let after_one_chunk = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let stopped = scrub_pass(
+            &mut reader,
+            &root,
+            resume.as_deref(),
+            &unlimited,
+            &after_one_chunk,
+            ignore,
+        )
+        .expect("scrub");
+        assert_eq!((stopped.checked, stopped.confirmed), (0, 0), "{stopped:?}");
+        assert!(stopped.bytes_hashed > 0, "it stopped inside a file");
+        assert!(!stopped.cycle_completed);
+        assert_eq!(
+            stopped.resume_after, resume,
+            "the next pass starts before it"
+        );
+    }
+    let at_once =
+        scrub_pass(&mut reader, &root, None, &unlimited, &|| true, ignore).expect("scrub");
+    assert_eq!((at_once.checked, at_once.bytes_hashed), (0, 0));
+    assert!(!at_once.cycle_completed && at_once.resume_after.is_none());
+
     // A changed byte inside the data (same size, same footer) and a missing file: both reported, by reason, in
     // segment-id order; the others confirmed.
     // The byte is taken halfway through the part before the footer, never from the footer: in files this small the
     // footer is more than half the file, and a changed footer byte may or may not still decode.
-    let changed = db.root().join(&segments[1].relative_path);
-    let contents = fs::read(&changed).expect("read");
-    let tail = contents.len() - 8;
-    let footer_len = u32::from_le_bytes(contents[tail..tail + 4].try_into().expect("four bytes"));
-    let data_end = u64::try_from(tail).expect("small") - u64::from(footer_len);
-    let middle = (4 + data_end) / 2;
-    let handle = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&changed)
-        .expect("open");
-    let mut byte = [0u8; 1];
-    std::os::unix::fs::FileExt::read_exact_at(&handle, &mut byte, middle).expect("read");
-    std::os::unix::fs::FileExt::write_all_at(&handle, &[byte[0] ^ 0x5a], middle).expect("write");
-    drop(handle);
+    change_a_data_byte(&db.root().join(&segments[1].relative_path));
     assert!(
         root.open_segment(&segments[1]).is_ok(),
         "the footer still checks out"
     );
     fs::remove_file(db.root().join(&segments[4].relative_path)).expect("remove");
-    let pass = scrub_pass(&mut reader, &root, None, &unlimited).expect("scrub");
+    // Part 2.3b3: the changed segment is reported as it is found, and only that one: a missing file is not a
+    // changed one.
+    let reported = std::cell::RefCell::new(Vec::new());
+    let pass = scrub_pass(
+        &mut reader,
+        &root,
+        None,
+        &unlimited,
+        never,
+        &|s: &SegmentRef| {
+            reported.borrow_mut().push(s.segment_id.clone());
+        },
+    )
+    .expect("scrub");
+    assert_eq!(*reported.borrow(), vec![segments[1].segment_id.clone()]);
     assert_eq!((pass.checked, pass.confirmed), (6, 4), "{pass:?}");
     let failed: Vec<_> = pass
         .failures
@@ -1344,6 +1404,146 @@ fn cut_short_answers_say_why_and_are_never_complete() {
     assert_eq!(partial.unavailable[0].reason, Reason::Missing);
     assert!(!partial.rows.is_empty() && partial.rows.len() < full.rows.len());
     assert!(partial.rows.iter().all(|r| full.rows.contains(r)));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn a_segment_the_scrub_found_changed_is_not_read_again_until_a_restart() {
+    // Part 2.3b3, ADR 0030 owner decision 5.
+    let (db, events) = search_db("changed");
+    let mut reader = db.reader();
+    let wide = ExactLookup {
+        tolerance_seconds: Some(3_600),
+        ..exact(&events[2], &["tenant-a", "tenant-b"], None)
+    };
+    let search = searcher(&db, SearchLimits::default());
+    let full = search.exact(&mut reader, &wide).expect("search");
+    assert!(full.complete && full.segments_considered == 6);
+
+    // One data byte of the segment that holds the asked event changes. A lookup checks size and footer only: it
+    // never says checksum_differs itself, and notices the change only if it decodes that very page (bad_data).
+    let e = &events[2];
+    let target = prune(
+        &mut reader,
+        &request(&[e.tenant_id.as_str()], T0 * NS, (T0 + 1_000) * NS),
+    )
+    .expect("prune")
+    .segments
+    .into_iter()
+    .find(|s| (s.event_time_min_ns..=s.event_time_max_ns).contains(&nanos(e)))
+    .expect("its segment");
+    let in_target = |r: &ResultRow| {
+        r.tenant_id == target.tenant_id
+            && (target.event_time_min_ns..=target.event_time_max_ns).contains(&r.event_time_ns)
+    };
+    assert!(full.rows.iter().any(in_target), "it holds matches");
+    change_a_data_byte(&db.root().join(&target.relative_path));
+    let before = search.exact(&mut reader, &wide).expect("search");
+    let checksum = |a: &SearchAnswer| {
+        a.unavailable
+            .iter()
+            .any(|u| u.reason == Reason::ChecksumDiffers)
+    };
+    assert!(!checksum(&before), "{:?}", before.unavailable);
+
+    // The scrub finds it and marks it at once. Every answer that needs it is incomplete and lists it as
+    // checksum_differs; the other segments still answer, exactly as before.
+    let unlimited = ScrubLimits {
+        bytes_per_second: 0,
+        ..ScrubLimits::default()
+    };
+    let new = std::cell::RefCell::new(Vec::new());
+    let note = |s: &SegmentRef| new.borrow_mut().push(s.segment_id.clone());
+    let pass = search
+        .scrub(&mut reader, None, &unlimited, &|| false, &note)
+        .expect("scrub");
+    assert_eq!((pass.checked, pass.checksum_failures()), (6, 1));
+    assert!(search.is_changed(&target.segment_id));
+    assert_eq!(
+        *new.borrow(),
+        vec![target.segment_id.clone()],
+        "reported once, when first found"
+    );
+    let answer = search.exact(&mut reader, &wide).expect("search");
+    assert!(!answer.complete);
+    assert_eq!(answer.incomplete, vec![Incomplete::SegmentUnavailable]);
+    assert_eq!(answer.unavailable.len(), 1);
+    assert_eq!(answer.unavailable[0].segment_id, target.segment_id);
+    assert_eq!(answer.unavailable[0].reason, Reason::ChecksumDiffers);
+    let others: Vec<ResultRow> = full
+        .rows
+        .iter()
+        .filter(|r| !in_target(r))
+        .cloned()
+        .collect();
+    assert_eq!(answer.rows, others);
+    // A later pass finds it again; it is marked and reported once.
+    search
+        .scrub(&mut reader, None, &unlimited, &|| false, &note)
+        .expect("scrub");
+    assert_eq!(new.borrow().len(), 1);
+    assert!(!search.mark_changed(&target.segment_id));
+
+    let text = search
+        .metrics()
+        .render(&search.cache().stats(), &CacheLimits::default());
+    let parsed = monitor::parse::parse(&text, &monitor::parse::Limits::default());
+    assert_eq!((parsed.malformed, parsed.refused), (0, 0), "{text}");
+    let incomplete = [&full, &before, &answer]
+        .iter()
+        .filter(|a| !a.complete)
+        .count();
+    #[allow(clippy::cast_precision_loss)]
+    let incomplete = incomplete as f64;
+    for (name, labels, want) in [
+        ("isp_search_segments_changed", &[][..], 1.0),
+        (
+            "isp_search_segments_unavailable_total",
+            &[("reason", "checksum_differs")][..],
+            1.0,
+        ),
+        (
+            "isp_search_answers_total",
+            &[("result", "complete")][..],
+            3.0 - incomplete,
+        ),
+        (
+            "isp_search_answers_total",
+            &[("result", "incomplete")][..],
+            incomplete,
+        ),
+        (
+            "isp_search_incomplete_answers_total",
+            &[("reason", "segment_unavailable")][..],
+            incomplete,
+        ),
+        (
+            "isp_search_incomplete_answers_total",
+            &[("reason", "timeout")][..],
+            0.0,
+        ),
+        ("isp_search_answer_seconds_count", &[][..], 3.0),
+        (
+            "isp_search_answer_seconds_bucket",
+            &[("le", "+Inf")][..],
+            3.0,
+        ),
+        (
+            "isp_search_scrub_failures_total",
+            &[("reason", "checksum_differs")][..],
+            2.0,
+        ),
+        ("isp_search_scrub_passes_total", &[][..], 2.0),
+    ] {
+        assert_eq!(series(&parsed, name, labels), want, "{name} {labels:?}");
+    }
+
+    // Held in memory only: a new process opens it again until its own scrub finds it (the owner's choice).
+    let restarted = searcher(&db, SearchLimits::default());
+    assert!(!restarted.is_changed(&target.segment_id));
+    assert!(!checksum(
+        &restarted.exact(&mut reader, &wide).expect("search")
+    ));
 }
 
 #[test]

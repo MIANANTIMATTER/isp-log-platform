@@ -5,7 +5,9 @@
 //! - [`http`]: the hand-written, bounded HTTP/1.1 (owner, 11 Dec 2026): one request per connection, size and time
 //!   limits, a request id on every call.
 //! - [`api`]: the JSON of `POST /v1/lookup` and of errors.
-//! - [`server`]: the socket, the caller check, the connection cap, the catalog connections and `/health`, `/ready`.
+//! - [`server`]: the socket, the caller check, the connection cap, the catalog connections, `/health`, `/ready` and
+//!   the scrub's thread (part 2.3b3).
+//! - [`monitoring`]: `/metrics`, `/health` and `/ready` on a loopback port for `isp-monitor` (part 2.3b3).
 //!
 //! Search itself is `search-core`. Nothing here writes to the catalog or to a segment.
 
@@ -13,6 +15,7 @@
 
 pub mod api;
 pub mod http;
+pub mod monitoring;
 pub mod server;
 pub mod settings;
 

@@ -1,9 +1,10 @@
 //! Search metrics in the Prometheus text format of Step 1.10a (part 2.2b3, ADR 0012 "Metrics").
 //!
-//! `isp-search` keeps one [`SearchMetrics`], records every search, every segment it reads or finds unavailable and
-//! every scrub pass, and serves [`SearchMetrics::render`] on its loopback `/metrics` (part 2.3b), read by
-//! `isp-monitor`. Every label value comes from a fixed list (paths, fallback reasons, unavailable reasons), never
-//! from a segment, tenant or query, so the series are bounded; each is written even at zero.
+//! `isp-search` keeps one [`SearchMetrics`], records every search, every answer, every segment it reads or finds
+//! unavailable and every scrub pass, and serves [`SearchMetrics::render`] on its loopback `/metrics` (part 2.3b3),
+//! read by `isp-monitor`. Every label value comes from a fixed list (paths, fallback reasons, unavailable reasons,
+//! incomplete reasons, time buckets), never from a segment, tenant or query, so the series are bounded; each is
+//! written even at zero.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -11,15 +12,32 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use crate::lookup::{ReadWith, SegmentLookup};
 use crate::page_index::{CacheLimits, CacheStats, Fallback};
 use crate::scrub::ScrubPass;
+use crate::search::{Incomplete, SearchAnswer};
 use crate::segment_file::Reason;
 
 const REASONS: usize = Reason::NAMES.len();
 const FALLBACKS: usize = Fallback::ALL.len();
+const INCOMPLETE: usize = Incomplete::ALL.len();
+
+/// Upper bounds of the search-time histogram, in seconds; the last bucket is `+Inf`. The 30 s default timeout and
+/// the 120 s hard maximum (ADR 0030) each end a bucket.
+pub const SEARCH_SECONDS_BUCKETS: [f64; 10] =
+    [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 120.0];
+const BUCKETS: usize = SEARCH_SECONDS_BUCKETS.len() + 1;
 
 /// Counters of one `isp-search` process.
 #[derive(Debug, Default)]
 pub struct SearchMetrics {
     searches: AtomicU64,
+    answers_complete: AtomicU64,
+    /// Answers cut short, by each reason they give ([`Incomplete::ALL`] order).
+    incomplete: [AtomicU64; INCOMPLETE],
+    answers_incomplete: AtomicU64,
+    /// Answers by time taken, one bucket each ([`SEARCH_SECONDS_BUCKETS`], then `+Inf`); summed when rendered.
+    answer_seconds: [AtomicU64; BUCKETS],
+    answer_micros: AtomicU64,
+    too_many_segments: AtomicU64,
+    segments_changed: AtomicU64,
     /// Segments read through the checked page index.
     read_page_index: AtomicU64,
     /// Segments read with row-group statistics, by fallback reason ([`Fallback::ALL`] order).
@@ -76,6 +94,39 @@ impl SearchMetrics {
         add(&self.searches, 1);
     }
 
+    /// One answer: complete or not and why, and how long it took.
+    pub fn record_answer(&self, answer: &SearchAnswer) {
+        if answer.complete {
+            add(&self.answers_complete, 1);
+        } else {
+            add(&self.answers_incomplete, 1);
+        }
+        for (reason, count) in Incomplete::ALL.iter().zip(&self.incomplete) {
+            if answer.incomplete.contains(reason) {
+                add(count, 1);
+            }
+        }
+        let bucket = SEARCH_SECONDS_BUCKETS
+            .iter()
+            .position(|bound| answer.seconds <= *bound)
+            .unwrap_or(SEARCH_SECONDS_BUCKETS.len());
+        if let Some(count) = self.answer_seconds.get(bucket) {
+            add(count, 1);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        add(&self.answer_micros, (answer.seconds.max(0.0) * 1e6) as u64);
+    }
+
+    /// A search refused because more segments match than `search.max_segments`.
+    pub fn record_too_many_segments(&self) {
+        add(&self.too_many_segments, 1);
+    }
+
+    /// How many segments the scrub found changed and search no longer reads.
+    pub fn set_segments_changed(&self, count: u64) {
+        self.segments_changed.store(count, Ordering::Relaxed);
+    }
+
     /// One segment's lookup.
     pub fn record_segment(&self, lookup: &SegmentLookup) {
         match lookup.read_with {
@@ -128,6 +179,61 @@ impl SearchMetrics {
             "counter",
             "Searches run.",
             get(&self.searches),
+        );
+        let name = "isp_search_answers_total";
+        header(
+            &mut out,
+            name,
+            "counter",
+            "Answers given, by result; an incomplete answer is never shown as complete.",
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{result=\"complete\"}} {}",
+            get(&self.answers_complete)
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{result=\"incomplete\"}} {}",
+            get(&self.answers_incomplete)
+        );
+        let name = "isp_search_incomplete_answers_total";
+        header(
+            &mut out,
+            name,
+            "counter",
+            "Answers cut short, by each reason they give: the limits timeout, row_cap and read_limit, and \
+             segment_unavailable.",
+        );
+        for (reason, count) in Incomplete::ALL.iter().zip(&self.incomplete) {
+            let _ = writeln!(out, "{name}{{reason=\"{}\"}} {}", reason.name(), get(count));
+        }
+        let name = "isp_search_answer_seconds";
+        header(&mut out, name, "histogram", "Time each answer took.");
+        let mut cumulative = 0;
+        for (bound, count) in SEARCH_SECONDS_BUCKETS.iter().zip(&self.answer_seconds) {
+            cumulative += get(count);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+        }
+        cumulative += self.answer_seconds.last().map_or(0, get);
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cumulative}");
+        #[allow(clippy::cast_precision_loss)]
+        let sum = get(&self.answer_micros) as f64 / 1e6;
+        let _ = writeln!(out, "{name}_sum {sum}\n{name}_count {cumulative}");
+        single(
+            &mut out,
+            "isp_search_too_many_segments_total",
+            "counter",
+            "Searches refused because more segments match than search.max_segments.",
+            get(&self.too_many_segments),
+        );
+        single(
+            &mut out,
+            "isp_search_segments_changed",
+            "gauge",
+            "Segments the scrub found changed (whole-file SHA-256 differs from the catalog); search no longer reads \
+             them until isp-search restarts. Above 0 needs an operator.",
+            get(&self.segments_changed),
         );
 
         let name = "isp_search_segment_reads_total";

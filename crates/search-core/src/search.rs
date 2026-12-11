@@ -7,7 +7,8 @@
 //! 2. **Catalog pruning** (part 2.1a) lists the tenants' `nat_translation` segments that can hold the window, and
 //!    the `nat_session` and `nat_port_block` segments of the wider session window (part 2.3b), from one snapshot.
 //! 3. **Each segment** is opened and checked (part 2.1b), its page index taken from the cache (part 2.2b2a), and
-//!    its matching rows found (part 2.2b2b).
+//!    its matching rows found (part 2.2b2b). A segment the scrub found changed is not opened at all: it is
+//!    unavailable with `checksum_differs` until `isp-search` restarts (part 2.3b3, ADR 0030 owner decision 5).
 //! 4. **The output columns of those rows only** are read, page by page through the checked page locations (whole
 //!    column chunks on a fallback), and each row is checked again against the lookup. A row the monitor-mode
 //!    admission check flagged (`VALIDATION_FLAG_ADMISSION_WOULD_QUARANTINE`) is not returned, only counted.
@@ -27,11 +28,12 @@
 //! search holds. Each row carries its event id, `<ingest_stream>@<ingest_position>` (ADR 0008), as its stable row
 //! id (owner, 11 Dec 2026).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::sync::{PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow_array::{
     Array, FixedSizeBinaryArray, Int32Array, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -52,6 +54,7 @@ use crate::lookup::{
 use crate::metrics::SearchMetrics;
 use crate::page_index::{CacheLimits, OUTPUT_COLUMNS, PageIndexCache, PageIndexState};
 use crate::prune::{PruneError, PruneRequest, Pruned, SegmentRef, prune_in};
+use crate::scrub::{ScrubLimits, ScrubPass, scrub_pass};
 use crate::segment_file::{DataRoot, Reason, SegmentFile, Unavailable, unavailable};
 use crate::sessions::{SessionInterval, pair};
 
@@ -260,6 +263,14 @@ pub enum Incomplete {
 }
 
 impl Incomplete {
+    /// Every reason, in metrics order.
+    pub const ALL: [Self; 4] = [
+        Self::Timeout,
+        Self::RowCap,
+        Self::ReadLimit,
+        Self::SegmentUnavailable,
+    ];
+
     /// Its name in answers and metrics.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -445,13 +456,16 @@ pub struct Window {
     pub max_rows: u32,
 }
 
-/// The search side of `isp-search`: the data root, the page-index cache, the metrics and the limits. Shared by
-/// every request.
+/// The search side of `isp-search`: the data root, the page-index cache, the metrics, the limits and the segments
+/// the scrub found changed. Shared by every request.
 pub struct Searcher {
     root: DataRoot,
     cache: PageIndexCache,
     metrics: SearchMetrics,
     limits: SearchLimits,
+    /// Segment ids whose whole file no longer matches the catalog's SHA-256, found by the scrub. Never read again
+    /// by this process (ADR 0030, owner decision 5); held in memory only, as `isp-search` cannot write the catalog.
+    changed: RwLock<HashSet<String>>,
 }
 
 impl Searcher {
@@ -470,7 +484,60 @@ impl Searcher {
             cache: PageIndexCache::new(cache),
             metrics: SearchMetrics::default(),
             limits,
+            changed: RwLock::new(HashSet::new()),
         })
+    }
+
+    /// Stops reading a segment whose contents the scrub found changed. Returns whether it is new.
+    pub fn mark_changed(&self, segment_id: &str) -> bool {
+        let mut changed = self.changed.write().unwrap_or_else(PoisonError::into_inner);
+        let new = changed.insert(segment_id.to_owned());
+        self.metrics.set_segments_changed(changed.len() as u64);
+        new
+    }
+
+    /// Whether the scrub found this segment changed.
+    #[must_use]
+    pub fn is_changed(&self, segment_id: &str) -> bool {
+        self.changed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(segment_id)
+    }
+
+    /// Runs one scrub pass over the data root (part 2.2b3) as `client`, marks every segment it finds changed at
+    /// once, calls `newly_changed` for each one not marked before (so the service can log it then), and records the
+    /// pass in the metrics.
+    ///
+    /// # Errors
+    /// The catalog query failed.
+    pub fn scrub(
+        &self,
+        client: &mut Client,
+        resume_after: Option<&str>,
+        limits: &ScrubLimits,
+        stop: &dyn Fn() -> bool,
+        newly_changed: &dyn Fn(&SegmentRef),
+    ) -> Result<ScrubPass, postgres::Error> {
+        let pass = scrub_pass(client, &self.root, resume_after, limits, stop, &|segment| {
+            if self.mark_changed(&segment.segment_id) {
+                newly_changed(segment);
+            }
+        })?;
+        let ended = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        self.metrics.record_scrub(&pass, ended);
+        Ok(pass)
+    }
+
+    /// Refuses a segment the scrub found changed, before anything is opened.
+    fn refuse_changed(&self, segment: &SegmentRef) -> Result<(), Unavailable> {
+        if self.is_changed(&segment.segment_id) {
+            Err(unavailable(segment, Reason::ChecksumDiffers))
+        } else {
+            Ok(())
+        }
     }
 
     /// The metrics.
@@ -562,14 +629,20 @@ impl Searcher {
             window.to_ns.saturating_add(reach),
         );
         let with_blocks = request.protocol == TCP || request.protocol == UDP;
-        let (pruned, session_segments, block_segments) = self.prune_all(
-            client,
-            &request.tenants,
-            &window,
-            ip,
-            (session_from, session_to),
-            with_blocks,
-        )?;
+        let (pruned, session_segments, block_segments) = self
+            .prune_all(
+                client,
+                &request.tenants,
+                &window,
+                ip,
+                (session_from, session_to),
+                with_blocks,
+            )
+            .inspect_err(|e| {
+                if matches!(e, SearchError::Prune(PruneError::TooManySegments { .. })) {
+                    self.metrics.record_too_many_segments();
+                }
+            })?;
         self.metrics.record_search();
         let lookup = Lookup {
             public_ip: ip,
@@ -671,6 +744,7 @@ impl Searcher {
             .rows
             .sort_by(|a, b| (a.event_time_ns, &a.row_id).cmp(&(b.event_time_ns, &b.row_id)));
         answer.seconds = started.elapsed().as_secs_f64();
+        self.metrics.record_answer(&answer);
         Ok(answer)
     }
 
@@ -836,6 +910,7 @@ impl Searcher {
         lookup: &Lookup,
         filters: &Filters,
     ) -> Result<SegmentFound<ResultRow>, Unavailable> {
+        self.refuse_changed(segment)?;
         let file = self.root.open_segment(segment)?;
         let state = self.cache.get(&file)?;
         let found = lookup_segment(&file, &state, lookup)?;
@@ -857,6 +932,7 @@ impl Searcher {
         lookup: &Lookup,
         keep: impl Fn(&CanonicalEvent) -> bool,
     ) -> Result<SegmentFound<CanonicalEvent>, Unavailable> {
+        self.refuse_changed(segment)?;
         let file = self.root.open_segment(segment)?;
         let state = self.cache.get(&file)?;
         let found = lookup_segment(&file, &state, lookup)?;

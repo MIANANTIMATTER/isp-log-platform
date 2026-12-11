@@ -225,7 +225,12 @@ The spec's 2.2b items, mapped to this decision:
   `isp-monitor`, and runs scrub passes on a timer (part 2.3b, with its systemd unit). The alert rules for
   checksum failures come with that scrape.
 - **Open for part 2.3b:** what search does with a segment the scrub found changed. Today it still opens it if its
-  size and footer check out.
+  size and footer check out. **Settled (owner, 11 Dec 2026; built in part 2.3b3):** it is treated as unavailable
+  until an operator acts (ADR 0030, owner decision 5). The scrub marks it as it finds it; search never opens it
+  again in that process, and every answer that needs it lists it with `checksum_differs`. The gauge
+  `isp_search_segments_changed` drives `isp-monitor`'s critical `SegmentsChanged` alert. A page-index region that
+  fails its checksum at load is still read with row-group statistics (step 5); the scrub then finds the same file
+  changed, since the region is part of it.
 - **Tests:** the metrics count exactly what the lookups did (177 checked page-index reads, one read of the same
   file as a segment from before 2.2b, an unavailable segment), and `isp-monitor`'s own parser reads every series
   once, with no malformed line. With PostgreSQL, the scrub confirms all six segments of two tenants, resumes

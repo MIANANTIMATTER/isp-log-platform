@@ -11,6 +11,11 @@
 //!    `Retry-After`, never an empty answer. A request is checked before it waits.
 //! 5. **`/health`** answers while the process serves. **`/ready`** answers 200 only while the catalog's searchable
 //!    view can be read and the data root is a directory, checked every [`READY_EVERY`].
+//! 6. **Monitoring** (part 2.3b3): `/metrics`, `/health` and `/ready` are also served on `search.metrics_listen`, a
+//!    loopback TCP port, for `isp-monitor` ([`crate::monitoring`]).
+//! 7. **The scrub** (part 2.3b3): one thread runs scrub passes with its own catalog connection, pausing
+//!    `search.scrub.pause_seconds` between them, resuming each where the last stopped. A segment it finds changed is
+//!    not read again by this process (ADR 0030, owner decision 5), and one line of JSON says so at once.
 //!
 //! One line of JSON per request goes to stderr: request id, caller uid, path, status, rows and time. The lookup's
 //! values are never logged; `isp-api` audits them (ADR 0031).
@@ -26,12 +31,15 @@ use std::time::{Duration, Instant};
 
 use catalog::CatalogConfig;
 use postgres::Client;
-use search_core::{DEFAULT_MAX_FOOTER_BYTES, DataRoot, PruneError, SearchError, Searcher};
+use search_core::{
+    DEFAULT_MAX_FOOTER_BYTES, DataRoot, PruneError, SearchError, Searcher, SegmentRef,
+};
 use serde_json::json;
 
 use crate::ServiceError;
 use crate::api::{answer_json, error_json, parse_lookup};
 use crate::http::{self, HttpError, Request};
+use crate::monitoring::{self, Busy, Counters};
 use crate::settings::SearchSettings;
 
 /// How often readiness is checked.
@@ -45,6 +53,7 @@ const DRAIN_BYTES: usize = 128 * 1024;
 
 /// One catalog connection per search slot, made when first needed and made again after it failed.
 struct Slots {
+    count: usize,
     free: Mutex<Vec<Option<Client>>>,
     returned: Condvar,
 }
@@ -52,9 +61,20 @@ struct Slots {
 impl Slots {
     fn new(count: usize) -> Self {
         Self {
+            count,
             free: Mutex::new((0..count).map(|_| None).collect()),
             returned: Condvar::new(),
         }
+    }
+
+    /// Slots taken by searches now.
+    fn in_use(&self) -> usize {
+        let free = self
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        self.count.saturating_sub(free)
     }
 
     /// A free slot, waiting at most `wait`.
@@ -122,6 +142,7 @@ pub struct Server {
     ready: Mutex<Result<(), String>>,
     active: AtomicUsize,
     next_id: AtomicU64,
+    counters: Counters,
 }
 
 /// One answer.
@@ -175,6 +196,7 @@ impl Server {
             ready: Mutex::new(Err("starting".to_owned())),
             active: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
+            counters: Counters::default(),
         })
     }
 
@@ -182,6 +204,30 @@ impl Server {
     #[must_use]
     pub const fn searcher(&self) -> &Searcher {
         &self.searcher
+    }
+
+    /// The settings.
+    #[must_use]
+    pub const fn settings(&self) -> &SearchSettings {
+        &self.settings
+    }
+
+    /// Answers by status and `busy` answers by limit.
+    #[must_use]
+    pub const fn counters(&self) -> &Counters {
+        &self.counters
+    }
+
+    /// Search slots taken now.
+    #[must_use]
+    pub fn slots_in_use(&self) -> usize {
+        self.slots.in_use()
+    }
+
+    /// Connections open now.
+    #[must_use]
+    pub fn connections_open(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
     }
 
     fn generated_id(&self) -> String {
@@ -220,7 +266,11 @@ impl Server {
         *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = result;
     }
 
-    fn readiness(&self) -> Result<(), String> {
+    /// The last readiness check: `Ok` or why not.
+    ///
+    /// # Errors
+    /// Why `isp-search` is not ready.
+    pub fn readiness(&self) -> Result<(), String> {
         self.ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -246,6 +296,7 @@ impl Server {
             return invalid(&e.to_string());
         }
         let Some(mut slot) = self.slots.take(self.settings.queue_wait) else {
+            self.counters.busy(Busy::QueueWait);
             return Reply::error(
                 503,
                 request_id,
@@ -353,6 +404,7 @@ impl Server {
         }
         let _ = stream.write_all(&bytes);
         let _ = stream.shutdown(std::net::Shutdown::Write);
+        self.counters.answered(reply.status);
         eprintln!(
             "{}",
             json!({
@@ -472,11 +524,14 @@ pub fn serve(listener: &UnixListener, server: &Arc<Server>, stop: &AtomicBool) {
                 "forbidden",
                 "this caller may not use isp-search",
             );
+            server.counters.answered(403);
             eprintln!("{}", json!({"request_id": id, "uid": uid, "status": 403}));
             continue;
         };
         if server.active.fetch_add(1, Ordering::AcqRel) >= server.settings.max_connections {
             server.active.fetch_sub(1, Ordering::AcqRel);
+            server.counters.busy(Busy::Connections);
+            server.counters.answered(503);
             refuse(
                 &mut stream,
                 &id,
@@ -499,42 +554,147 @@ pub fn serve(listener: &UnixListener, server: &Arc<Server>, stop: &AtomicBool) {
     }
 }
 
-/// Runs `isp-search` until `stop` is set: binds the socket, checks readiness in the background, serves, and removes
-/// the socket on the way out.
+/// Sleeps `length`, or less once `stop` is set.
+fn pause(length: Duration, stop: &AtomicBool) {
+    let until = Instant::now() + length;
+    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs scrub passes until `stop` is set, with their own catalog connection (part 2.3b3). Each pass resumes where
+/// the last one stopped; a catalog failure is logged and the next pass starts after the pause.
+fn scrub_loop(server: &Server, stop: &AtomicBool) {
+    let stopped = || stop.load(Ordering::Relaxed);
+    let newly_changed = |segment: &SegmentRef| {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "segment_changed",
+                "segment_id": segment.segment_id,
+                "relative_path": segment.relative_path,
+                "reason": "checksum_differs",
+                "action": "not read again by this process; see docs/runbooks/search.md",
+            })
+        );
+    };
+    let mut client: Option<Client> = None;
+    let mut resume: Option<String> = None;
+    while !stopped() {
+        if client.as_ref().is_none_or(Client::is_closed) {
+            match server.settings.catalog.connect() {
+                Ok(connected) => client = Some(connected),
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        json!({"event": "scrub_catalog", "error": e.to_string()})
+                    );
+                    pause(server.settings.scrub_pause, stop);
+                    continue;
+                }
+            }
+        }
+        let Some(connected) = client.as_mut() else {
+            continue;
+        };
+        match server.searcher.scrub(
+            connected,
+            resume.as_deref(),
+            &server.settings.scrub,
+            &stopped,
+            &newly_changed,
+        ) {
+            Ok(pass) => {
+                for failure in &pass.failures {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "scrub_failure",
+                            "segment_id": failure.segment_id,
+                            "relative_path": failure.relative_path,
+                            "reason": failure.reason.name(),
+                            "detail": failure.reason.to_string(),
+                        })
+                    );
+                }
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "scrub_pass",
+                        "checked": pass.checked,
+                        "confirmed": pass.confirmed,
+                        "failures": pass.failures.len() as u64 + pass.failures_not_listed,
+                        "bytes_hashed": pass.bytes_hashed,
+                        "cycle_completed": pass.cycle_completed,
+                        "seconds": pass.seconds,
+                    })
+                );
+                resume = pass.resume_after;
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"event": "scrub_catalog", "error": e.to_string()})
+                );
+                client = None;
+            }
+        }
+        pause(server.settings.scrub_pause, stop);
+    }
+}
+
+/// Runs `isp-search` until `stop` is set: binds the socket and the loopback monitoring port, checks readiness and
+/// runs the scrub in the background, serves, and removes the socket on the way out.
 ///
 /// # Errors
-/// The data root, the limits or the socket.
+/// The data root, the limits, the socket or the monitoring port.
 pub fn run(settings: SearchSettings, stop: &Arc<AtomicBool>) -> Result<(), ServiceError> {
     let socket_path = settings.socket_path.clone();
     let server = Arc::new(Server::new(settings)?);
+    let metrics = monitoring::bind(server.settings.metrics_listen)?;
     let listener = bind(&socket_path)?;
-    let probe_server = Arc::clone(&server);
-    let probe_stop = Arc::clone(stop);
-    let prober = std::thread::Builder::new()
-        .name("isp-search-ready".to_owned())
-        .spawn(move || {
+    let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(work)
+            .map_err(|e| ServiceError::Io(format!("cannot start {name}: {e}")))
+    };
+    let (probe_server, probe_stop) = (Arc::clone(&server), Arc::clone(stop));
+    let prober = spawn(
+        "isp-search-ready",
+        Box::new(move || {
             let mut probe = None;
             while !probe_stop.load(Ordering::Relaxed) {
                 probe_server.check_ready(&mut probe);
-                let until = Instant::now() + READY_EVERY;
-                while Instant::now() < until && !probe_stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                pause(READY_EVERY, &probe_stop);
             }
-        })
-        .map_err(|e| ServiceError::Io(format!("cannot start the readiness check: {e}")))?;
+        }),
+    )?;
+    let (metrics_server, metrics_stop) = (Arc::clone(&server), Arc::clone(stop));
+    let monitor = spawn(
+        "isp-search-metrics",
+        Box::new(move || monitoring::serve(&metrics, &metrics_server, &metrics_stop)),
+    )?;
+    let (scrub_server, scrub_stop) = (Arc::clone(&server), Arc::clone(stop));
+    let scrubber = spawn(
+        "isp-search-scrub",
+        Box::new(move || scrub_loop(&scrub_server, &scrub_stop)),
+    )?;
     eprintln!(
         "{}",
         json!({
             "event": "started",
             "socket": socket_path.display().to_string(),
+            "metrics": server.settings.metrics_listen.to_string(),
             "max_concurrent_searches": server.settings.max_concurrent_searches,
             "max_connections": server.settings.max_connections,
         })
     );
     serve(&listener, &server, stop);
     let _ = fs::remove_file(&socket_path);
-    let _ = prober.join();
+    for thread in [prober, monitor, scrubber] {
+        let _ = thread.join();
+    }
     eprintln!("{}", json!({"event": "stopped"}));
     Ok(())
 }

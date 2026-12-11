@@ -56,12 +56,18 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-# Step 1.12a1: only the system calls of an ordinary service, never privileged ones; new files are private to
-# the service account; other users' processes are invisible.
+# Step 1.12a1: only the system calls of an ordinary service, never privileged ones; other users' processes are
+# invisible.
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
 SystemCallErrorNumber=EPERM
-UMask=0077
+# Phase 2.3b3 (ADR 0030, owner decision 6): the writer creates segment files 0640 and partition directories
+# 0750 so isp-search can read them through the shared read group; this umask lets those modes through and
+# still gives other users nothing. Manifests, .inprogress and .superseded are created private (0600, 0700).
+# The group comes from /data/parquet itself: Ansible makes it isp-writer:isp-data-read, mode 2750, before the
+# first start, and only isp-search is in isp-data-read. RestrictSUIDSGID= only refuses a set-group-ID bit
+# asked for in a system call; the bit new directories inherit from /data/parquet is the kernel's.
+UMask=0027
 ProtectProc=invisible
 IPAddressDeny=any
 IPAddressAllow=localhost

@@ -17,7 +17,9 @@ use std::fmt;
 pub use manifest::{
     Manifest, PageIndexRegion, list_manifests, page_index_region, read_events, verify_segment,
 };
-pub use writer::{PublishSink, SegmentConfig, SegmentWriter, WriteSummary};
+pub use writer::{
+    PARTITION_DIR_MODE, PublishSink, SEGMENT_FILE_MODE, SegmentConfig, SegmentWriter, WriteSummary,
+};
 
 /// A segment-writing failure.
 #[derive(Debug, Clone, PartialEq, Eq)]

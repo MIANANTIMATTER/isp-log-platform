@@ -102,6 +102,56 @@
     - **The answer adds** the port blocks (with their first and last port), the port-block records read, and each
       session's query ids. The row cap counts rows, sessions and port blocks together, and caps session records and
       block records each.
+  - **2.3b3:** monitoring, the scrub on a timer, changed segments unavailable (owner decision 5), the systemd unit,
+    and the segments' read access (owner decision 6).
+    - **`/metrics`, `/health` and `/ready`** on `search.metrics_listen` (loopback; default `127.0.0.1:9640`) for
+      `isp-monitor`, from `isp-search`'s own small server (`monitoring.rs`), so it does not link the Kafka client.
+      Item 6's "a metric when hit":
+      - answers on the socket by HTTP status (`isp_search_requests_total{status}`, refusals included);
+      - `busy` answers by limit (`isp_search_busy_total{reason="queue_wait"|"connections"}`);
+      - searches refused for `max_segments` (`isp_search_too_many_segments_total`);
+      - incomplete answers by reason (`isp_search_incomplete_answers_total{reason}`: `timeout`, `row_cap`,
+        `read_limit`, `segment_unavailable`), answers by result and a time histogram (`isp_search_answer_seconds`);
+      - slots and connections in use with their limits, readiness, the version, and everything of part 2.2b3.
+
+      Every label value comes from a fixed list.
+    - **The scrub on a timer:** one thread with its own catalog connection as `search.user`. Passes of at most
+      `search.scrub.max_pass_gib` at `mib_per_second`, `pause_seconds` apart, each resuming where the last one
+      stopped; the position is held in memory, so a restart begins a new cycle. A stop is seen within one hashed
+      1 MiB chunk, so stopping never waits for a whole file. One JSON line per pass and one per failure.
+    - **Changed segments (owner decision 5):** a segment whose whole-file SHA-256 differs is marked as the scrub
+      finds it, before the pass ends, and logged once (`"event": "segment_changed"`). From then on it is never
+      opened: every answer that needs it is incomplete (`segment_unavailable`) and lists it with
+      `checksum_differs`, while the other segments still answer. `isp_search_segments_changed` counts them;
+      `isp-monitor`'s new built-in check `segments_changed` raises the critical alert `SegmentsChanged` while it is
+      above 0. A lookup alone never says `checksum_differs`: it checks the size and the footer, and notices a change
+      only if it decodes the changed page (`bad_data`).
+    - **`isp-monitor`** polls `isp-search` at `search.metrics_listen`. The shipped rules add `search_down`
+      (`service_not_ready`, warning after 120 s, inhibits nothing) and `segments_changed` (critical).
+    - **The unit** `deploy/systemd/isp-search.service` (item 6):
+      - `CPUWeight=20`, `IOWeight=20`, `Nice=10`, and `OOMScoreAdjust=500`, so the kernel ends search before
+        ingestion;
+      - placeholder `CPUQuota=200%` and `MemoryMax=2G`, with `MemoryHigh` at 85%, until D-18 and part 2.10d;
+      - `ReadOnlyPaths=/data/parquet` under `ProtectSystem=strict`;
+      - the socket's group `isp-search-clients` as `Group=`, in `RuntimeDirectory=isp-search` (0750);
+      - the shared read group through `SupplementaryGroups=isp-data-read`;
+      - the hardening of the pipeline's units (exposure 1.3 locally; the forward suite checks it in Rocky 9).
+
+      Its RPM, accounts, groups, secret and Ansible tasks come with part 2.10.
+    - **Segment access (owner decision 6):** the writer creates segment files 0640 and partition directories 0750,
+      and its unit's `UMask` is now 0027 so those modes hold. Manifests (0600), `.inprogress`, `.superseded` and a
+      root the writer creates itself (0700) stay private. Directories are never `chmod`ed, which would clear the
+      inherited set-group-ID bit.
+    - **Tests:**
+      - the writer's CLI test checks each mode;
+      - with PostgreSQL, a byte changed inside one segment's data is found by the scrub, marked and reported once
+        across passes; later answers list it with `checksum_differs` and the other segments answer exactly as
+        before; it is counted in the metrics, which `isp-monitor`'s parser reads; a new process reads it again; a
+        stop inside a file leaves that segment for the next pass;
+      - over the socket and the monitoring port, the same through the real service and its timer;
+      - `isp-monitor`'s check on fake data;
+      - the pipeline suite runs `isp-search` in every scenario. In the clean run, two scrub cycles confirm every
+        segment the writers published, with no failure, and the monitor sees it up and ready.
 
 ## Owner decisions (11 Dec 2026)
 
@@ -119,6 +169,14 @@
    it; every answer that would need it is incomplete with reason `checksum_differs` and lists the segment; a
    metric drives an `isp-monitor` alert. `isp-search` is read-only and cannot quarantine it in the catalog, so this
    is held in memory: after a restart the next scrub pass finds it again (part 2.3b3).
+6. **`isp-search` reads the segments through a shared read group** (part 2.3b3).
+   - **The writer** creates published segment files 0640 and partition directories 0750. Manifests and in-progress
+     files stay private.
+   - **Ansible** makes `/data/parquet` `isp-writer:isp-data-read`, mode 2750, so new entries inherit the group.
+     Only `isp-search` is in `isp-data-read` (`SupplementaryGroups=`), and its unit also mounts the path
+     read-only. Others still get nothing.
+   - **Not chosen:** running search as the writer's account (it could read the writer's password file and signal
+     its processes), and `CAP_DAC_READ_SEARCH` (it reads any file on the host).
 
 ## Context
 

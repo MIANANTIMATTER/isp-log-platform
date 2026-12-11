@@ -94,7 +94,8 @@
               "nat_pool_mismatch",
               "unknown_sender",
               "offsets_unstable",
-              "vendor_unparsed"
+              "vendor_unparsed",
+              "segments_changed"
             ]
           },
           "where": {

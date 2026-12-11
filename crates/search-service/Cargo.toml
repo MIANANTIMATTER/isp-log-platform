@@ -28,5 +28,6 @@ signal-hook.workspace = true
 
 [dev-dependencies]
 common.workspace = true
+monitor.workspace = true
 pbjson-types.workspace = true
 segment-writer.workspace = true
