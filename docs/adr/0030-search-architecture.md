@@ -152,6 +152,38 @@
       - `isp-monitor`'s check on fake data;
       - the pipeline suite runs `isp-search` in every scenario. In the clean run, two scrub cycles confirm every
         segment the writers published, with no failure, and the monitor sees it up and ready.
+  - **2.3c1:** the oracle tests (`crates/search-core/tests/oracle.rs`, in `make test-integration`). Each exact lookup
+    is compared, field by field, with the answer computed from a brute-force scan of the same stored data.
+    - **The scan** reads every Parquet file under the data root whole, with Arrow's plain reader: no catalog pruning,
+      no page index, no row selection. It decides from the catalog table itself whether search may use a file.
+    - **The expected answer** is computed in the test from this ADR and ADRs 0016 and 0033, with its own pairing and
+      filters, sharing no code with search's read path. It covers rows, sessions with their bounds, port blocks,
+      excluded (flagged) rows, the window and the session read window.
+    - **The generated dataset** (seeded; `ISP_ORACLE_SEED` replays another seed) has about 24,000 rows. It has two
+      tenants with two writers each, plus the self-test tenant, written with 300-row row groups and 128-row pages.
+      It holds:
+      - translations, sessions and port blocks on IPv4 and IPv6, with ICMP;
+      - late arrivals, repeated identical lines and flagged rows;
+      - sessions written at close or as they happen, lost halves, exact duplicates, untimed records, and keys used
+        again after their session ended;
+      - an uncatalogued writer, a superseded one, and one quarantined segment per event type.
+    - **The checks (default seed, 1,209 lookups, every answer equal to the scan):**
+      - every sampled event is found by its own lookup, IPv4-mapped addresses included, unless search must leave it
+        out (flagged, or in a file search may not use);
+      - an event exactly on the window's bound is found, and one nanosecond outside it is not;
+      - repeated identical lines come back as separate events;
+      - random lookups with any protocol, ports, times, tolerances and filters;
+      - sessions and port blocks are found at an instant inside them, with both ends, under the one-hour and
+        24-hour maximums;
+      - a lookup naming `_selftest` is refused.
+      - The test also asserts that it met each case: rows left out from quarantined, uncatalogued, superseded and
+        self-test files; flagged and late rows; unknown starts, open ends, merged duplicates, untimed records and
+        empty answers.
+    - **The golden fixtures** (MikroTik and BNG) are each found by their own lookup at tolerances 0 and 60, and every
+      answer equals the scan.
+    - **Found by the test, in the test's own generator, not in search:** two later sessions could reuse one key and
+      overlap, which a real NAT cannot do and no pairing can tell apart. Each key is now used again only after its
+      latest session ended.
 
 ## Owner decisions (11 Dec 2026)
 

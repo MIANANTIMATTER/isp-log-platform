@@ -1,6 +1,6 @@
-# Handoff: Phase 2, part 2.3b3 (search metrics, the scrub timer, the systemd unit, segment read access); next 2.3c after the owner's "go"
+# Handoff: Phase 2, part 2.3c1 (the oracle tests in Rust); next 2.3c2 after the owner's "go"
 
-## Exact state (11 Dec 2026)
+## Exact state (12 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -143,7 +143,8 @@
     - **No vendor writes port blocks yet:** the tests construct them, as ADR 0016 says. A real block format needs a
       parser and real samples first.
     - **Filters narrow the answer, not the reads;** a record that does not log a filtered field does not match it.
-  - **2.3b3 (this part):** details in ADR 0030, "Built so far", and `docs/runbooks/search.md`.
+  - **2.3b3 (`49aeb43`, CI run 48859428490: every job green, gate and not-gate; owner's go 12 Dec 2026):** details
+    in ADR 0030, "Built so far", and `docs/runbooks/search.md`.
     - **Metrics:** `/metrics`, `/health` and `/ready` on `search.metrics_listen` (`127.0.0.1:9640`).
       `docs/runbooks/metrics.md` section 4 lists every series.
     - **The scrub on a timer:** paced, resumable passes (`search.scrub`); a pass stops within one hashed chunk at
@@ -170,6 +171,24 @@
     - `isp-monitor`'s `isp-search` target and the `search` section are deployed together with `isp-search`;
     - `status.sh` and the SELinux policy cover `isp-search`;
     - the deploy test keeps the `search` section again.
+- **2.3c (owner's go, 12 Dec 2026), in two sub-parts:** the oracle tests. 2.3c1 is the Rust oracle; 2.3c2 runs the
+  oracle over `isp-search`'s socket in the pipeline suite and the counts-only real-sample check in memory-only
+  containers.
+  - **2.3c1 (this part):** `crates/search-core/tests/oracle.rs`, run by `make test-integration`. Details in ADR 0030,
+    "Built so far".
+    - **What it proves:** each exact lookup equals a brute-force scan of the same files, read whole without the
+      catalog's pruning or the page index. The expected answer is computed by the test's own code from the ADRs.
+    - **Datasets:** a seeded generated one (about 24,000 rows; `ISP_ORACLE_SEED` replays another seed) and the
+      golden fixtures.
+    - **Default seed:** 1,209 lookups, every answer equal. Every case the test is meant to meet was met: rows left
+      out from quarantined, uncatalogued, superseded and self-test files, flagged and late rows, unknown starts,
+      open ends, merged duplicates and untimed records.
+    - **Seed 7:** also every answer equal.
+    - **No search bug found.** One fault was in the test's generator: two reuses of one session key could overlap.
+      It is fixed there.
+    - **Cost:** about 4 minutes and 650 MB in a debug build, so the catalog integration job in CI takes longer.
+    - **`support/mod.rs`:** `TestDb` moved out of `tests/postgres.rs` so both test files share it, with one
+      addition: `write_with` takes the writer's settings.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
