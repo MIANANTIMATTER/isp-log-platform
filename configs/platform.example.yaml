@@ -106,6 +106,19 @@ search:                            # ADR 0030: isp-search, read-only, answers is
     mib_per_second: 32             # hashing rate; placeholder until the pilot's disks are measured (2.10d)
     max_pass_gib: 64               # per pass; the next pass resumes where this one stopped
 
+api:                               # ADR 0002, ADR 0031: isp-api, the only service the browser reaches (through nginx)
+  listen: 127.0.0.1:9660           # the API, for nginx only (part 2.10a); loopback only
+  metrics_listen: 127.0.0.1:9650   # /metrics, /health and /ready for isp-monitor; loopback only, never proxied
+  max_connections: 64              # open at once on listen; one more is answered 503 "busy" and closed
+  max_request_bytes: 65536         # request body; a larger one is answered 413
+  max_header_bytes: 16384          # request line and headers; Go's server answers more with a plain-text 431
+  read_header_timeout_ms: 5000     # at most read_timeout_seconds
+  read_timeout_seconds: 30         # the whole request
+  write_timeout_seconds: 60        # the whole answer
+  idle_timeout_seconds: 60         # an idle keep-alive connection
+  shutdown_seconds: 20             # at SIGTERM, in-flight requests may finish for this long, then are closed
+  log_level: info                  # debug | info | warn | error; no level logs paths, queries, headers or bodies
+
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md
   # monitor: a record that fails a content check is kept, flagged, and never used for a CGNAT
   #          answer. Use this until the NAT pools and sender IPs are confirmed (D-30).

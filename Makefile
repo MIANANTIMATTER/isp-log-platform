@@ -59,7 +59,7 @@ rust_members = cargo metadata --no-deps --format-version 1 --offline 2>/dev/null
 proto_files  = find proto -type f -name '*.proto' -print -quit 2>/dev/null | grep -q .
 need_venv    = test -x $(VENV)/bin/python || { echo "error: $(VENV) missing - run 'make venv' first" >&2; exit 1; }
 
-.PHONY: help venv check check-vendor test-ui ui-seed ui-stack ui-stack-down bench-data bench-lookup bench-rewrite test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
+.PHONY: help venv check go-check govulncheck check-vendor test-ui ui-seed ui-stack ui-stack-down bench-data bench-lookup bench-rewrite test-scripts fmt fmt-check lint clippy buf-lint buf-breaking deny test bench build-static fuzz-smoke validate-configs check-fixtures dev-env dev-up dev-down test-integration test-e2e test-pipeline test-pipeline-crash rpm test-rpm test-deploy
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -69,8 +69,22 @@ venv: ## Create .venv with hash-pinned helper dependencies
 	@$(VENV)/bin/pip install --quiet --disable-pip-version-check --require-hashes -r scripts/requirements.txt
 	@echo "==> venv ready ($$($(VENV)/bin/python --version))"
 
-check: fmt-check lint buf-breaking test test-scripts validate-configs check-fixtures check-vendor deny ## CI gate: everything below
+check: fmt-check lint buf-breaking test test-scripts validate-configs check-fixtures check-vendor deny go-check ## CI gate: everything below
 	@echo "==> make check: OK"
+
+# isp-api (part 2.4a1, ADR 0002). The Go toolchain is pinned by the toolchain line in services/api-go/go.mod; a
+# different local go fetches exactly that release into its module cache. Keep GOVULNCHECK_VERSION in sync with CI.
+GO_DIR := services/api-go
+GOVULNCHECK_VERSION := v1.11.0
+
+go-check: ## isp-api (Go): gofmt, go mod tidy and verify, go vet, tests with the race detector
+	@echo "==> go (services/api-go): $$(cd $(GO_DIR) && go version)"
+	@cd $(GO_DIR) && unformatted="$$(gofmt -l .)" && if [ -n "$$unformatted" ]; then echo "gofmt needed: $$unformatted"; exit 1; fi
+	@cd $(GO_DIR) && go mod tidy -diff && go mod verify && go vet ./... && go test -race -count=1 ./...
+
+govulncheck: ## Known vulnerabilities in isp-api's code paths, its modules and the Go release (needs the network)
+	@echo "==> govulncheck $(GOVULNCHECK_VERSION)"
+	@cd $(GO_DIR) && go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 check-vendor: ## Vendored front-end assets match their recorded SHA-256 (ADR 0029, web/static/vendor/SOURCES.md)
 	@echo "==> vendored assets"

@@ -1,0 +1,105 @@
+# isp-api's HTTP description (part 2.4a1). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
+# added to the server without being described here, or described here without being served, and when an error
+# code is missing from components.schemas.Error.
+openapi: 3.1.0
+info:
+  title: isp-api
+  version: 0.1.0
+  summary: The ISP log platform's API, the only service the browser reaches (through nginx).
+  description: |
+    Two loopback listeners (ADR 0002, ADR 0031):
+
+    - **api.listen** (`127.0.0.1:9660` in the example config) serves the API to nginx. Part 2.4a1 has no
+      endpoint yet: every path answers 404 `not_found` in the error format below. Login and logout come with
+      authentication in part 2.4b; no endpoint is ever served without authentication and an authorization check.
+    - **api.metrics_listen** (`127.0.0.1:9650`) serves `/metrics`, `/health` and `/ready` to isp-monitor in plain
+      text (docs/runbooks/metrics.md). It is never proxied by nginx.
+
+    Every API answer carries `X-Request-Id` (kept from the request when it is 1 to 64 characters of
+    `A-Z a-z 0-9 . _ : -`, otherwise a new `api-` id), `Cache-Control: no-store` and
+    `X-Content-Type-Options: nosniff`. Every error is `{"request_id", "error": {"code", "message"}}`; a message
+    never repeats a value from the request. Two answers come from Go's HTTP server before any handler and are
+    plain text: 400 for a malformed request line and 431 for headers over `api.max_header_bytes`.
+servers:
+  - url: http://127.0.0.1:9660
+    description: api.listen, reached only by nginx
+paths:
+  /health:
+    x-isp-listener: monitoring
+    servers:
+      - url: http://127.0.0.1:9650
+        description: api.metrics_listen, read by isp-monitor
+    get:
+      operationId: health
+      summary: Liveness, 200 while the process serves.
+      responses:
+        "200":
+          description: Serving.
+          content:
+            text/plain:
+              schema: {type: string, const: "ok\n"}
+  /ready:
+    x-isp-listener: monitoring
+    servers:
+      - url: http://127.0.0.1:9650
+        description: api.metrics_listen, read by isp-monitor
+    get:
+      operationId: ready
+      summary: Readiness, 200 while the API listener serves; 503 while starting and from the start of a shutdown.
+      responses:
+        "200":
+          description: Ready.
+          content:
+            text/plain:
+              schema: {type: string, const: "ready\n"}
+        "503":
+          description: Not ready, with the reason.
+          content:
+            text/plain:
+              schema: {type: string, enum: ["starting\n", "shutting down\n"]}
+  /metrics:
+    x-isp-listener: monitoring
+    servers:
+      - url: http://127.0.0.1:9650
+        description: api.metrics_listen, read by isp-monitor
+    get:
+      operationId: metrics
+      summary: The Step 1.10a text format, one `name{labels} value` line per series; label values from fixed lists.
+      responses:
+        "200":
+          description: Every series.
+          content:
+            text/plain:
+              schema: {type: string}
+components:
+  headers:
+    X-Request-Id:
+      description: The request id, also in every error body and in every log line about the request.
+      schema: {type: string, pattern: "^[A-Za-z0-9._:-]{1,64}$"}
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [request_id, error]
+      properties:
+        request_id: {type: string, pattern: "^[A-Za-z0-9._:-]{1,64}$"}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: |
+                invalid_request 400, not_found 404, method_not_allowed 405 (with Allow), request_too_large 413
+                (over api.max_request_bytes), busy 503 (api.max_connections open; Retry-After), internal 500.
+              enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal]
+            message: {type: string}
+  responses:
+    NotFound:
+      description: No such endpoint.
+      headers: {X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}
+    Busy:
+      description: api.max_connections are open; the connection is closed after this answer.
+      content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}

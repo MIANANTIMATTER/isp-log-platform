@@ -180,6 +180,12 @@ def cross_check_platform(doc: dict) -> list[str]:
     i = doc["ingest"]
     if i["quarantine_payload_limit_bytes"] > i["max_message_bytes"] * 2:
         errors.append("ingest.quarantine_payload_limit_bytes looks unreasonably large vs max_message_bytes")
+    api = doc.get("api")  # part 2.4a1; isp-api checks the same again when it starts
+    if api:
+        if api["listen"].rsplit(":", 1)[1] == api["metrics_listen"].rsplit(":", 1)[1]:
+            errors.append("api.listen and api.metrics_listen must use different ports")
+        if api["read_header_timeout_ms"] > api["read_timeout_seconds"] * 1000:
+            errors.append("api.read_header_timeout_ms must not exceed api.read_timeout_seconds")
     return errors
 
 
@@ -328,6 +334,15 @@ def self_test() -> int:
         ("platform", "catalog remote no TLS", mut(platform, lambda d: d["catalog"].update(host="catalog.invalid"))),
         ("platform", "retention mismatch", mut(platform, lambda d: d["retention"].update(kafka_hours=72))),
         ("platform", "unknown deployment", mut(platform, lambda d: d.update(deployment="cluster"))),
+        ("platform", "api off loopback", mut(platform, lambda d: d["api"].update(listen="0.0.0.0:9660"))),
+        ("platform", "api metrics off loopback", mut(platform, lambda d: d["api"].update(metrics_listen="192.0.2.1:9650"))),
+        ("platform", "api one port twice", mut(platform, lambda d: d["api"].update(metrics_listen="127.0.0.1:9660"))),
+        ("platform", "api unknown key", mut(platform, lambda d: d["api"].update(debug_endpoints=True))),
+        ("platform", "api key missing", mut(platform, lambda d: d["api"].pop("shutdown_seconds"))),
+        ("platform", "api body 0 bytes", mut(platform, lambda d: d["api"].update(max_request_bytes=0))),
+        ("platform", "api unknown log level", mut(platform, lambda d: d["api"].update(log_level="trace"))),
+        ("platform", "api header wait > request", mut(platform, lambda d: d["api"].update(
+            read_header_timeout_ms=40000, read_timeout_seconds=30))),
         ("rules", "unknown check", mut(rules, lambda d: d["rules"][0].update(check="free_form_query"))),
         ("rules", "expression field", mut(rules, lambda d: d["rules"][0].update(expr="rate(x[5m]) > 1"))),
         ("rules", "duplicate id", mut(rules, lambda d: d["rules"][1].update(id=d["rules"][0]["id"]))),

@@ -40,3 +40,45 @@ for the API.
 - A clear process boundary between the API and the query engine must be designed in Phase 2
   (latency, cancellation, result streaming, back-pressure).
 - Parser safety is easier to achieve: no unchecked memory access, explicit bounds.
+
+## Built so far
+
+- **The boundary (ADR 0030, parts 2.3a2 to 2.3b3):** `isp-search` answers `isp-api` with JSON over a Unix socket,
+  with the caller's uid checked by the kernel. `isp-api` never opens Parquet.
+- **2.4a1 (12 Dec 2026), the `isp-api` skeleton** in `services/api-go` (module `isp-log-platform/services/api-go`):
+  - **Go pinned:** `go 1.27.0` with `toolchain go1.27.5` in `go.mod`, the same release in CI (`GO_VERSION`). One
+    module beyond the standard library, `go.yaml.in/yaml/v3` v3.0.6 (the YAML project's maintained line of
+    `gopkg.in/yaml.v3`), pinned in `go.sum`. No HTTP framework and no metrics library: `net/http`, `log/slog`
+    and our own text-format writer.
+  - **Config:** the `api` section of `platform.yaml`, optional, in `configs/schema/platform.schema.json`. Every
+    Rust service checks the whole file against that schema when it starts (built into each binary by
+    `inventory::PlatformSettings`), and so does the deploy's preflight. `isp-api` carries no JSON Schema validator:
+    it checks its own section with the same rules (every key required, unknown keys refused, every bound in
+    range, both listeners on 127.0.0.1 or ::1, on different ports), and a test fails when its rules and the
+    schema's differ. `isp-api check-config` checks a file without starting.
+  - **Because the schema is in every binary,** a `platform.yaml` with an `api` section is refused by binaries
+    built before 2.4a1 ("'api' was unexpected"). Config and binaries come from the same release, as the deploy's
+    preflight already enforces.
+  - **Two loopback listeners:** `api.listen` (`127.0.0.1:9660`) for nginx, and `api.metrics_listen`
+    (`127.0.0.1:9650`) for `/metrics`, `/health` and `/ready`, never proxied. Whether nginx reaches the API by
+    this port or a Unix socket is part 2.10a's decision (the prompt allows either).
+  - **No endpoint yet.** Every API path answers 404 in the error format; login and logout come with
+    authentication in 2.4b, and no endpoint is served without authentication and an authorization check.
+  - **Routing:** an exact-path route table (no path cleaning, no redirects, so no answer leaves the error
+    format). The route table, the metrics labels and `services/api-go/openapi.yaml` use the same paths; a test
+    fails when a served route or error code is not described, or a described one is not served.
+  - **Errors:** `{"request_id", "error": {"code", "message"}}`, the shape `isp-search` uses; a message never
+    repeats a request value. Two answers come from Go's server before any handler and stay plain text: 400 for a
+    malformed request line and 431 for headers over `api.max_header_bytes`.
+  - **Request ids:** one sent by nginx is kept when it is 1 to 64 characters of `A-Z a-z 0-9 . _ : -`, otherwise
+    `api-` and 24 random hex digits. It is in `X-Request-Id`, every error body and every log line.
+  - **Logs:** JSON lines on stderr for the journal. A request line has exactly the request id, the method from a
+    fixed list, the route from the table (or `unmatched`), the status, the size and the time. No path, query,
+    header or body is logged, and a panic logs where it happened, never its value.
+  - **Bounds, each a config value with a metric when hit:** connections at once (one more is answered 503 `busy`
+    and closed, never queued), body size (413), header size, header, request, answer and idle timeouts, and the
+    shutdown time. Every API answer has `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+  - **Shutdown:** at SIGTERM, `/ready` turns 503 at once, no new connection is accepted, and in-flight requests
+    get `api.shutdown_seconds`; what is still running then is closed and the exit code is 1.
+  - **CI:** `make go-check` in `make check` (gofmt, `go mod tidy -diff`, `go mod verify`, `go vet`, tests with the
+    race detector) and `make govulncheck` (v1.11.0) in the `make check` job.

@@ -24,6 +24,10 @@ env:
   # Fuzzing only; production code builds with rust-toolchain.toml.
   FUZZ_TOOLCHAIN: "nightly-2026-11-01"
   CARGO_FUZZ_VERSION: "0.13.2"
+  # isp-api (part 2.4a1): the same release as the toolchain line in services/api-go/go.mod, and the Makefile's
+  # GOVULNCHECK_VERSION.
+  GO_VERSION: "1.27.5"
+  GOVULNCHECK_VERSION: "v1.11.0"
 
 jobs:
   check:
@@ -75,12 +79,19 @@ jobs:
       - name: Create helper venv (hash-pinned)
         run: make venv
 
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: services/api-go/go.sum
+
       - name: Tool versions
         run: |
           cargo deny --version
           buf --version
           protoc --version
           .venv/bin/python --version
+          go version
 
       # buf breaking baseline: the PR base branch, or the previous commit on push.
       # On a brand-new branch (no previous commit) or before the proto exists on the baseline,
@@ -89,6 +100,10 @@ jobs:
         env:
           BREAKING_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: make check BREAKING_REF="${BREAKING_REF}"
+
+      # Known vulnerabilities in isp-api's reachable code, its modules and the Go release (part 2.4a1).
+      - name: govulncheck
+        run: make govulncheck GOVULNCHECK_VERSION="${GOVULNCHECK_VERSION}"
 
       - name: Build the static binaries
         run: |

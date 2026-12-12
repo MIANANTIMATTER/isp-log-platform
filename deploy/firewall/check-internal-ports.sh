@@ -10,8 +10,9 @@
 set -uo pipefail
 
 # Kafka, PostgreSQL, isp-forward's receiver and metrics, the worker, the writer shards (9610 + shard),
-# isp-monitor and the quarantine store. The list matches configs/platform.example.yaml.
-INTERNAL=(9092 9093 5432 5514 9597 9598 9599 9610 9611 9612 9613 9614 9615 9616 9617 9620 9630)
+# isp-monitor, the quarantine store, isp-search's metrics (9640) and isp-api's metrics and API (9650, 9660; part
+# 2.4a1, which also added 9640). The list matches configs/platform.example.yaml.
+INTERNAL=(9092 9093 5432 5514 9597 9598 9599 9610 9611 9612 9613 9614 9615 9616 9617 9620 9630 9640 9650 9660)
 findings=0
 finding() { echo "EXPOSED: $*"; findings=$((findings + 1)); }
 

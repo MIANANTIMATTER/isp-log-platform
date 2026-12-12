@@ -69,6 +69,7 @@ Plan and exit criteria: [docs/phase-plan.md](docs/phase-plan.md). Open decisions
 | `crates/monitor/` | `isp-monitor`: the platform's own monitoring: collector and rule checks, then the alert lifecycle, history and email (ADR 0022) |
 | `crates/parser-core/` | Parser trait, registry and shared syslog record pipeline |
 | `crates/parser-mikrotik/` | Token-based MikroTik NAT parser, golden, property and edge-case tests, benchmark |
+| `services/api-go/` | `isp-api` (Go): the API the browser reaches through nginx; its skeleton and `openapi.yaml` (ADR 0002, part 2.4a1) |
 | `fuzz/` | Parser fuzz target (pinned nightly, separate workspace) |
 | `configs/*.example.yaml`, `configs/schema/` | Example device inventory and platform config, with JSON Schemas |
 | `tests/fixtures/` | Golden fixtures: raw inputs (`.log`) and expected outputs (`.expected.json`), `manifest.yaml` |
@@ -91,7 +92,9 @@ Prerequisites: see [docs/dev-setup.md](docs/dev-setup.md).
 ```bash
 make venv    # once: helper Python venv with hash-pinned dependencies
 make check   # CI gate: fmt, clippy, buf lint/format/breaking, cargo test,
-             #          config schema validation, fixture checks + PII guard, cargo deny
+             #          config schema validation, fixture checks + PII guard, cargo deny,
+             #          and the Go checks for isp-api (make go-check)
+make govulncheck   # known vulnerabilities in isp-api's Go code, modules and Go release (needs the network)
 make bench   # parser lines per second on one core
 make build-static  # every static isp-* binary for Rocky Linux 9
 make test-pipeline # worker and writer end to end in throwaway containers (needs Docker)

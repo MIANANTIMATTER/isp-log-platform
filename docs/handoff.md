@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.3c2 (the search oracle over the socket, and the real sample); next 2.4a after the owner's "go"
+# Handoff: Phase 2, part 2.4a1 (the isp-api skeleton in Go); next 2.4a2 (database roles) after the owner's "go"
 
 ## Exact state (12 Dec 2026)
 
@@ -189,7 +189,9 @@
     - **Cost:** about 4 minutes and 650 MB in a debug build, so the catalog integration job in CI takes longer.
     - **`support/mod.rs`:** `TestDb` moved out of `tests/postgres.rs` so both test files share it, with one
       addition: `write_with` takes the writer's settings.
-  - **2.3c2 (this part):** the oracle against `isp-search` over its socket. Details in ADR 0030, "Built so far".
+  - **2.3c2 (`884335c`, CI run 48997271128: every job green, gate and not-gate; owner's go 12 Dec 2026):** the
+    oracle against `isp-search` over its socket. Details in ADR 0030, "Built so far". In CI's pipeline job every
+    answer was equal: clean 600, golden fixtures 404, identical lines 600, writer killed mid-file 560.
     - **`crates/search-oracle`** (development only, never packaged): the oracle model moved out of 2.3c1's test, so
       both use one copy, plus `isp-search-oracle`, built by `make build-static` for the pipeline suite. Since the
       scan now reads files in sorted order, 2.3c1's default seed plans 1,189 lookups, every answer still equal.
@@ -217,6 +219,47 @@
       - **Open for the owner:** a real row found by its own lookup, and a passing enforce run, need a sample younger
         than the late window: either a fresh export, or the sample's dates moved to the run's clock inside the
         memory-only containers. Until then the real sample shows equality and exclusion only.
+- **2.4a (owner's go, 12 Dec 2026), in two sub-parts:** the Go API skeleton (prompt's 2.4a), bigger than one part.
+  2.4a1 is the service without a database; 2.4a2 adds the database roles (migration 17), `/ready` on PostgreSQL and
+  `isp-monitor`'s polling.
+  - **2.4a1 (this part):** `services/api-go`. Details in ADR 0002, "Built so far", and `docs/runbooks/metrics.md`
+    section 5.
+    - **Go:** `toolchain go1.27.5` in `go.mod` (1.27.4 is installed; `go` fetched 1.27.5 into the module cache,
+      checksum-verified, nothing system-wide). One module, `go.yaml.in/yaml/v3` v3.0.6.
+    - **Config:** the `api` section in the example, the schema (8 new self-test cases, all rejected) and the same
+      checks in Go.
+    - **The service:** `isp-api run`, `check-config` and `version`; the API on `127.0.0.1:9660` with no endpoint
+      yet (every path answers 404 in the error format), and `/metrics`, `/health`, `/ready` on `127.0.0.1:9650`.
+      Request ids, logs without request data, connection, body, header and time bounds with metrics, and a
+      graceful shutdown.
+    - **Tests:** 25 Go tests: 7 config, 15 server, and 3 for the binary, one of which builds it and stops it with
+      SIGTERM. Ten deliberate breaks (eight in the server, two in the config checks) were each caught by its test.
+    - **Found on the way: every Rust binary carries the platform schema.** `inventory::PlatformSettings` builds
+      `platform.schema.json` into each binary and checks the whole file at start, so the forward suite and the
+      deploy test failed locally on binaries built before the schema had `api` ("'api' was unexpected"; 14 of 15
+      forward scenarios, 8 of 18 deploy cases). With the binaries rebuilt they were run again (below). CI builds
+      its own binaries in every job, so it was never affected. A test now holds `isp-api`'s own checks equal to the
+      schema's `api` rules, since `isp-api` does not carry the schema itself.
+    - **`openapi.yaml`:** held to the served routes and error codes by a test.
+    - **CI:** `make go-check` inside `make check`; `make govulncheck` (v1.11.0) in the `make check` job.
+    - **`deploy/firewall/check-internal-ports.sh`** now also checks 9640 (`isp-search`, missing since 2.3b3),
+      9650 and 9660.
+    - **Not yet:** `isp-monitor` does not poll `isp-api` (2.4a2, together with leaving the section out of the deploy
+      test and the pipeline suite, which do not run it); no RPM, unit or SELinux policy (2.10a).
+    - **State (13 Dec 2026, 00:35):** committed locally, **not pushed** (owner, 13 Dec 2026: push when the owner
+      is back).
+      - **Local tests passed** with the rebuilt binaries:
+        - `make check`: 430 Rust tests and the Go checks;
+        - `make govulncheck`;
+        - the forward suite (20 of 20);
+        - the pipeline gate (18 of 18);
+        - the crash and outage scenarios (3 of 3);
+        - `make test-integration` (61 of 61);
+        - `make test-rpm`, which also rebuilt `target/rpm` from the new binaries;
+        - the deploy test (18 of 18, 41 minutes; it installs the RPMs from `target/rpm`).
+      - **The UI seed** was not run locally: it uses the owner's UI-stack container name `isp-ui-postgres`. CI's UI
+        job runs it.
+      - **Before the push:** `make check` and the leak scan again. Then one push, and the CI report.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

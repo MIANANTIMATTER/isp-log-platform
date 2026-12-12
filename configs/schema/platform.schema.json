@@ -1006,6 +1006,82 @@
         }
       }
     },
+    "api": {
+      "description": "isp-api (ADR 0002, ADR 0031): the only service the browser reaches, through nginx. Both listeners are loopback only; the monitoring one is never proxied.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listen",
+        "metrics_listen",
+        "max_connections",
+        "max_request_bytes",
+        "max_header_bytes",
+        "read_header_timeout_ms",
+        "read_timeout_seconds",
+        "write_timeout_seconds",
+        "idle_timeout_seconds",
+        "shutdown_seconds",
+        "log_level"
+      ],
+      "properties": {
+        "listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "metrics_listen": {
+          "type": "string",
+          "pattern": "^(127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$"
+        },
+        "max_connections": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "max_request_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 1048576
+        },
+        "max_header_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 65536
+        },
+        "read_header_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000
+        },
+        "read_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "write_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "idle_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "shutdown_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "log_level": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
+        }
+      }
+    },
     "admission": {
       "description": "Source admission (ADR 0010). monitor keeps failed L5 records flagged; enforce quarantines them.",
       "type": "object",

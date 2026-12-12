@@ -15,7 +15,8 @@ Last verified: **2026-11-20**.
 | rustfmt | 1.11.0-stable (ships with 1.100.0) | rustup component | |
 | clippy | 0.1.100 (ships with 1.100.0) | rustup component | |
 | cargo-deny | **0.20.2** | `cargo install --locked` | `~/.cargo/bin` |
-| Go | **1.27.4** | official go.dev tarball | `/usr/local/go` |
+| Go | **1.27.4** installed; the repository builds with **1.27.5** (pinned by `toolchain go1.27.5` in `services/api-go/go.mod`) | official go.dev tarball; 1.27.5 fetched by `go` itself, checksum-verified, into the module cache | `/usr/local/go`; `~/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.5.linux-amd64` |
+| govulncheck | **v1.11.0** | `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0` (`make govulncheck`), nothing installed | module cache |
 | buf | **1.75.0** | GitHub release binary, sha256 verified | `/usr/local/bin/buf` |
 | protoc | **36.2** (libprotoc 36.2) | GitHub release zip, sha256 verified | `/usr/local/bin/protoc`, `/usr/local/include/google` |
 | Python | 3.14.4 (Ubuntu system) + python3-venv 3.14.3-0ubuntu2 | apt | helper scripts only, not in the critical path |
@@ -27,6 +28,7 @@ Project dependencies (pinned in the repo, installed per checkout):
 | prost / prost-build / prost-types / prost-derive | **0.14.4** | `Cargo.toml` (`=`), `Cargo.lock` | Protobuf codegen for `crates/common` |
 | pbjson / pbjson-build / pbjson-types | **0.9.0** | `Cargo.toml`, `Cargo.lock` | proto3 JSON (golden fixtures) |
 | serde / serde_json | **1.0.229 / 1.0.154** | `Cargo.toml`, `Cargo.lock` | JSON in tests |
+| go.yaml.in/yaml/v3 | **v3.0.6** | `services/api-go/go.mod`, `go.sum` | `isp-api` reads `platform.yaml` (the YAML project's maintained line of `gopkg.in/yaml.v3`) |
 | jiff / jiff-tzdb | **0.2.39 / 0.1.9** | `Cargo.toml`, `Cargo.lock` | Time conversion with a timezone database bundled into the binary. `chrono` is not used directly because RustSec lists it as unmaintained |
 | parquet / arrow-array / arrow-schema | **60.2.0** (RUSTSEC-2026-0595 fixed) | `Cargo.toml`, `Cargo.lock` | Segment files |
 | zstd / zstd-safe / zstd-sys | **0.14.3 / 8.2.0 / 2.1.2** | `Cargo.lock` | Compression; RUSTSEC-2026-0391 requires zstd >= 0.14.3 |
@@ -120,6 +122,13 @@ echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  go1.27.4
 sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz
 echo 'export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin' >> ~/.bashrc
 ```
+
+`isp-api` (`services/api-go`, part 2.4a1) pins its own release with `toolchain go1.27.5` in `go.mod`. With the
+default `GOTOOLCHAIN=auto`, the installed `go` downloads exactly that release on first use, verifies it against
+the Go checksum database, and keeps it in the module cache; nothing system-wide changes. `make go-check` (part of
+`make check`) runs gofmt, `go mod tidy -diff`, `go mod verify`, `go vet` and the tests with the race detector.
+`make govulncheck` checks for known vulnerabilities in the code paths `isp-api` uses, in its modules and in the Go
+release; it needs the network.
 
 ### 5. buf
 
@@ -509,11 +518,13 @@ isp-ingest-worker bench --input <log file> --inventory <devices.yaml> --threads 
 
 `.github/workflows/ci.yml` installs the same pinned versions (Rust from `rust-toolchain.toml`,
 `BUF_VERSION`, `CARGO_DENY_VERSION`, `PROTOC_VERSION` + sha256, Python 3.14 via
-actions/setup-python v7.1.0), runs `make venv` and then `make check`. Separate jobs build the static binaries and run `make test-e2e` and
+actions/setup-python v7.1.0, Go `GO_VERSION` via actions/setup-go v7.1.0), runs `make venv`, `make check` and
+`make govulncheck` (`GOVULNCHECK_VERSION`). Separate jobs build the static binaries and run `make test-e2e` and
 `make test-pipeline` (20,000 lines per scenario on CI). `buf breaking` compares
 against the PR base branch, or the previous commit on push (`BREAKING_REF`); it is skipped with a
 message while the baseline has no proto yet. **When you bump a tool version,
-update this file, `rust-toolchain.toml` and `ci.yml` in the same commit.**
+update this file, `rust-toolchain.toml` (or `services/api-go/go.mod` and the Makefile for Go) and `ci.yml` in
+the same commit.**
 
 ## Upgrading tools
 

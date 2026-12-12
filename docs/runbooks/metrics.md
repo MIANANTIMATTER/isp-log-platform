@@ -11,6 +11,7 @@ Prometheus, Alertmanager, Grafana or exporter (owner decision, 2026-11-25).
 | `isp-segment-writer@N` | `127.0.0.1:9610 + N` | `writer_service.metrics_listen` |
 | `isp-monitor` | `127.0.0.1:9620` | `monitor.listen` |
 | `isp-search` | `127.0.0.1:9640` | `search.metrics_listen` (section 4) |
+| `isp-api` | `127.0.0.1:9650` | `api.metrics_listen` (section 5) |
 
 `isp-forward` also answers `GET /health` on its ingest port `127.0.0.1:5514`, for rsyslog's `checkpath`.
 
@@ -34,6 +35,7 @@ curl -s http://127.0.0.1:9610/ready        # e.g. "paused: free disk space is be
 | `isp-ingest-worker` | Its Kafka session is up with partitions assigned, and its loop made progress in the last 60 s |
 | `isp-segment-writer` | Its catalog and Kafka sessions are up, it is not paused for low disk, and its loop made progress in the last 60 s |
 | `isp-search` | Its data root is a directory and it can read the catalog's searchable view, checked every 2 s |
+| `isp-api` | Its API listener serves. 503 `starting` before that and `shutting down` from SIGTERM on (part 2.4a1; PostgreSQL is added in 2.4a2) |
 
 The 10-minute liveness limit is above the longest Kafka retry, so a slow broker makes a service not ready,
 not dead.
@@ -361,3 +363,30 @@ loopback, because TLS is not built yet.
 | `isp_search_scrub_segments_checked_total`, `isp_search_scrub_segments_confirmed_total`, `isp_search_scrub_bytes_hashed_total` | Segments checked, segments whose whole-file SHA-256 matched, and bytes hashed |
 | `isp_search_scrub_failures_total{reason}` | Segments the scrub could not confirm, by reason. `checksum_differs` is changed contents |
 | `isp_search_scrub_last_pass_end_seconds` | Unix time the last scrub pass ended. 0 before the first |
+
+## 5. `isp-api` (ADR 0002, ADR 0031)
+
+- **Where:** `/metrics`, `/health` and `/ready` are on `api.metrics_listen` (`127.0.0.1:9650`), a loopback port of
+  their own that nginx never proxies. The API itself is on `api.listen` (`127.0.0.1:9660`), for nginx only, and
+  answers these paths 404 like any other unknown path.
+- **Bounds of this port:** 8 connections at once (one more is closed and counted), an 8 KiB request head, 2 s to
+  read it and 5 s to answer.
+- **Polling:** not yet. `isp-monitor` polls it from part 2.4a2, with its own rule, once the deploy test and the
+  pipeline suite leave the section out where `isp-api` does not run.
+- **Labels** take values from fixed lists only: `route` is a path from the route table or `unmatched`, `method`
+  one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS or `other`, and `status` one of a fixed list or `other`.
+  A request's own path, query, headers and body never become a label or a log field.
+
+| Metric | Meaning |
+|---|---|
+| `isp_api_build_info{version,go,revision}` | The running version, Go release and source revision |
+| `isp_api_ready` | 1 while `/ready` is 200 |
+| `isp_api_requests_total{route,method,status}` | API answers. A series appears with its first request |
+| `isp_api_request_seconds` | Histogram of answer times, buckets from 0.005 s to 30 s |
+| `isp_api_requests_in_flight` | Requests being answered now |
+| `isp_api_connections_limit`, `isp_api_connections_open` | Connections allowed on `api.listen` (`api.max_connections`), and open now |
+| `isp_api_connections_refused_total` | Connections answered 503 `busy` because `api.max_connections` were open |
+| `isp_api_request_bodies_too_large_total` | Requests answered 413 because the body was over `api.max_request_bytes` |
+| `isp_api_request_ids_replaced_total` | Requests whose `X-Request-Id` was not 1 to 64 characters of `A-Z a-z 0-9 . _ : -`, so a new id was given |
+| `isp_api_panics_total` | Handlers that panicked, answered 500 `internal`. Expected 0; the log names where, never the value |
+| `isp_api_monitoring_connections_refused_total` | Connections to this port closed because 8 were open |
