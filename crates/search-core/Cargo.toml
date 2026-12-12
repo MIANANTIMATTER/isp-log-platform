@@ -25,4 +25,5 @@ sha2.workspace = true
 catalog.workspace = true
 monitor.workspace = true
 pbjson-types.workspace = true
+search-oracle.workspace = true
 serde_json.workspace = true

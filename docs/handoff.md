@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.3c1 (the oracle tests in Rust); next 2.3c2 after the owner's "go"
+# Handoff: Phase 2, part 2.3c2 (the search oracle over the socket, and the real sample); next 2.4a after the owner's "go"
 
 ## Exact state (12 Dec 2026)
 
@@ -174,8 +174,8 @@
 - **2.3c (owner's go, 12 Dec 2026), in two sub-parts:** the oracle tests. 2.3c1 is the Rust oracle; 2.3c2 runs the
   oracle over `isp-search`'s socket in the pipeline suite and the counts-only real-sample check in memory-only
   containers.
-  - **2.3c1 (this part):** `crates/search-core/tests/oracle.rs`, run by `make test-integration`. Details in ADR 0030,
-    "Built so far".
+  - **2.3c1 (`474698a`, CI run 48982856314: every job green, gate and not-gate; owner's go 12 Dec 2026):**
+    `crates/search-core/tests/oracle.rs`, run by `make test-integration`. Details in ADR 0030, "Built so far".
     - **What it proves:** each exact lookup equals a brute-force scan of the same files, read whole without the
       catalog's pruning or the page index. The expected answer is computed by the test's own code from the ADRs.
     - **Datasets:** a seeded generated one (about 24,000 rows; `ISP_ORACLE_SEED` replays another seed) and the
@@ -189,6 +189,34 @@
     - **Cost:** about 4 minutes and 650 MB in a debug build, so the catalog integration job in CI takes longer.
     - **`support/mod.rs`:** `TestDb` moved out of `tests/postgres.rs` so both test files share it, with one
       addition: `write_with` takes the writer's settings.
+  - **2.3c2 (this part):** the oracle against `isp-search` over its socket. Details in ADR 0030, "Built so far".
+    - **`crates/search-oracle`** (development only, never packaged): the oracle model moved out of 2.3c1's test, so
+      both use one copy, plus `isp-search-oracle`, built by `make build-static` for the pipeline suite. Since the
+      scan now reads files in sorted order, 2.3c1's default seed plans 1,189 lookups, every answer still equal.
+    - **The pipeline suite** runs it once the data is final, in the clean, identical-lines, writer-kill and
+      golden-fixtures scenarios (gates) and on the real sample. The lookups go through a child running as the allowed
+      uid (985), never root.
+    - **Found: a Phase 1 test-data date that has gone stale.** `isp-replay synth` stamps every line "Nov 19". Weeks
+      later that is beyond the 1-day late window, so monitor-mode admission flags every synthetic row and search
+      rightly returns none.
+      - The three synth scenarios that check search now move the lines to two hours before the run.
+      - The other scenarios keep the fixed date, which none of their checks depends on.
+      - The golden MikroTik fixtures keep their dates too (some test the clock checks), so the oracle there checks
+        that their flagged rows are left out.
+    - **Real sample (counts only, memory-only containers):**
+      - **Monitor mode:** all 920,504 stored rows are flagged as late beyond the 1-day window. The oracle's 600
+        lookups gave every answer equal to the scan, with each sampled row left out and counted. 0 unexplained;
+        20,000 of 20,000 rows byte-exact.
+      - **Enforce mode:** even the 30-day maximum window no longer admits the sample's lines, so all 920,806 are
+        quarantined (919,898 `CLOCK_SKEW`, 606 `NAT_POOL_MISMATCH`, 302 `UNKNOWN_DEVICE`), with 0 unexplained.
+        Nothing is searchable, so the oracle only checks that `_selftest` is refused.
+        - **This run reports failed**, in both 2.3c2 runs: with nothing stored, the archive byte check has no row to
+          sample, and `verify-raw` passes only when it sampled at least one. The data's age causes it, not 2.3c2's
+          code, and the real sample runs only locally, never in CI. The check is left strict, because it is the
+          archive check.
+      - **Open for the owner:** a real row found by its own lookup, and a passing enforce run, need a sample younger
+        than the late window: either a fresh export, or the sample's dates moved to the run's clock inside the
+        memory-only containers. Until then the real sample shows equality and exclusion only.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

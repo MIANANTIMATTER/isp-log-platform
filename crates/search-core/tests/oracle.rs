@@ -5,7 +5,8 @@
 //!   no page index, no row selection. Whether search may use a file is decided here from the catalog table itself
 //!   (published, and not the self-test tenant). Quarantined, uncatalogued and superseded files and the self-test
 //!   tenant's are scanned too, so the tests show that they held matching rows that search left out.
-//! - **The expected answer** is computed here from the rules in ADR 0016, ADR 0030 and ADR 0033, with code that shares
+//! - **The expected answer** is computed by `search-oracle` (shared with `isp-search-oracle`, which the pipeline suite
+//!   runs against `isp-search`'s socket) from the rules in ADR 0016, ADR 0030 and ADR 0033, with code that shares
 //!   nothing with `search-core`'s read path: translation rows in the window; session and port-block records read
 //!   from the window widened by the maximum session length and the 5-minute clock slack, paired, and kept when active
 //!   at some instant of the window; the filters; a row flagged by the monitor-mode admission check counted, never
@@ -17,7 +18,7 @@
 
 mod support;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -25,61 +26,32 @@ use std::path::{Path, PathBuf};
 use common::canonical::v1::{
     CanonicalEvent, EventType, IngestRef, IpFamily, NatEventAction, Protocol, SubscriberRefSource,
 };
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use pbjson_types::Timestamp;
 use postgres::Client;
 use search_core::{
-    CacheLimits, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Filters, PruneError, ResultRow,
-    SearchAnswer, SearchError, SearchLimits, Searcher, SessionResult,
+    CacheLimits, DEFAULT_MAX_FOOTER_BYTES, DataRoot, ExactLookup, Filters, PruneError,
+    SearchAnswer, SearchError, SearchLimits, Searcher,
 };
-use segment_writer::schema::decode;
+use search_oracle::{
+    ADMISSION_FLAG, Answer, Catalog, Class, Entry, ICMP, ICMPV6, Index, Limits, NS, Rng, Stored,
+    TCP, Tally, UDP, compare, expect, nanos, port_of, scan,
+};
 use support::TestDb;
 
-const NS: i64 = 1_000_000_000;
 /// 2026-11-18T19:20:00Z, on a 5-minute boundary.
 const T0: i64 = 1_795_029_600;
-/// ADR 0033: session records are read from the window widened by the maximum session length and this slack.
-const CLOCK_SLACK_SECONDS: i64 = 300;
-/// `VALIDATION_FLAG_ADMISSION_WOULD_QUARANTINE` (ADR 0010, ADR 0018).
-const ADMISSION_FLAG: i32 = 9;
 /// The writer settings of the generated dataset: several row groups per segment and several pages per row group.
 const ROW_GROUP_ROWS: usize = 300;
 const PAGE_ROWS: usize = 128;
 /// The default seed; `ISP_ORACLE_SEED` replays another.
 const SEED: u64 = 20_261_212;
 
-const TCP: i32 = Protocol::Tcp as i32;
-const UDP: i32 = Protocol::Udp as i32;
-const ICMP: i32 = Protocol::Icmp as i32;
-const ICMPV6: i32 = Protocol::Icmpv6 as i32;
-
 // ------------------------------------------------------------------------------------------------------------------
-// The brute-force scan.
+// The scan and the check of one lookup; the model itself is in `search-oracle`, shared with `isp-search-oracle`.
 
-/// What the catalog says about a file, as far as search may use it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Class {
-    Searchable,
-    Quarantined,
-    Uncatalogued,
-    Superseded,
-    SelfTest,
-}
-
-/// One stored row, with what the oracle needs precomputed.
-struct Stored {
-    event: CanonicalEvent,
-    class: Class,
-    late: bool,
-    /// The public address as the writer stores it.
-    public: Option<IpAddr>,
-    time_ns: i64,
-    flagged: bool,
-}
-
-/// Every row of every Parquet file under the data root, read whole.
-fn scan(db: &TestDb) -> Vec<Stored> {
-    let mut catalog: HashMap<String, (String, String, bool)> = HashMap::new();
+/// Every row of every Parquet file under the data root, with the catalog read from the database.
+fn scan_db(db: &TestDb) -> Vec<Stored> {
+    let mut catalog = Catalog::new();
     for row in db
         .admin()
         .query(
@@ -88,489 +60,24 @@ fn scan(db: &TestDb) -> Vec<Stored> {
         )
         .expect("catalog")
     {
-        catalog.insert(row.get(0), (row.get(1), row.get(2), row.get(3)));
+        catalog.insert(
+            row.get(0),
+            Entry {
+                status: row.get(1),
+                tenant_id: row.get(2),
+                late: row.get(3),
+            },
+        );
     }
-    let root = db.root();
-    let mut files = Vec::new();
-    walk(&root, &mut files);
-    let mut out = Vec::new();
-    for path in files {
-        let relative = path
-            .strip_prefix(&root)
-            .expect("under the root")
-            .to_string_lossy()
-            .into_owned();
-        let (class, late) = if relative.starts_with(".superseded/") {
-            (Class::Superseded, false)
-        } else {
-            match catalog.get(&relative) {
-                None => (Class::Uncatalogued, false),
-                Some((status, _, late)) if status != "published" => (Class::Quarantined, *late),
-                Some((_, tenant, late)) if tenant == "_selftest" => (Class::SelfTest, *late),
-                Some((_, _, late)) => (Class::Searchable, *late),
-            }
-        };
-        let file = fs::File::open(&path).expect("open");
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-            .expect("parquet")
-            .build()
-            .expect("reader");
-        for batch in reader {
-            for event in decode(&batch.expect("batch")).expect("decode") {
-                let public = event.public_ip.parse::<IpAddr>().ok().map(canonical);
-                let time_ns = nanos(event.event_time_utc.as_ref());
-                let flagged = event.validation_flags.contains(&ADMISSION_FLAG);
-                out.push(Stored {
-                    event,
-                    class,
-                    late,
-                    public,
-                    time_ns,
-                    flagged,
-                });
-            }
-        }
-    }
-    out
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("read dir") {
-        let path = entry.expect("entry").path();
-        if path.is_dir() {
-            walk(&path, out);
-        } else if path.extension().is_some_and(|x| x == "parquet") {
-            out.push(path);
-        }
-    }
-}
-
-/// An address as the writer stores it: an IPv4-mapped IPv6 address is its IPv4 address.
-fn canonical(ip: IpAddr) -> IpAddr {
-    ip.to_canonical()
-}
-
-fn nanos(t: Option<&Timestamp>) -> i64 {
-    let t = t.expect("time");
-    t.seconds * NS + i64::from(t.nanos)
-}
-
-/// The stored rows, indexed by public address (an exact-equality grouping; every row of an address is still tested).
-struct Index<'a> {
-    by_ip: HashMap<IpAddr, Vec<&'a Stored>>,
-    by_id: HashMap<&'a str, &'a Stored>,
-}
-
-impl<'a> Index<'a> {
-    fn new(stored: &'a [Stored]) -> Self {
-        let mut by_ip: HashMap<IpAddr, Vec<&Stored>> = HashMap::new();
-        let mut by_id = HashMap::new();
-        for s in stored {
-            if let Some(ip) = s.public {
-                by_ip.entry(ip).or_default().push(s);
-            }
-            by_id.insert(s.event.event_id.as_str(), s);
-        }
-        Self { by_ip, by_id }
-    }
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// The expected answer.
-
-#[derive(Debug, Default)]
-struct Expected {
-    rows: Vec<ResultRow>,
-    sessions: Vec<SessionResult>,
-    port_blocks: Vec<SessionResult>,
-    excluded: u64,
-    /// Rows and records that met the lookup in files search must not use, by class.
-    left_out: BTreeMap<Class, u64>,
-    late_rows: u64,
-}
-
-fn ports_hold(port: Option<u32>, asked: Option<(u16, u16)>) -> bool {
-    asked.is_none_or(|(lo, hi)| port.is_some_and(|p| u32::from(lo) <= p && p <= u32::from(hi)))
-}
-
-/// A port block holds a port of `asked` when the ranges overlap; a missing bound is unbounded.
-fn block_holds(e: &CanonicalEvent, (lo, hi): (u16, u16)) -> bool {
-    e.public_port_start.is_none_or(|s| s <= u32::from(hi))
-        && e.public_port_end.is_none_or(|end| end >= u32::from(lo))
+    scan(&db.root(), &catalog, true).expect("scan").stored
 }
 
 fn ip_of(text: &str) -> Option<IpAddr> {
     text.parse().ok()
 }
 
-fn port_of(p: Option<u32>) -> Option<u16> {
-    p.and_then(|p| u16::try_from(p).ok())
-}
-
-fn text_of(s: &str) -> Option<String> {
-    (!s.is_empty()).then(|| s.to_owned())
-}
-
-/// The values the filters look at.
-struct Seen<'a> {
-    destination_ip: Option<IpAddr>,
-    destination_port: Option<u16>,
-    subscriber_ref: Option<&'a str>,
-    private_ip: Option<IpAddr>,
-    private_port: Option<u16>,
-    device_id: &'a str,
-}
-
-/// A filter on a field the record does not log never matches it.
-fn passes(f: &Filters, v: &Seen<'_>) -> bool {
-    let ip = |want: Option<IpAddr>, got: Option<IpAddr>| {
-        want.is_none_or(|w| got.is_some_and(|g| canonical(g) == canonical(w)))
-    };
-    let port = |want: Option<u16>, got: Option<u16>| want.is_none_or(|w| got == Some(w));
-    ip(f.destination_ip, v.destination_ip)
-        && port(f.destination_port, v.destination_port)
-        && ip(f.private_ip, v.private_ip)
-        && port(f.private_port, v.private_port)
-        && f.subscriber_ref
-            .as_deref()
-            .is_none_or(|w| v.subscriber_ref == Some(w))
-        && f.device_id.as_deref().is_none_or(|w| v.device_id == w)
-}
-
-fn row_of(e: &CanonicalEvent) -> ResultRow {
-    ResultRow {
-        row_id: e.event_id.clone(),
-        tenant_id: e.tenant_id.clone(),
-        event_time_ns: nanos(e.event_time_utc.as_ref()),
-        device_id: e.device_id.clone(),
-        device_hostname: e.device_hostname.clone(),
-        subscriber_ref: text_of(&e.subscriber_ref),
-        private_ip: ip_of(&e.private_ip),
-        private_port: port_of(e.private_port),
-        public_ip: ip_of(&e.public_ip),
-        public_port: port_of(e.public_port),
-        destination_ip: ip_of(&e.destination_ip),
-        destination_port: port_of(e.destination_port),
-        protocol: e.protocol,
-        event_type: e.event_type,
-        raw_archive_ref: text_of(&e.raw_archive_ref),
-    }
-}
-
-fn row_seen(r: &ResultRow) -> Seen<'_> {
-    Seen {
-        destination_ip: r.destination_ip,
-        destination_port: r.destination_port,
-        subscriber_ref: r.subscriber_ref.as_deref(),
-        private_ip: r.private_ip,
-        private_port: r.private_port,
-        device_id: &r.device_id,
-    }
-}
-
-fn session_seen(s: &SessionResult) -> Seen<'_> {
-    Seen {
-        destination_ip: s.destination_ip,
-        destination_port: s.destination_port,
-        subscriber_ref: s.subscriber_ref.as_deref(),
-        private_ip: s.private_ip,
-        private_port: s.private_port,
-        device_id: &s.device_id,
-    }
-}
-
-/// What two records must share to pair (ADR 0033 decision 3): every identifying field and the ICMP query ids.
-fn pairing_key(e: &CanonicalEvent) -> String {
-    let mut query: Vec<String> = e
-        .extensions
-        .iter()
-        .filter(|(k, _)| k.ends_with(".icmp_inside_id") || k.ends_with(".icmp_outside_id"))
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-    query.sort();
-    format!(
-        "{}|{}|{}|{}|{}|{:?}|{}|{:?}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}",
-        e.event_type,
-        e.tenant_id,
-        e.device_id,
-        e.vrf,
-        e.protocol,
-        e.protocol_number,
-        e.source_ip,
-        e.source_port,
-        e.private_ip,
-        e.private_port,
-        e.public_ip,
-        e.public_port,
-        e.public_port_start,
-        e.public_port_end,
-        e.destination_ip,
-        e.destination_port,
-        query.join(",")
-    )
-}
-
-fn query_ids(e: &CanonicalEvent) -> Vec<(String, String)> {
-    let mut ids: Vec<(String, String)> = e
-        .extensions
-        .iter()
-        .filter(|(k, _)| k.ends_with(".icmp_inside_id") || k.ends_with(".icmp_outside_id"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    ids.sort();
-    ids
-}
-
-/// One interval: start, end (unknown is `None`), `CREATE` ids, `DELETE` ids.
-type Interval = (Option<i64>, Option<i64>, Vec<String>, Vec<String>);
-
-/// Pairs session or port-block records by the rules of ADR 0033 decision 3, written independently of
-/// `search_core::sessions`: exact duplicates (same key, action and time) are one point; each `DELETE`, in time order,
-/// takes the latest unpaired `CREATE` at or before it; a `DELETE` with none has an unknown start, a `CREATE` never
-/// paired has no end; a record with no session time has neither.
-fn intervals(records: &[&CanonicalEvent]) -> Vec<Interval> {
-    let mut groups: BTreeMap<String, Vec<&CanonicalEvent>> = BTreeMap::new();
-    for e in records {
-        groups.entry(pairing_key(e)).or_default().push(e);
-    }
-    let mut out = Vec::new();
-    for list in groups.values() {
-        // (time, is_delete) -> ids
-        let mut points: BTreeMap<(i64, bool), Vec<String>> = BTreeMap::new();
-        for e in list {
-            let delete = e.nat_event_action == NatEventAction::Delete as i32;
-            let time = if delete {
-                e.session_end_utc.as_ref()
-            } else {
-                e.session_start_utc.as_ref()
-            };
-            match time {
-                Some(t) => points
-                    .entry((nanos(Some(t)), delete))
-                    .or_default()
-                    .push(e.event_id.clone()),
-                None if delete => out.push((None, None, Vec::new(), vec![e.event_id.clone()])),
-                None => out.push((None, None, vec![e.event_id.clone()], Vec::new())),
-            }
-        }
-        let mut creates: Vec<(i64, Vec<String>, bool)> = Vec::new();
-        let mut deletes: Vec<(i64, Vec<String>)> = Vec::new();
-        for ((time, delete), mut ids) in points {
-            ids.sort();
-            if delete {
-                deletes.push((time, ids));
-            } else {
-                creates.push((time, ids, false));
-            }
-        }
-        for (end, delete_ids) in deletes {
-            let latest = creates
-                .iter_mut()
-                .filter(|(start, _, used)| !used && *start <= end)
-                .max_by_key(|(start, _, _)| *start);
-            match latest {
-                Some((start, create_ids, used)) => {
-                    *used = true;
-                    out.push((Some(*start), Some(end), create_ids.clone(), delete_ids));
-                }
-                None => out.push((None, Some(end), Vec::new(), delete_ids)),
-            }
-        }
-        for (start, create_ids, used) in creates {
-            if !used {
-                out.push((Some(start), None, create_ids, Vec::new()));
-            }
-        }
-    }
-    out
-}
-
-/// An interval as an answer shows it: the fields of its first record (the first `CREATE`, else the first `DELETE`),
-/// the first subscriber any of its records logs, and every archive reference.
-fn session_of(
-    (start_ns, end_ns, create_ids, delete_ids): Interval,
-    by_id: &HashMap<&str, &CanonicalEvent>,
-) -> SessionResult {
-    let records: Vec<&CanonicalEvent> = create_ids
-        .iter()
-        .chain(&delete_ids)
-        .map(|id| by_id[id.as_str()])
-        .collect();
-    let first = records[0];
-    SessionResult {
-        tenant_id: first.tenant_id.clone(),
-        device_id: first.device_id.clone(),
-        device_hostname: first.device_hostname.clone(),
-        subscriber_ref: records
-            .iter()
-            .find(|e| !e.subscriber_ref.is_empty())
-            .map(|e| e.subscriber_ref.clone()),
-        private_ip: ip_of(&first.private_ip),
-        private_port: port_of(first.private_port),
-        public_ip: ip_of(&first.public_ip),
-        public_port: port_of(first.public_port),
-        public_port_start: port_of(first.public_port_start),
-        public_port_end: port_of(first.public_port_end),
-        destination_ip: ip_of(&first.destination_ip),
-        destination_port: port_of(first.destination_port),
-        protocol: first.protocol,
-        query_ids: query_ids(first),
-        start_ns,
-        end_ns,
-        create_ids,
-        delete_ids,
-        raw_archive_refs: records
-            .iter()
-            .filter(|e| !e.raw_archive_ref.is_empty())
-            .map(|e| e.raw_archive_ref.clone())
-            .collect(),
-    }
-}
-
-/// The answer a lookup must give, from the scan.
-fn expect(
-    index: &Index<'_>,
-    q: &ExactLookup,
-    tolerance: u32,
-    max_session_seconds: u32,
-) -> Expected {
-    let span = i64::from(tolerance) * NS;
-    let (from, to) = (q.time_ns - span, q.time_ns + span);
-    let reach = (i64::from(max_session_seconds) + CLOCK_SLACK_SECONDS) * NS;
-    let (session_from, session_to) = (from - reach, to + reach);
-    let with_blocks = q.protocol == TCP || q.protocol == UDP;
-    let asked = q.public_ports.unwrap_or((0, u16::MAX));
-    let mut out = Expected::default();
-    let (mut sessions, mut blocks) = (Vec::new(), Vec::new());
-    let Some(candidates) = index.by_ip.get(&canonical(q.public_ip)) else {
-        return out;
-    };
-    for s in candidates {
-        let e = &s.event;
-        // No lookup may name the self-test tenant (it is refused), so its rows are met when everything but the
-        // tenant matches: they show that matching rows were there and search left them out.
-        if !q.tenants.contains(&e.tenant_id) && s.class != Class::SelfTest {
-            continue;
-        }
-        let kind = EventType::try_from(e.event_type).unwrap_or(EventType::Unspecified);
-        let met = match kind {
-            EventType::NatTranslation => {
-                e.protocol == q.protocol
-                    && ports_hold(e.public_port, q.public_ports)
-                    && (from..=to).contains(&s.time_ns)
-                    && passes(&q.filters, &row_seen(&row_of(e)))
-            }
-            EventType::NatSession => {
-                e.protocol == q.protocol
-                    && ports_hold(e.public_port, q.public_ports)
-                    && (session_from..=session_to).contains(&s.time_ns)
-            }
-            EventType::NatPortBlock => {
-                with_blocks
-                    && (e.protocol == q.protocol || e.protocol == Protocol::Unspecified as i32)
-                    && block_holds(e, asked)
-                    && (session_from..=session_to).contains(&s.time_ns)
-            }
-            _ => false,
-        };
-        if !met {
-            continue;
-        }
-        if s.class != Class::Searchable {
-            *out.left_out.entry(s.class).or_default() += 1;
-            continue;
-        }
-        if s.flagged {
-            out.excluded += 1;
-            continue;
-        }
-        match kind {
-            EventType::NatTranslation => {
-                out.late_rows += u64::from(s.late);
-                out.rows.push(row_of(e));
-            }
-            EventType::NatSession => sessions.push(e),
-            _ => blocks.push(e),
-        }
-    }
-    let active = |(start, end, _, _): &Interval| {
-        start.is_none_or(|s| s <= to) && end.is_none_or(|e| e >= from)
-    };
-    for (records, target) in [
-        (sessions, &mut out.sessions),
-        (blocks, &mut out.port_blocks),
-    ] {
-        let by_id: HashMap<&str, &CanonicalEvent> =
-            records.iter().map(|e| (e.event_id.as_str(), *e)).collect();
-        for interval in intervals(&records).into_iter().filter(active) {
-            let found = session_of(interval, &by_id);
-            if passes(&q.filters, &session_seen(&found)) {
-                target.push(found);
-            }
-        }
-        target.sort_by(|a, b| (&a.create_ids, &a.delete_ids).cmp(&(&b.create_ids, &b.delete_ids)));
-    }
-    out.rows
-        .sort_by(|a, b| (a.event_time_ns, &a.row_id).cmp(&(b.event_time_ns, &b.row_id)));
-    out
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// Checking one lookup.
-
-#[derive(Debug, Default)]
-struct Tally {
-    lookups: u64,
-    rows: u64,
-    sessions: u64,
-    port_blocks: u64,
-    excluded: u64,
-    late_rows: u64,
-    left_out: BTreeMap<Class, u64>,
-    unknown_starts: u64,
-    open_ends: u64,
-    duplicates_merged: u64,
-    untimed: u64,
-    empty_answers: u64,
-}
-
-fn sorted(mut list: Vec<SessionResult>) -> Vec<SessionResult> {
-    list.sort_by(|a, b| (&a.create_ids, &a.delete_ids).cmp(&(&b.create_ids, &b.delete_ids)));
-    list
-}
-
-/// Says which ids differ, so a failure is readable without printing whole answers.
-fn differ<T: std::fmt::Debug>(
-    what: &str,
-    got: &[T],
-    want: &[T],
-    id: impl Fn(&T) -> String,
-) -> String {
-    let got_ids: Vec<String> = got.iter().map(&id).collect();
-    let want_ids: Vec<String> = want.iter().map(&id).collect();
-    let missing: Vec<&String> = want_ids
-        .iter()
-        .filter(|i| !got_ids.contains(i))
-        .take(5)
-        .collect();
-    let extra: Vec<&String> = got_ids
-        .iter()
-        .filter(|i| !want_ids.contains(i))
-        .take(5)
-        .collect();
-    let changed: Vec<String> = got
-        .iter()
-        .zip(want)
-        .filter(|(g, w)| format!("{g:?}") != format!("{w:?}"))
-        .take(1)
-        .map(|(g, w)| format!("got {g:?}\nwant {w:?}"))
-        .collect();
-    format!(
-        "{what}: {} given, {} expected; missing {missing:?}; extra {extra:?}; {}",
-        got.len(),
-        want.len(),
-        changed.join("")
-    )
+fn ns_of(t: &Timestamp) -> i64 {
+    t.seconds * NS + i64::from(t.nanos)
 }
 
 struct Run<'a> {
@@ -580,8 +87,8 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Runs one lookup and checks it against the oracle: the exact window, a complete answer, the same rows, sessions
-    /// and port blocks, and the same count of flagged rows left out.
+    /// Runs one lookup and checks it against the oracle (`search_oracle::compare`): the exact window, a complete
+    /// answer, the same rows, sessions and port blocks, and the same count of flagged rows left out.
     fn check(
         &mut self,
         search: &Searcher,
@@ -598,68 +105,21 @@ impl Run<'_> {
             .tolerance_seconds
             .unwrap_or(limits.default_tolerance_seconds);
         let want = expect(self.index, q, tolerance, limits.max_session_seconds);
-        let span = i64::from(tolerance) * NS;
-        assert_eq!(
-            (answer.from_ns, answer.to_ns, answer.tolerance_seconds),
-            (q.time_ns - span, q.time_ns + span, tolerance),
-            "seed {seed}, {what}: the window is exactly the time ± the tolerance, never widened ({q:?})"
-        );
-        let reach = (i64::from(limits.max_session_seconds) + CLOCK_SLACK_SECONDS) * NS;
-        assert_eq!(
-            (answer.session_read_from_ns, answer.session_read_to_ns),
-            (answer.from_ns - reach, answer.to_ns + reach),
-            "seed {seed}, {what}: the session read window"
-        );
+        let assumed = Limits {
+            default_tolerance_seconds: limits.default_tolerance_seconds,
+            max_session_seconds: limits.max_session_seconds,
+        };
+        let differences = compare(q, assumed, &Answer::from(&answer), &want);
         assert!(
-            answer.complete && answer.incomplete.is_empty() && answer.unavailable.is_empty(),
-            "seed {seed}, {what}: incomplete {:?}, unavailable {:?}",
-            answer.incomplete,
-            answer.unavailable
-        );
-        let id = |r: &ResultRow| r.row_id.clone();
-        let sid = |s: &SessionResult| format!("{:?}/{:?}", s.create_ids, s.delete_ids);
-        assert!(
-            answer.rows == want.rows,
+            differences.is_empty(),
             "seed {seed}, {what} {q:?}\n{}",
-            differ("rows", &answer.rows, &want.rows, id)
+            differences
+                .iter()
+                .map(|d| format!("{}: {}", d.kind.name(), d.detail))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
-        let (sessions, blocks) = (
-            sorted(answer.sessions.clone()),
-            sorted(answer.port_blocks.clone()),
-        );
-        assert!(
-            sessions == want.sessions,
-            "seed {seed}, {what} {q:?}\n{}",
-            differ("sessions", &sessions, &want.sessions, sid)
-        );
-        assert!(
-            blocks == want.port_blocks,
-            "seed {seed}, {what} {q:?}\n{}",
-            differ("port blocks", &blocks, &want.port_blocks, sid)
-        );
-        assert_eq!(
-            answer.excluded_rows, want.excluded,
-            "seed {seed}, {what}: flagged rows left out ({q:?})"
-        );
-        let t = &mut self.tally;
-        t.lookups += 1;
-        t.rows += want.rows.len() as u64;
-        t.sessions += want.sessions.len() as u64;
-        t.port_blocks += want.port_blocks.len() as u64;
-        t.excluded += want.excluded;
-        t.late_rows += want.late_rows;
-        for (class, n) in &want.left_out {
-            *t.left_out.entry(*class).or_default() += n;
-        }
-        for s in want.sessions.iter().chain(&want.port_blocks) {
-            t.unknown_starts += u64::from(s.start_ns.is_none() && s.end_ns.is_some());
-            t.open_ends += u64::from(s.start_ns.is_some() && s.end_ns.is_none());
-            t.untimed += u64::from(s.start_ns.is_none() && s.end_ns.is_none());
-            t.duplicates_merged += u64::from(s.create_ids.len() > 1 || s.delete_ids.len() > 1);
-        }
-        t.empty_answers += u64::from(
-            want.rows.is_empty() && want.sessions.is_empty() && want.port_blocks.is_empty(),
-        );
+        self.tally.add(&want);
         answer
     }
 }
@@ -696,35 +156,6 @@ fn searcher(db: &TestDb, limits: SearchLimits) -> Searcher {
 
 // ------------------------------------------------------------------------------------------------------------------
 // The generated dataset.
-
-/// SplitMix64: small, deterministic, and enough to spread fictional values.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-
-    fn int(&mut self, n: i64) -> i64 {
-        i64::try_from(self.below(u64::try_from(n).expect("positive"))).expect("fits")
-    }
-
-    fn chance(&mut self, percent: u64) -> bool {
-        self.below(100) < percent
-    }
-
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
-        items[usize::try_from(self.below(items.len() as u64)).expect("index")]
-    }
-}
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
@@ -1336,7 +767,7 @@ fn every_lookup_on_a_generated_dataset_equals_the_brute_force_scan() {
     let mut g = Rng(seed);
     let t = Templates::load();
     let (db, generated) = generated_db(&t, &mut g);
-    let stored = scan(&db);
+    let stored = scan_db(&db);
     let index = Index::new(&stored);
     let class_of = |id: &str| index.by_id.get(id).map(|s| s.class);
     let mut reader = db.reader();
@@ -1696,7 +1127,7 @@ fn every_golden_fixture_is_found_by_its_own_lookup_and_equals_the_brute_force_sc
     assert_eq!(events.len(), 51, "41 MikroTik and 10 BNG events");
     events.sort_by_key(|e| nanos(e.receive_time_utc.as_ref()));
     db.write("w1", events, true);
-    let stored = scan(&db);
+    let stored = scan_db(&db);
     assert_eq!(stored.len(), 51);
     assert!(stored.iter().all(|s| s.class == Class::Searchable));
     let index = Index::new(&stored);
@@ -1717,7 +1148,7 @@ fn every_golden_fixture_is_found_by_its_own_lookup_and_equals_the_brute_force_sc
             e.session_start_utc
                 .as_ref()
                 .or(e.session_end_utc.as_ref())
-                .map_or(s.time_ns, |t| nanos(Some(t)))
+                .map_or(s.time_ns, ns_of)
         } else {
             s.time_ns
         };

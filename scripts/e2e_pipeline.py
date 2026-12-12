@@ -540,10 +540,12 @@ def clean(report, verify=None):
     return good and (verify is None or verify["passed"])
 
 
-def interrupted(workspace, lines, name, interrupt, check=None, **options):
+def interrupted(workspace, lines, name, interrupt, check=None, fresh=False, **options):
     p = Pipeline(workspace, **options)
     p.start_services()
     p.stack.synth(lines, repeat_percent=0)
+    if fresh:
+        fresh_synth(p)
     thread, holder = e.background_send(p.stack, e.interruption_rate(lines))
     time.sleep(6)
     progress(f"{name}: injecting the failure")
@@ -870,6 +872,95 @@ def check_search(p):
     return problems, seen
 
 
+# Part 2.3c2: isp-search-oracle. The catalog goes to the collector's memory-only /data, so a real sample's never
+# leaves memory. The client runs as search.allowed_uids' uid with root's group, which owns the socket in this stack
+# (isp-search-clients in production); isp-search never allows root.
+ORACLE_CATALOG = "/data/oracle/catalog.tsv"
+ORACLE_UID = 985
+
+
+# isp-replay synth stamps every line with this RFC 3164 date and hour (no year).
+SYNTH_STAMP = "Nov 19 00:"
+
+
+def fresh_synth(p):
+    """Part 2.3c2: the synth's fixed date is now weeks behind the receive time, beyond the 1-day late window, so
+    monitor-mode admission flags every row (ADMISSION_WOULD_QUARANTINE) and search rightly returns none of them.
+    For the scenarios that check search, the lines are moved to the hour two hours before now in the routers' own
+    zone, as the BNG fixtures are moved to the run's clock: late arrivals, not admission failures."""
+    zones = set(re.findall(r"^\s+timezone: (\S+)", (p.cfg / "devices.yaml").read_text(), re.M))
+    if len(zones) != 1:
+        raise e.Failure(f"fresh_synth needs one router time zone, found {sorted(zones)}")
+    base = datetime.datetime.now(zoneinfo.ZoneInfo(zones.pop())) - datetime.timedelta(hours=2)
+    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+    stamp = f"{months[base.month - 1]} {base.day:>2} {base.hour:02}:"
+    e.shell(p.stack.sender, f"find /work/synth -name '*.log' -exec sed -i 's/^{SYNTH_STAMP}/{stamp}/' {{}} +")
+    left = int(e.shell(p.stack.sender, f"cat $(find /work/synth -name '*.log') | grep -c '^{SYNTH_STAMP}' || true")[1]
+               .strip() or 0)
+    if left:
+        raise e.Failure(f"fresh_synth left {left} lines with the old date")
+
+
+def put_large_text(container, path, text, piece=48 * 1024):
+    """put_text in pieces: one shell argument may hold at most 128 KiB."""
+    e.shell(container, f"mkdir -p \"$(dirname {path})\"; : > {path}")
+    for start in range(0, len(text), piece):
+        encoded = base64.b64encode(text[start:start + piece].encode()).decode()
+        e.shell(container, f"printf %s {encoded} | base64 -d >> {path}")
+
+
+def unmet(report, need):
+    """The checks in `need` (group/outcome) that no lookup of the oracle's report passed."""
+    checks = report.get("checks", {})
+    return [f"oracle: no lookup met {name}" for name in need
+            if not checks.get(name.split("/")[0], {}).get(name.split("/")[1], {}).get("passed")]
+
+
+def check_oracle(p, need=(), lookups=200, seed=1, counts_only=False):
+    """Part 2.3c2: isp-search over its socket against a brute-force scan of the same files. Every answer must equal
+    the oracle's; each sampled row and session record must be found by its own lookup unless search must leave it out;
+    a row on a window bound is found and one nanosecond outside it is not; repeated identical lines come back as
+    separate rows; a lookup naming the self-test tenant is refused. `need` names checks this scenario must have met
+    (group/outcome, from the report's "checks"). With counts_only, nothing but counts leaves the containers."""
+    code, catalog = e.execute(p.postgres, ["psql", "-U", ADMIN, "-d", DATABASE, "-At", "-F", "\t", "-c",
+                                           "SELECT relative_path, status, tenant_id, is_late FROM isp_catalog.segments"],
+                              streams=(1,), check=False)
+    if code != 0:
+        return ["oracle: the catalog could not be read"], {}
+    put_large_text(p.collector, ORACLE_CATALOG, catalog)
+    config = (p.cfg / "pipeline.yaml").read_text()
+    section = config[config.index("\nsearch:"):]
+
+    def setting(name):
+        """One of isp-search's own settings, so the oracle assumes exactly what the service runs with."""
+        return re.search(rf"^  {name}: (\d+)", section, re.M).group(1)
+
+    before = gauge_sum(p.http(SEARCH_PORT, "/metrics")[1], "isp_search_answers_total")
+    command = ["/isp/isp-search-oracle", "check", "--data", "/data/parquet", "--catalog", ORACLE_CATALOG,
+               "--socket", SEARCH_SOCKET, "--client-uid", str(ORACLE_UID), "--client-gid", "0",
+               "--lookups", str(lookups), "--seed", str(seed),
+               "--default-tolerance-seconds", setting("default_tolerance_seconds"),
+               "--max-tolerance-seconds", setting("max_tolerance_seconds"),
+               "--max-session-hours", setting("max_session_hours")] + (["--counts-only"] if counts_only else [])
+    code, output = e.execute(p.collector, command, check=False, timeout=1800)
+    lines = output.strip().splitlines()
+    report = next((json.loads(line) for line in reversed(lines) if line.startswith("{")), None)
+    if report is None:
+        return [f"oracle: no report (exit {code})"], {}
+    problems = []
+    if code != 0 or not report.get("passed"):
+        problems.append("oracle: " + json.dumps({k: report.get(k) for k in (
+            "error", "lookups", "answers_equal", "differences", "statuses_other_than_200", "undecodable_answers",
+            "oracle_disagrees_with_plan", "self_test_tenant_refused")}))
+        if not counts_only:
+            problems.append("oracle details: " + "\n".join(line for line in lines if not line.startswith("{"))[:4000])
+    problems += unmet(report, need)
+    answers = gauge_sum(p.http(SEARCH_PORT, "/metrics")[1], "isp_search_answers_total") - before
+    if report.get("passed") and answers != report.get("lookups"):
+        problems.append(f"oracle: isp_search_answers_total rose by {answers}, not {report.get('lookups')}")
+    return problems, report
+
+
 def kill_worker(p, kills=3):
     """Repeated SIGKILL while transactions are running."""
     committed = 0
@@ -903,8 +994,12 @@ def kill_writer(p):
     return {"open_files_at_kill": open_files, "temp_files_moved_aside": p.writer_counter("superseded_temp_files")}
 
 
-def check_writer(_p, _report, extra):
-    return extra["open_files_at_kill"] > 0 and extra["temp_files_moved_aside"] >= extra["open_files_at_kill"], {}
+def check_writer(p, _report, extra):
+    # Part 2.3c2: after the crash and the replay, every answer still equals the scan (the moved-aside files included),
+    # so each replayed row is returned once.
+    oracle_problems, oracle = check_oracle(p, need=("own_rows/found",))
+    moved = extra["open_files_at_kill"] > 0 and extra["temp_files_moved_aside"] >= extra["open_files_at_kill"]
+    return moved and not oracle_problems, {"oracle_problems": oracle_problems, "oracle": oracle}
 
 
 def receiver_kill(p):
@@ -1299,6 +1394,7 @@ def scenario_clean(workspace, lines):
     p = Pipeline(workspace)
     p.start_services()
     made = p.stack.synth(lines, repeat_percent=5, unknown_lines=20)
+    fresh_synth(p)
     unknown = sum(count for name, count in made["per_router"].items() if not re.fullmatch(r"EXAMPLE-R\d+", name))
     sent = p.stack.send()
     report, verify = p.finish()
@@ -1311,6 +1407,9 @@ def scenario_clean(workspace, lines):
     endpoint_problems += sample_problems
     search_problems, search = check_search(p)
     endpoint_problems += search_problems
+    oracle_problems, oracle = check_oracle(p, need=("own_rows/found", "bounds/on_the_bound", "bounds/one_ns_outside",
+                                                    "repeated_lines/all_returned", "random/compared"))
+    endpoint_problems += oracle_problems
     # A clean stop: SIGTERM, the last checkpoint commits, and nothing changes afterwards.
     started = time.time()
     for name in ("worker", "writer0", "writer1"):
@@ -1321,7 +1420,7 @@ def scenario_clean(workspace, lines):
     return e.result("clean run", clean(report, verify) and exact and unknown > 0 and stopped_clean
                     and not endpoint_problems, endpoint_problems=endpoint_problems, counters=moved,
                     sent=sent["lines"], unknown_sender_lines=unknown, graceful_stop_seconds=stop_seconds,
-                    monitor_samples=samples, search=search,
+                    monitor_samples=samples, search=search, oracle=oracle,
                     **p.column_costs(), **summary(report, verify))
 
 
@@ -1936,8 +2035,14 @@ def scenario_fixtures(workspace, _lines):
         archive = p.stack.archive_lines()
         one_output_each = report["parsed"] + report["quarantined"] == archive \
             and archive >= sent["lines"] + sent_bng["lines"]
-        good = clean(report, verify) and every_row and one_output_each and sent["lines"] == lines and bng_exact
-        return e.result("golden fixtures end to end", good, fixture_lines=lines, sent=sent["lines"],
+        # Part 2.3c2: over isp-search's socket, each BNG session record (moved to the run's clock) is found by its own
+        # lookup. The MikroTik fixtures keep their own dates (some test the clock checks), weeks behind the receive
+        # time, so monitor-mode admission flags their rows and search must leave each one out.
+        oracle_problems, oracle = check_oracle(p, need=("own_records/found", "own_rows/flagged", "random/compared"))
+        good = clean(report, verify) and every_row and one_output_each and sent["lines"] == lines and bng_exact \
+            and not oracle_problems
+        return e.result("golden fixtures end to end", good, oracle_problems=oracle_problems, oracle=oracle,
+                        fixture_lines=lines, sent=sent["lines"],
                         drain_markers=p.stack.nudged, expected_events=expected_events,
                         expected_quarantined=expected_quarantined, every_row_byte_exact=every_row,
                         bng_exact=bng_exact, bng_expected=bng, bng_got=got_bng, nat_session_rows=session_rows,
@@ -1952,13 +2057,17 @@ def scenario_identical(workspace, lines):
     p = Pipeline(workspace)
     p.start_services()
     p.stack.synth(lines, repeat_percent=0)
+    fresh_synth(p)
     first = p.stack.send()
     second = p.stack.send()
     report, verify = p.finish()
     total = first["lines"] + second["lines"]
     kept = report["parsed"] + report["quarantined"] == total + p.stack.nudged
-    return e.result("identical lines stay", clean(report, verify) and kept and report["repeated_id_copies"] == 0,
-                    sent=total, **summary(report, verify))
+    # Part 2.3c2: search returns each identical line as its own row.
+    oracle_problems, oracle = check_oracle(p, need=("own_rows/found", "repeated_lines/all_returned"))
+    return e.result("identical lines stay", clean(report, verify) and kept and report["repeated_id_copies"] == 0
+                    and not oracle_problems, sent=total, oracle_problems=oracle_problems, oracle=oracle,
+                    **summary(report, verify))
 
 
 def scenario_repeated_ids(workspace, lines):
@@ -2147,7 +2256,25 @@ def scenario_real(workspace, sample, mode="monitor"):
     p.drain()
     report = p.reconcile(archive=True)
     verify = p.verify_raw(20000)
-    return e.result(f"real sample, {mode}", clean(report, verify), sent=sent["lines"],
+    # Part 2.3c2: the oracle over isp-search's socket on the real rows, counts only.
+    progress("real sample: the search oracle")
+    # What it can show depends on the sample's age. Rows search may return must be found; flagged rows (monitor mode,
+    # lines older than the 1-day late window) must be left out; lines older than enforce mode's 30-day window are
+    # all quarantined, so nothing is searchable and only the self-test refusal is left to check.
+    oracle_problems, oracle = check_oracle(p, lookups=300, counts_only=True)
+    stored, flagged = oracle.get("rows_stored", 0), oracle.get("flagged_rows", 0)
+    if stored > flagged:
+        need = ("own_rows/found", "bounds/on_the_bound", "bounds/one_ns_outside")
+        shown = "rows found and left out"
+    elif stored:
+        need = ("own_rows/flagged",)
+        shown = "every stored row is flagged, so each must be left out; no row can be found"
+    else:
+        need = ()
+        shown = "nothing is searchable (every line quarantined), so no row can be found"
+    oracle_problems += unmet(oracle, need)
+    return e.result(f"real sample, {mode}", clean(report, verify) and not oracle_problems,
+                    oracle_problems=oracle_problems, oracle_shows=shown, oracle=oracle, sent=sent["lines"],
                     send_seconds=round(sent_seconds, 1), send_mb_per_min=round(sent["megabytes_per_minute"]),
                     all_searchable_within_seconds=round(searchable_seconds, 1), **p.column_costs(),
                     **summary(report, verify), raw_in_named_file=verify["in_named_file"],
@@ -2209,7 +2336,7 @@ def main():
         "overlap": lambda w: scenario_overlap(w, lines),
         "worker-kill": lambda w: interrupted(w, lines, "worker killed mid-batch", kill_worker, check_worker),
         "writer-kill": lambda w: interrupted(w, lines, "writer killed mid-file", kill_writer, check_writer,
-                                             config_changes=WRITER_KILL_CONFIG),
+                                             fresh=True, config_changes=WRITER_KILL_CONFIG),
         "receiver-kill": lambda w: interrupted(w, lines, "receiver killed", receiver_kill, check_receiver),
         "rebalance": lambda w: interrupted(w, lines, "worker rebalance", rebalance, check_rebalance),
         "kafka-restart": lambda w: scenario_kafka_restart(w, lines),

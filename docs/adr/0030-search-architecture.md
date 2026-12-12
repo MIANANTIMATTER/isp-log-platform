@@ -184,6 +184,62 @@
     - **Found by the test, in the test's own generator, not in search:** two later sessions could reuse one key and
       overlap, which a real NAT cannot do and no pairing can tell apart. Each key is now used again only after its
       latest session ended.
+  - **2.3c2:** the same oracle against the real service, over its socket, on data that went through the whole
+    pipeline, and on the real sample with counts only.
+    - **`crates/search-oracle`** (development only, never packaged; the RPM lists its binaries) holds the oracle
+      model, moved out of 2.3c1's test so that both use one copy. It also has:
+      - `isp-search`'s JSON, written and read independently of `search-service`. Decoding also checks each answer
+        against itself: every RFC 3339 time against its nanoseconds, every count against its list, and `start_known`
+        and `ended` against the bounds.
+      - a lookup planner;
+      - the binary `isp-search-oracle`, built by `make build-static` for the pipeline suite only.
+    - **`isp-search-oracle check`**, inside the pipeline's collector:
+      - scans `/data/parquet` whole against a dump of `isp_catalog.segments`, kept in the container's memory-only
+        `/data`;
+      - plans lookups from the stored rows:
+        - each sampled row and session record by its own lookup, expected found unless search must leave it out;
+        - the window's bounds, to the nanosecond;
+        - repeated identical lines;
+        - random lookups;
+        - one lookup naming `_selftest`, which must be refused;
+      - sends them through a child process running as `search.allowed_uids`' uid (985), never root, with the
+        socket's group (`isp-search-clients` in production; root's group in the test stack);
+      - compares every answer with the oracle's.
+      - It reports counts only. `--counts-only` keeps every value out of all output, errors included.
+    - **In the pipeline suite**, after the data is final:
+      - **clean run:** each sampled row found, bounds, repeated identical lines, random lookups;
+      - **identical lines:** each copy returned as its own row;
+      - **writer killed mid-file:** the crashed writer's partial files under `.superseded/` are scanned (counted as
+        unreadable), and each replayed row is returned once;
+      - **golden fixtures:** each BNG session record found by its own lookup; the MikroTik fixtures keep their own
+        dates, so their rows are flagged and left out (below);
+      - **the real sample** in monitor and enforce mode.
+      - `isp_search_answers_total` rises by exactly the number of lookups.
+    - **Found by the oracle, in the test data, not in search:** `isp-replay synth` stamps every line
+      "Nov 19 00:mm:ss" (RFC 3164 has no year). On a run weeks later that is beyond the 1-day late window, so
+      monitor-mode admission flags every synthetic row `ADMISSION_WOULD_QUARANTINE`, and search rightly returns none.
+      Phase 1's pipeline checks never looked at the flags.
+      - The scenarios that check search now move the synth lines to two hours before the run, in the routers' zone,
+        as the BNG fixtures already were.
+      - The other scenarios keep the fixed date, which none of their checks depends on.
+    - **The real sample** (920,806 lines, read-only, sent only into memory-only containers; counts only, 12 Dec
+      2026):
+      - **Monitor mode:** 920,504 rows in 23 segments (302 lines quarantined `UNKNOWN_DEVICE`). Every row is flagged:
+        the lines are weeks behind the receive time, beyond the 1-day late window.
+        - The oracle's 600 lookups (300 sampled rows, 300 random) gave every answer equal to the scan. Each sampled
+          row was left out, and each answer's count of rows left out matched the scan's: 54.6 and 58.0 million over
+          the 600 answers in two runs (segment boundaries differ between runs, so different rows are sampled).
+        - The scan took 20–21 s and the lookups 125–188 s.
+        - The run reconciles with 0 unexplained, and 20,000 of 20,000 sampled rows match the archive byte for byte.
+      - **Enforce mode:** every line is quarantined: 919,898 `CLOCK_SKEW`, 606 `NAT_POOL_MISMATCH` and 302
+        `UNKNOWN_DEVICE`, with 0 unexplained. The lines are now older than the late window's 30-day maximum, so
+        nothing is searchable and no real row can be found.
+        - The oracle has nothing to compare; it checks only that `_selftest` is refused.
+        - **The run reports failed:** with nothing stored, the archive byte check has no row to sample, and
+          `verify-raw` passes only when it sampled at least one. That check is left strict, because it is the
+          archive check, until the owner decides.
+      - **Not shown on real data:** a real row found by its own lookup. That needs a sample younger than the late
+        window (a fresh export), or the pilot.
 
 ## Owner decisions (11 Dec 2026)
 

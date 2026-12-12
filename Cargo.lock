@@ -2102,9 +2102,23 @@ dependencies = [
  "pbjson-types",
  "postgres",
  "rustix",
+ "search-oracle",
  "segment-writer",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "search-oracle"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "jiff",
+ "parquet",
+ "pbjson-types",
+ "search-core",
+ "segment-writer",
+ "serde_json",
 ]
 
 [[package]]

@@ -483,6 +483,18 @@ python3 scripts/e2e_pipeline.py --bin-dir target/x86_64-unknown-linux-musl/relea
   --report ~/isp-handoff/phase-1.9/results/real.json
 ```
 
+**The search oracle (part 2.3c2, ADR 0030).** `make build-static` also builds `isp-search-oracle`, a development
+tool that is never packaged. The clean, identical-lines, writer-kill, golden-fixtures and real-sample runs use it
+once the data is final. It scans every stored Parquet file, plans lookups, asks `isp-search` over its socket as the
+allowed uid (985), and requires every answer to equal the scan. On the real sample it runs with `--counts-only`, so
+nothing but counts leaves the containers.
+
+**The real sample's age (12 Dec 2026):** its lines are now older than the late window's 30-day maximum. Monitor
+mode flags every row, and enforce mode, even with that maximum, quarantines every line as `CLOCK_SKEW`. Both runs
+still reconcile with 0 unexplained, and in monitor mode the oracle still compares every answer. The enforce run
+reports failed, because with nothing stored the archive byte check (`verify-raw`) has no row to sample. No real row
+can be found until a fresh export is used.
+
 The PostgreSQL image is `postgres:18.7@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a`,
 the same pin as the dev service. The test password is random per run and exists only inside the containers.
 

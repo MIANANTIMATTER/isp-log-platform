@@ -1,0 +1,28 @@
+[package]
+name = "search-oracle"
+version = "0.1.0"
+description = "DEV ONLY: the search oracle (Phase 2 part 2.3c, ADR 0030): exact lookups checked against a brute-force scan."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Never packaged (the RPM lists its binaries). `make build-static` builds `isp-search-oracle` only so that the
+# pipeline suite can run it inside its throwaway containers.
+
+[lib]
+name = "search_oracle"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isp-search-oracle"
+path = "src/main.rs"
+
+[dependencies]
+common.workspace = true
+jiff.workspace = true
+parquet.workspace = true
+pbjson-types.workspace = true
+search-core.workspace = true
+segment-writer.workspace = true
+serde_json.workspace = true
