@@ -19,6 +19,7 @@ struct Doc {
     writer_service: Option<Listen>,
     quarantine_store: Option<Listen>,
     search: Option<Listen>,
+    api: Option<Listen>,
     segments: Segments,
     monitor: Option<MonitorDoc>,
     kafka: Option<Kafka>,
@@ -266,6 +267,13 @@ impl MonitorSettings {
                 partitions: 0,
             });
         }
+        if let Some(api) = doc.api {
+            targets.push(Target {
+                name: "isp-api".to_owned(),
+                address: loopback(&api.metrics_listen, "api.metrics_listen")?,
+                partitions: 0,
+            });
+        }
         if targets.is_empty() {
             return Err(MonitorError::Config(
                 "no service to monitor: configure forward, worker or writer_service".to_owned(),
@@ -442,6 +450,15 @@ monitoring: {notify_groups: {noc: [noc@isp.example]}}
         );
         assert!(
             MonitorSettings::parse(&search.replace("127.0.0.1:9640", "192.0.2.1:9640")).is_err()
+        );
+        // Part 2.4a2a: isp-api from its own api.metrics_listen (its monitoring listener, never its API one).
+        let api = search.clone()
+            + "api: {listen: '127.0.0.1:9660', metrics_listen: '127.0.0.1:9650', log_level: info}\n";
+        let settings_with_api = MonitorSettings::parse(&api).expect("api");
+        let last = settings_with_api.targets.last().expect("a target");
+        assert_eq!((last.name.as_str(), last.address.port()), ("isp-api", 9650));
+        assert!(
+            MonitorSettings::parse(&api.replace("127.0.0.1:9650", "[2001:db8::1]:9650")).is_err()
         );
         let catalog =
             "catalog: {host: 127.0.0.1, port: 5432, database: isp_log_catalog, sslmode: disable}\n";

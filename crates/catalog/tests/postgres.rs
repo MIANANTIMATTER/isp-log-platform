@@ -122,7 +122,11 @@ impl TestDb {
 
     /// A login that holds only the given group role.
     fn login(&self, group: &str) -> Client {
-        let user = format!("it_{group}");
+        self.login_as(&format!("it_{group}"), &[group])
+    }
+
+    /// The login `user`, a member of the given group roles, as the deploy creates each service's login.
+    fn login_as(&self, user: &str, groups: &[&str]) -> Client {
         let mut admin = self.admin();
         admin
             .batch_execute(&format!(
@@ -132,11 +136,12 @@ impl TestDb {
                     END IF;
                  END $$;
                  ALTER ROLE {user} PASSWORD '{}';
-                 GRANT {group} TO {user};",
-                pg_password()
+                 GRANT {} TO {user};",
+                pg_password(),
+                groups.join(", ")
             ))
             .expect("login role");
-        self.config_for(&self.name, &user).connect().expect("login")
+        self.config_for(&self.name, user).connect().expect("login")
     }
 
     fn add_tenant(&self) {
@@ -231,7 +236,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 16));
+    assert_eq!((again.applied, again.version), (0, 17));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -274,7 +279,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (16, 16));
+    assert_eq!((report.applied, report.version), (17, 17));
 }
 
 #[test]
@@ -754,6 +759,235 @@ fn roles_have_least_privilege() {
         "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('other')",
     ] {
         denied(&mut auditor, sql);
+    }
+}
+
+/// Every privilege `role` holds in this database: on the database, the three schemas, each table, view and
+/// sequence in them (whole-table, then any column privilege beyond it), and each function, plus its role
+/// attributes and the groups it is a member of. Through PUBLIC and membership too, as PostgreSQL checks them.
+fn privileges(db: &TestDb, role: &str) -> BTreeSet<String> {
+    let sql = "
+        SELECT 'database:' || p FROM unnest(ARRAY['CONNECT', 'CREATE', 'TEMPORARY']) AS p
+            WHERE has_database_privilege($1, current_database(), p)
+        UNION ALL
+        SELECT 'schema ' || n || ':' || p
+            FROM unnest(ARRAY['isp_catalog', 'isp_monitor', 'public']) AS n, unnest(ARRAY['USAGE', 'CREATE']) AS p
+            WHERE has_schema_privilege($1, n, p)
+        UNION ALL
+        SELECT ns.nspname || '.' || c.relname || ':' || p
+            FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+                 unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
+            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+              AND has_table_privilege($1, c.oid, p)
+        UNION ALL
+        SELECT ns.nspname || '.' || c.relname || '.' || a.attname || ':' || p
+            FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped,
+                 unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
+            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+              AND has_column_privilege($1, c.oid, a.attnum, p) AND NOT has_table_privilege($1, c.oid, p)
+        UNION ALL
+        SELECT ns.nspname || '.' || c.relname || ':' || p
+            FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+                 unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p
+            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public') AND c.relkind = 'S'
+              AND has_sequence_privilege($1, c.oid, p)
+        UNION ALL
+        SELECT ns.nspname || '.' || f.proname || '():EXECUTE'
+            FROM pg_proc f JOIN pg_namespace ns ON ns.oid = f.pronamespace
+            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public')
+              AND has_function_privilege($1, f.oid, 'EXECUTE')
+        UNION ALL
+        SELECT 'attribute:' || a FROM pg_roles r,
+            LATERAL (VALUES ('login', r.rolcanlogin), ('superuser', r.rolsuper), ('createdb', r.rolcreatedb),
+                            ('createrole', r.rolcreaterole), ('replication', r.rolreplication),
+                            ('bypassrls', r.rolbypassrls)) AS v(a, held)
+            WHERE r.rolname = $1 AND held
+        UNION ALL
+        SELECT 'member of:' || g.rolname FROM pg_auth_members m
+            JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles r ON r.oid = m.member
+            WHERE r.rolname = $1";
+    db.admin()
+        .query(sql, &[&role])
+        .expect("privileges")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|&s| s.to_owned()).collect()
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_api_roles_hold_exactly_their_privileges() {
+    // Part 2.4a2a (ADR 0031, decision 11): migration 17. Any later grant to these roles must change this test.
+    let db = TestDb::new("apigrants");
+    assert_eq!(
+        privileges(&db, "api_reader"),
+        set(&[
+            "database:CONNECT",
+            "schema isp_catalog:USAGE",
+            "schema isp_monitor:USAGE",
+            "isp_catalog.device_audit:SELECT",
+            "isp_catalog.devices:SELECT",
+            "isp_catalog.inventory_versions:SELECT",
+            "isp_catalog.searchable_segment_ip_ranges:SELECT",
+            "isp_catalog.searchable_segments:SELECT",
+            "isp_catalog.tenants:SELECT",
+            "isp_monitor.alert_events:SELECT",
+            "isp_monitor.minute_summaries:SELECT",
+            "isp_monitor.open_alerts:SELECT",
+            "isp_monitor.rules_reloads:SELECT",
+            "isp_monitor.samples:SELECT",
+            "isp_monitor.series:SELECT",
+        ])
+    );
+    assert_eq!(
+        privileges(&db, "api_identity"),
+        set(&[
+            "database:CONNECT",
+            "schema isp_catalog:USAGE",
+            "isp_catalog.roles:SELECT",
+            "isp_catalog.user_roles:SELECT",
+            "isp_catalog.users:INSERT",
+            "isp_catalog.users:SELECT",
+            "isp_catalog.users.status:UPDATE",
+        ])
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: make test-integration"]
+fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
+    // Part 2.4a2a (ADR 0031, decision 11), on a catalog with Phase 1 data: a registered segment, a loaded
+    // inventory and alert history. isp-api's login is a member of both roles, as the deploy creates it (2.10).
+    let db = TestDb::new("apiroles");
+    db.add_tenant();
+    db.publish_registered();
+    let file = InventoryFile::new(&db);
+    sync_inventory(&mut db.login("catalog_admin"), &file.load(), "alice", false)
+        .expect("inventory");
+    db.login("monitor_writer")
+        .batch_execute(
+            "INSERT INTO isp_monitor.alert_events (occurred_at, kind, announced, rule_id, alert, subject,
+                 severity, summary)
+             VALUES (now(), 'fired', true, 'pipeline_down', 'PipelineDown', 'isp-forward', 'critical',
+                 'isp-forward is not ready: no answer');
+             INSERT INTO isp_monitor.open_alerts (rule_id, subject, alert, state, severity, notify, summary,
+                 since_at, announced_at)
+             VALUES ('pipeline_down', 'isp-forward', 'PipelineDown', 'firing', 'critical', '{noc}', 'x', now(),
+                 now());",
+        )
+        .expect("alert history");
+
+    let mut api = db.login_as("it_isp_api", &["api_reader", "api_identity"]);
+    let mut both = set(&[
+        "attribute:login",
+        "member of:api_identity",
+        "member of:api_reader",
+    ]);
+    both.extend(privileges(&db, "api_reader"));
+    both.extend(privileges(&db, "api_identity"));
+    assert_eq!(
+        privileges(&db, "it_isp_api"),
+        both,
+        "the login holds what its two groups hold, and nothing of its own"
+    );
+    // It reads what the owner reads, and there is something to read.
+    for (relation, has_rows) in [
+        ("isp_catalog.searchable_segments", true),
+        ("isp_catalog.searchable_segment_ip_ranges", true),
+        ("isp_catalog.tenants", true),
+        ("isp_catalog.devices", true),
+        ("isp_catalog.inventory_versions", true),
+        ("isp_catalog.device_audit", true),
+        ("isp_catalog.roles", true),
+        ("isp_catalog.users", false),
+        ("isp_catalog.user_roles", false),
+        ("isp_monitor.alert_events", true),
+        ("isp_monitor.open_alerts", true),
+        ("isp_monitor.series", false),
+        ("isp_monitor.samples", false),
+        ("isp_monitor.minute_summaries", false),
+        ("isp_monitor.rules_reloads", false),
+    ] {
+        let sql = format!("SELECT count(*) FROM {relation}");
+        let seen: i64 = api.query_one(&sql, &[]).expect(relation).get(0);
+        assert_eq!(seen, db.count(&sql), "{relation}");
+        assert_eq!(seen > 0, has_rows, "{relation}");
+    }
+    // Accounts: it creates a user and disables and enables it.
+    api.batch_execute(
+        "INSERT INTO isp_catalog.users (username) VALUES ('ex-operator');
+         UPDATE isp_catalog.users SET status = 'disabled' WHERE username = 'ex-operator';
+         UPDATE isp_catalog.users SET status = 'active' WHERE username = 'ex-operator';",
+    )
+    .expect("accounts");
+    assert_eq!(
+        db.count("SELECT count(*) FROM isp_catalog.users WHERE username = 'ex-operator' AND status = 'active'"),
+        1
+    );
+    for sql in [
+        // Accounts beyond status, role assignments and the role list.
+        "UPDATE isp_catalog.users SET username = 'renamed'",
+        "UPDATE isp_catalog.users SET user_id = gen_random_uuid()",
+        "DELETE FROM isp_catalog.users",
+        "TRUNCATE isp_catalog.users CASCADE",
+        "INSERT INTO isp_catalog.user_roles (user_id, role_name)
+             SELECT user_id, 'platform_admin' FROM isp_catalog.users",
+        "DELETE FROM isp_catalog.user_roles",
+        "INSERT INTO isp_catalog.roles (role_name, description) VALUES ('owner', 'x')",
+        // Segment rows, quarantine contents, checkpoints, the old audit table and the migrations.
+        "SELECT * FROM isp_catalog.segments",
+        "SELECT * FROM isp_catalog.segment_ip_ranges",
+        "SELECT * FROM isp_catalog.segment_input_ranges",
+        "SELECT * FROM isp_catalog.quarantine_files",
+        "SELECT * FROM isp_catalog.quarantined_records",
+        "SELECT * FROM isp_catalog.quarantine_replays",
+        "SELECT * FROM isp_catalog.writer_checkpoints",
+        "SELECT * FROM isp_catalog.writer_stream_positions",
+        "SELECT * FROM isp_catalog.parser_versions",
+        "SELECT * FROM isp_catalog.search_audit",
+        "INSERT INTO isp_catalog.search_audit (actor_user_id, tenant_id, request_id, criteria, outcome)
+             SELECT user_id, 'tenant-example', gen_random_uuid(), '{}', 'success' FROM isp_catalog.users",
+        "SELECT * FROM isp_catalog.schema_migrations",
+        // The inventory and the monitor's history, which it only reads.
+        "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('other')",
+        "UPDATE isp_catalog.tenants SET status = 'disabled'",
+        "UPDATE isp_catalog.devices SET enabled = false",
+        "DELETE FROM isp_catalog.devices",
+        "INSERT INTO isp_monitor.alert_events (occurred_at, kind, announced, rule_id, alert, subject, severity,
+             summary) VALUES (now(), 'fired', true, 'r1', 'Alert', 's', 'critical', '')",
+        "UPDATE isp_monitor.open_alerts SET ack_by = 'ex-operator', ack_at = now()",
+        "DELETE FROM isp_monitor.open_alerts",
+        "DELETE FROM isp_monitor.samples",
+        // No new objects anywhere.
+        "CREATE TABLE isp_catalog.x (id int)",
+        "CREATE TABLE isp_monitor.x (id int)",
+        "CREATE TABLE public.x (id int)",
+        "CREATE TEMP TABLE x (id int)",
+    ] {
+        denied(&mut api, sql);
+    }
+
+    // Each role alone has only its half.
+    let mut reader = db.login("api_reader");
+    for sql in [
+        "SELECT * FROM isp_catalog.users",
+        "SELECT * FROM isp_catalog.user_roles",
+        "INSERT INTO isp_catalog.users (username) VALUES ('ex-reader')",
+    ] {
+        denied(&mut reader, sql);
+    }
+    let mut identity = db.login("api_identity");
+    for sql in [
+        "SELECT * FROM isp_catalog.searchable_segments",
+        "SELECT * FROM isp_catalog.devices",
+        "SELECT * FROM isp_monitor.alert_events",
+    ] {
+        denied(&mut identity, sql);
     }
 }
 
@@ -1246,7 +1480,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=16 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=17 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

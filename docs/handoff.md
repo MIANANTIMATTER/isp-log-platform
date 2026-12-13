@@ -1,6 +1,6 @@
-# Handoff: Phase 2, part 2.4a1 (the isp-api skeleton in Go); next 2.4a2 (database roles) after the owner's "go"
+# Handoff: Phase 2, part 2.4a2a (isp-api's database roles); next 2.4a2b (isp-api on PostgreSQL) after the owner's "go"
 
-## Exact state (12 Dec 2026)
+## Exact state (13 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -219,11 +219,11 @@
       - **Open for the owner:** a real row found by its own lookup, and a passing enforce run, need a sample younger
         than the late window: either a fresh export, or the sample's dates moved to the run's clock inside the
         memory-only containers. Until then the real sample shows equality and exclusion only.
-- **2.4a (owner's go, 12 Dec 2026), in two sub-parts:** the Go API skeleton (prompt's 2.4a), bigger than one part.
-  2.4a1 is the service without a database; 2.4a2 adds the database roles (migration 17), `/ready` on PostgreSQL and
-  `isp-monitor`'s polling.
-  - **2.4a1 (this part):** `services/api-go`. Details in ADR 0002, "Built so far", and `docs/runbooks/metrics.md`
-    section 5.
+- **2.4a (owner's go, 12 Dec 2026), in three sub-parts:** the Go API skeleton (prompt's 2.4a), bigger than one
+  part. 2.4a1 is the service without a database. 2.4a2 (owner's go, 13 Dec 2026) was split again, being bigger than
+  one part: 2.4a2a adds the database roles and `isp-monitor`'s polling, and 2.4a2b connects `isp-api` to PostgreSQL.
+  - **2.4a1 (`ccfb236`, CI run 49017924411: every job green, gate and not-gate; owner's go 13 Dec 2026):**
+    `services/api-go`. Details in ADR 0002, "Built so far", and `docs/runbooks/metrics.md` section 5.
     - **Go:** `toolchain go1.27.5` in `go.mod` (1.27.4 is installed; `go` fetched 1.27.5 into the module cache,
       checksum-verified, nothing system-wide). One module, `go.yaml.in/yaml/v3` v3.0.6.
     - **Config:** the `api` section in the example, the schema (8 new self-test cases, all rejected) and the same
@@ -244,11 +244,9 @@
     - **CI:** `make go-check` inside `make check`; `make govulncheck` (v1.11.0) in the `make check` job.
     - **`deploy/firewall/check-internal-ports.sh`** now also checks 9640 (`isp-search`, missing since 2.3b3),
       9650 and 9660.
-    - **Not yet:** `isp-monitor` does not poll `isp-api` (2.4a2, together with leaving the section out of the deploy
-      test and the pipeline suite, which do not run it); no RPM, unit or SELinux policy (2.10a).
-    - **State (13 Dec 2026, 00:35):** committed locally, **not pushed** (owner, 13 Dec 2026: push when the owner
-      is back).
-      - **Local tests passed** with the rebuilt binaries:
+    - **Not yet:** no RPM, unit or SELinux policy (2.10a).
+    - **Pushed on 13 Dec 2026** after the owner's "push it now" (committed the night before, owner: push when back).
+      - **Local tests passed before it** with the rebuilt binaries:
         - `make check`: 430 Rust tests and the Go checks;
         - `make govulncheck`;
         - the forward suite (20 of 20);
@@ -259,7 +257,40 @@
         - the deploy test (18 of 18, 41 minutes; it installs the RPMs from `target/rpm`).
       - **The UI seed** was not run locally: it uses the owner's UI-stack container name `isp-ui-postgres`. CI's UI
         job runs it.
-      - **Before the push:** `make check` and the leak scan again. Then one push, and the CI report.
+  - **2.4a2a (this part):** migration 17 and `isp-monitor` polling `isp-api`. Details in ADR 0031, "Built so far".
+    - **Migration 17 (`0017_api_roles.sql`):** the group roles `api_reader` (the searchable views, the inventory
+      and its history, every `isp_monitor` table; read-only) and `api_identity` (users: read, create, and change
+      `status` only; roles and assignments: read). Credentials and sessions come with their tables in 2.4b, the
+      audit function in 2.5. The login `isp_api` comes from the deploy in 2.10; the tests create it.
+    - **Tests (`crates/catalog/tests/postgres.rs`):** one lists every privilege each role holds (database, schemas,
+      every table, view, column, sequence and function, role attributes, memberships) and fails on any difference.
+      The other runs on a catalog with Phase 1 data as a login holding both roles: it reads what the owner reads,
+      creates, disables and enables a user, and is refused 31 other statements; each role alone is refused the
+      other's half. Four deliberate grant breaks (a renamable user, segment rows readable, the device history
+      left out, quarantined records granted to PUBLIC) were each caught by both tests.
+    - **`isp-monitor`:** the target `isp-api` from `api.metrics_listen`, loopback only, and the shipped rule
+      `api_down` (`service_not_ready` for 120 s, warning, inhibits nothing).
+    - **Left out where `isp-api` does not run:** the deploy test drops the `api` section with `search` (and fails
+      if either is still there), and the pipeline suite drops the section and the rule, because it requires every
+      rule to have its data.
+    - **Found on the way:** the catalog suite's CLI test still expected `schema_version=16`. A search for the old
+      number had missed that form; `make test-integration` caught it locally.
+    - **Local tests before the push (13 Dec 2026),** with the static binaries and the RPMs rebuilt:
+      - `make check`: 430 Rust tests, the Go checks and the config validator;
+      - `make test-integration`: 63 of 63 (catalog 32 with the two new tests, oracle 2, search-core 21,
+        search-service 1, Kafka 7);
+      - `make test-rpm`, which also rebuilt `target/rpm`;
+      - the pipeline gate, 18 of 18 (22 minutes), and the crash and outage scenarios, 3 of 3, with the monitor
+        running without `api` and `api_down` and every other rule having its data;
+      - the deploy test, 18 of 18 (40 minutes): migration 17 applied by the non-superuser migrator, schema
+        version 17;
+      - the leak scan: no hits.
+      - **Not run, not affected:** the forward suite (it uses no migration, no rules and no real `isp-monitor`, and
+        the platform example did not change) and the fuzz smoke (no parser changed). The UI seed uses the owner's
+        container name locally; CI's UI job runs it.
+  - **2.4a2b (next):** `isp-api` connects to PostgreSQL as `isp_api` (`api.user`, `api.password_file`, the
+    `catalog` section's host, port, database and sslmode), and `/ready` checks it. It needs a PostgreSQL driver for
+    Go, the first module beyond YAML: the proposal is `github.com/jackc/pgx/v5`, with `govulncheck` on it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

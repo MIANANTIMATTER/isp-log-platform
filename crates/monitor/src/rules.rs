@@ -476,6 +476,7 @@ mod tests {
             "NatPoolMismatch",
             "UnknownSenderSeen",
             "OffsetsUnstable",
+            "ApiDown",
         ] {
             assert!(alerts.contains(name), "{name} in {alerts:?}");
         }

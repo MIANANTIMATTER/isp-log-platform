@@ -29,6 +29,8 @@ at deployment and are never in a migration.
 | `catalog_writer` | Register segments, change segment status | Delete or rewrite a segment, read audit |
 | `catalog_reader` | Read only searchable views, append audit | Read base tables |
 | `search_reader` (migration 16, ADR 0030) | Read only the two searchable views; `isp-search`'s role | Read base tables, read or append audit, write anything |
+| `api_reader` (migration 17, ADR 0031) | Read the searchable views, the inventory and its history, and `isp_monitor`; for `isp-api` | Read segment rows, quarantine, checkpoints or audit, write anything |
+| `api_identity` (migration 17, ADR 0031) | Read and create users, change a user's status, read roles and assignments; for `isp-api` | Rename or delete a user, assign roles, read anything else |
 | `catalog_admin` | Manage tenants, devices, parsers, users | Delete, read audit |
 | `catalog_auditor` | Read audit and identity | Change anything |
 

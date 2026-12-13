@@ -136,10 +136,12 @@ HEALTHY = r'''set -e
 echo Enforcing > /etc/isp-test/selinux; touch /etc/isp-test/chrony-synced /etc/isp-test/active-firewalld
 cp -a /bundle-src /var/tmp/isp-deploy
 mkdir -p /etc/isp-log-platform/secrets
-# The RPM gains isp-search in part 2.10. Until then its optional section is left out: preflight would demand its
-# secret, and isp-monitor would poll a service that is not installed.
+# The RPM gains isp-search and isp-api in part 2.10. Until then their optional sections are left out: isp-monitor
+# would poll services that are not installed, and preflight would demand search's secret.
 sed -e 's#archive_timezone: Asia/Karachi#archive_timezone: UTC#' -e '/^search:/,/^[a-z]/{/^search:/d;/^[a-z]/!d}' \
+  -e '/^api:/,/^[a-z]/{/^api:/d;/^[a-z]/!d}' \
   /var/tmp/isp-deploy/ansible/../examples/platform.example.yaml > /etc/isp-log-platform/platform.yaml
+if grep -Eq '^(search|api):' /etc/isp-log-platform/platform.yaml; then echo 'optional section left in' >&2; exit 1; fi
 cp /var/tmp/isp-deploy/examples/devices.example.yaml /etc/isp-log-platform/devices.yaml
 for s in catalog-password monitor-password; do
   printf 'fictional-%s\n' "$s" > /etc/isp-log-platform/secrets/$s; chmod 0640 /etc/isp-log-platform/secrets/$s

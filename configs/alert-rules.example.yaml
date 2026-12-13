@@ -58,6 +58,15 @@ rules:
     check: segments_changed
     severity: critical
     notify: [noc]
+  # The API (ADR 0031, part 2.4a2a), polled on api.metrics_listen. Ingestion and search do not depend on it, so it
+  # inhibits nothing; while it is down, no page loads and no search can be asked.
+  - id: api_down
+    description: isp-api does not answer /ready with 200
+    check: service_not_ready
+    where: {service: isp-api}
+    condition: {for_seconds: 120}
+    severity: warning
+    notify: [noc]
   # The worker's last-seen times trail its reading. While it is behind, devices only look silent.
   - id: worker_lag
     description: The ingest worker would need more than 5 minutes to read what is waiting in raw.syslog

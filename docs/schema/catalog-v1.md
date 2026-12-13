@@ -77,6 +77,16 @@ its size and Parquet footer are checked against this row: tenant, event type, wi
 groups, event-time bounds and codec. See `docs/schema/segment-v1.md`, section 5a. A row that disagrees with its file
 makes that segment unavailable. The search reports it and never reads that file.
 
+## What `isp-api` can see
+
+`isp-api` logs in as `isp_api`, a member of the two group roles of migration 17 (ADR 0031, decision 11):
+`api_reader` reads the searchable views, `tenants`, `devices`, `inventory_versions`, `device_audit` and the
+`isp_monitor` tables, and `api_identity` reads and creates `users`, changes only their `status`, and reads `roles`
+and `user_roles`. Neither reads segment rows, quarantine contents, checkpoints or `search_audit`, and neither writes
+anything else. Search results come only from `isp-search` (ADR 0030).
+
+## Checkpoints
+
 `catalog_writer` may read, insert and update the two checkpoint tables, and `catalog_auditor` may read them.
 `topic` in both tables is `<name>:<topic id>`, so a recreated topic starts again from offset 0.
 

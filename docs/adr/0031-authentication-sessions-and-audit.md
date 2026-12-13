@@ -7,6 +7,21 @@
   absolute expiry, CSRF protection, login rate limits, and audit protected from users (spec 10.2 to 10.4)
 - **Related:** ADR 0006 and migration 1 (`users`, `roles`, `user_roles`, `search_audit`), ADR 0030
 - **Changes (when built):** `services/api-go` (2.4b, 2.4c, 2.5), migrations 13 and later, the backup plan (D-23)
+- **Built so far:**
+  - **2.4a2a (13 Dec 2026), decision 11's group roles (migration 17):**
+    - **`api_reader`:** `SELECT` on the two searchable views, the inventory (`tenants`, `devices`,
+      `inventory_versions`, `device_audit`) and every `isp_monitor` table (alerts, their history, samples, series,
+      minute summaries, rules reloads). Nothing else, and no write.
+    - **`api_identity`:** `SELECT` and `INSERT` on `users`, `UPDATE` of `users.status` only (a user is created,
+      disabled or enabled, never renamed), and `SELECT` on `roles` and `user_roles`. Credentials and sessions are
+      granted by the migration that creates them (2.4b), role assignments when an endpoint writes them, and
+      `EXECUTE` on `isp_audit.append` in 2.5.
+    - **Neither** reads segment rows, quarantine contents, checkpoints, `parser_versions`, `search_audit` or the
+      migrations table, creates anything, or can log in, and neither is a superuser or may create roles or
+      databases, replicate or bypass row security. A test lists every privilege each role holds on the database,
+      the schemas, every table, view, column, sequence and function, and fails on any other.
+    - **The login `isp_api`** (member of both) is created by the deploy with its secret in 2.10, like the other
+      services' logins; the tests create it now. `isp-api` connects with it in 2.4a2b.
 
 ## Context
 

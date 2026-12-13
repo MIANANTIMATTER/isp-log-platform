@@ -195,6 +195,11 @@ STORE_PORT = 9630
 
 def write_configs(workspace, changes=()):
     base = (workspace.cfg / "platform.yaml").read_text()
+    # Part 2.4a2a: isp-api does not run in this suite (its own tests are in services/api-go), so its section and
+    # its rule are left out. Otherwise isp-monitor would poll it, and api_down would have no data or fire.
+    base, removed = re.subn(r"^api:.*?\n(?=[a-z])", "", base, count=1, flags=re.M | re.S)
+    if removed != 1:
+        raise e.Failure("platform example no longer contains an api section")
     for old, new in (("checkpoint_seconds: 60", "checkpoint_seconds: 3"),
                      ("writer_shards: 4", f"writer_shards: {SHARDS}"),
                      ("min_free_space_percent: 15", "min_free_space_percent: 3"),
@@ -229,6 +234,9 @@ def write_configs(workspace, changes=()):
     (workspace.cfg / "devices-monitor.yaml").write_text(
         inventory.replace("silence_alert_minutes: 5", "silence_alert_minutes: 1"))
     rules = (e.ROOT / "configs/alert-rules.example.yaml").read_text()
+    rules, removed = re.subn(r"^  - id: api_down\n(?:    .*\n)+", "", rules, count=1, flags=re.M)
+    if removed != 1:
+        raise e.Failure("alert rules example no longer contains api_down")
     for old, new in (("resolve_after_seconds: 60", "resolve_after_seconds: 6"),
                      ("condition: {for_seconds: 60}", "condition: {for_seconds: 4}")):
         if old not in rules:

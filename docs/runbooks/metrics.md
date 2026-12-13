@@ -35,7 +35,7 @@ curl -s http://127.0.0.1:9610/ready        # e.g. "paused: free disk space is be
 | `isp-ingest-worker` | Its Kafka session is up with partitions assigned, and its loop made progress in the last 60 s |
 | `isp-segment-writer` | Its catalog and Kafka sessions are up, it is not paused for low disk, and its loop made progress in the last 60 s |
 | `isp-search` | Its data root is a directory and it can read the catalog's searchable view, checked every 2 s |
-| `isp-api` | Its API listener serves. 503 `starting` before that and `shutting down` from SIGTERM on (part 2.4a1; PostgreSQL is added in 2.4a2) |
+| `isp-api` | Its API listener serves. 503 `starting` before that and `shutting down` from SIGTERM on (part 2.4a1; PostgreSQL is added in 2.4a2b) |
 
 The 10-minute liveness limit is above the longest Kafka retry, so a slow broker makes a service not ready,
 not dead.
@@ -371,8 +371,12 @@ loopback, because TLS is not built yet.
   answers these paths 404 like any other unknown path.
 - **Bounds of this port:** 8 connections at once (one more is closed and counted), an 8 KiB request head, 2 s to
   read it and 5 s to answer.
-- **Polling:** not yet. `isp-monitor` polls it from part 2.4a2, with its own rule, once the deploy test and the
-  pipeline suite leave the section out where `isp-api` does not run.
+- **Polling (part 2.4a2a):** `isp-monitor` polls it as the target `isp-api` whenever `platform.yaml` has an `api`
+  section, on `api.metrics_listen` and never on `api.listen`. The shipped rule `api_down` (`service_not_ready` for
+  120 s, warning, inhibits nothing) reads it. Where `isp-api` does not run, the section is left out: the deploy
+  test until the RPM carries `isp-api` (part 2.10), and the pipeline suite, which also leaves out the rule.
+- **When `ApiDown` fires:** `curl -s http://127.0.0.1:9650/ready` gives the reason, or nothing if the process is
+  not running; `journalctl -u isp-api` has its log. Ingestion and search go on meanwhile.
 - **Labels** take values from fixed lists only: `route` is a path from the route table or `unmatched`, `method`
   one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS or `other`, and `status` one of a fixed list or `other`.
   A request's own path, query, headers and body never become a label or a log field.
