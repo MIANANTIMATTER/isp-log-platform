@@ -137,8 +137,16 @@ func migrations(t *testing.T) []string {
 const lockKey = 7464321090
 
 // Exec runs statements as the superuser in this database, in one transaction, holding lockKey in isp_log_catalog
-// until it ends.
+// until it ends. A failure fails the test.
 func (db *DB) Exec(sqls ...string) {
+	db.t.Helper()
+	if err := db.Try(sqls...); err != nil {
+		db.t.Fatal(err)
+	}
+}
+
+// Try is Exec for statements that may fail: it answers the first error, and nothing of the transaction stays.
+func (db *DB) Try(sqls ...string) error {
 	t := db.t
 	t.Helper()
 	ctx := context.Background()
@@ -156,11 +164,20 @@ func (db *DB) Exec(sqls ...string) {
 	for _, sql := range sqls {
 		if _, err := tx.Exec(ctx, sql); err != nil {
 			_ = tx.Rollback(ctx)
-			t.Fatalf("%.80s: %v", strings.TrimSpace(sql), err)
+			return fmt.Errorf("%.80s: %w", strings.TrimSpace(sql), err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
+	return tx.Commit(ctx)
+}
+
+// Scan reads one row as the superuser into dest.
+func (db *DB) Scan(sql string, args []any, dest ...any) {
+	t := db.t
+	t.Helper()
+	conn := connect(t, db.Name)
+	defer conn.Close(context.Background())
+	if err := conn.QueryRow(context.Background(), sql, args...).Scan(dest...); err != nil {
+		t.Fatalf("%.80s: %v", strings.TrimSpace(sql), err)
 	}
 }
 

@@ -236,7 +236,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 17));
+    assert_eq!((again.applied, again.version), (0, 18));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -275,11 +275,48 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .config_for(&name, "it_migrator")
         .connect()
         .and_then(|mut owner| migrate(&mut owner));
+    // Migration 18's function runs with its owner's rights: here a non-superuser, as the deploy's migrator is.
+    // Called by a login holding api_identity, it makes the first admin and refuses a second.
+    let calls = result.as_ref().ok().map(|_| {
+        admin
+            .batch_execute(&format!(
+                "DO $$ BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_owned_api') THEN
+                        CREATE ROLE it_owned_api LOGIN;
+                    END IF;
+                 END $$;
+                 ALTER ROLE it_owned_api PASSWORD '{}';
+                 GRANT api_identity TO it_owned_api;",
+                pg_password()
+            ))
+            .expect("api login");
+        let mut api = db
+            .config_for(&name, "it_owned_api")
+            .connect()
+            .expect("api login");
+        let first = api
+            .query_one(
+                "SELECT isp_auth.bootstrap_admin('fictional.admin', sha256('fictional'))::text",
+                &[],
+            )
+            .map(|row| row.get::<_, String>(0));
+        let second =
+            api.batch_execute("SELECT isp_auth.bootstrap_admin('second.admin', sha256('other'))");
+        (first, second)
+    });
     admin
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (17, 17));
+    assert_eq!((report.applied, report.version), (18, 18));
+    let (first, second) = calls.expect("migrated");
+    assert_eq!(first.expect("the first admin").len(), 36, "a user id");
+    let error = second.expect_err("a second admin");
+    assert_eq!(
+        error.code().expect("database error").code(),
+        "ISA01",
+        "{error}"
+    );
 }
 
 #[test]
@@ -762,7 +799,7 @@ fn roles_have_least_privilege() {
     }
 }
 
-/// Every privilege `role` holds in this database: on the database, the three schemas, each table, view and
+/// Every privilege `role` holds in this database: on the database, the four schemas, each table, view and
 /// sequence in them (whole-table, then any column privilege beyond it), and each function, plus its role
 /// attributes and the groups it is a member of. Through PUBLIC and membership too, as PostgreSQL checks them.
 fn privileges(db: &TestDb, role: &str) -> BTreeSet<String> {
@@ -771,31 +808,31 @@ fn privileges(db: &TestDb, role: &str) -> BTreeSet<String> {
             WHERE has_database_privilege($1, current_database(), p)
         UNION ALL
         SELECT 'schema ' || n || ':' || p
-            FROM unnest(ARRAY['isp_catalog', 'isp_monitor', 'public']) AS n, unnest(ARRAY['USAGE', 'CREATE']) AS p
+            FROM unnest(ARRAY['isp_auth', 'isp_catalog', 'isp_monitor', 'public']) AS n, unnest(ARRAY['USAGE', 'CREATE']) AS p
             WHERE has_schema_privilege($1, n, p)
         UNION ALL
         SELECT ns.nspname || '.' || c.relname || ':' || p
             FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace,
                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
-            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
               AND has_table_privilege($1, c.oid, p)
         UNION ALL
         SELECT ns.nspname || '.' || c.relname || '.' || a.attname || ':' || p
             FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped,
                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
-            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
               AND has_column_privilege($1, c.oid, a.attnum, p) AND NOT has_table_privilege($1, c.oid, p)
         UNION ALL
         SELECT ns.nspname || '.' || c.relname || ':' || p
             FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace,
                  unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p
-            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public') AND c.relkind = 'S'
+            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public') AND c.relkind = 'S'
               AND has_sequence_privilege($1, c.oid, p)
         UNION ALL
         SELECT ns.nspname || '.' || f.proname || '():EXECUTE'
             FROM pg_proc f JOIN pg_namespace ns ON ns.oid = f.pronamespace
-            WHERE ns.nspname IN ('isp_catalog', 'isp_monitor', 'public')
+            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public')
               AND has_function_privilege($1, f.oid, 'EXECUTE')
         UNION ALL
         SELECT 'attribute:' || a FROM pg_roles r,
@@ -822,7 +859,8 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 #[test]
 #[ignore = "needs PostgreSQL: make test-integration"]
 fn the_api_roles_hold_exactly_their_privileges() {
-    // Part 2.4a2a (ADR 0031, decision 11): migration 17. Any later grant to these roles must change this test.
+    // Parts 2.4a2a and 2.4b2 (ADR 0031, decision 11): migrations 17 and 18. Any later grant to these roles must
+    // change this test.
     let db = TestDb::new("apigrants");
     assert_eq!(
         privileges(&db, "api_reader"),
@@ -854,6 +892,18 @@ fn the_api_roles_hold_exactly_their_privileges() {
             "isp_catalog.users:INSERT",
             "isp_catalog.users:SELECT",
             "isp_catalog.users.status:UPDATE",
+            // Migration 18: credentials and one-time tokens, never deleted, and the first admin's function.
+            "schema isp_auth:USAGE",
+            "isp_auth.credentials:INSERT",
+            "isp_auth.credentials:SELECT",
+            "isp_auth.credentials.must_change_password:UPDATE",
+            "isp_auth.credentials.password_changed_at:UPDATE",
+            "isp_auth.credentials.password_hash:UPDATE",
+            "isp_auth.credentials.updated_at:UPDATE",
+            "isp_auth.one_time_tokens:INSERT",
+            "isp_auth.one_time_tokens:SELECT",
+            "isp_auth.one_time_tokens.ended_at:UPDATE",
+            "isp_auth.bootstrap_admin():EXECUTE",
         ])
     );
 }
@@ -906,6 +956,8 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         ("isp_catalog.roles", true),
         ("isp_catalog.users", false),
         ("isp_catalog.user_roles", false),
+        ("isp_auth.credentials", false),
+        ("isp_auth.one_time_tokens", false),
         ("isp_monitor.alert_events", true),
         ("isp_monitor.open_alerts", true),
         ("isp_monitor.series", false),
@@ -939,6 +991,16 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
              SELECT user_id, 'platform_admin' FROM isp_catalog.users",
         "DELETE FROM isp_catalog.user_roles",
         "INSERT INTO isp_catalog.roles (role_name, description) VALUES ('owner', 'x')",
+        // Credentials and tokens beyond the columns the accounts change; none is deleted, and the function is
+        // only called.
+        "UPDATE isp_auth.credentials SET totp_secret = NULL",
+        "UPDATE isp_auth.credentials SET user_id = gen_random_uuid()",
+        "DELETE FROM isp_auth.credentials",
+        "TRUNCATE isp_auth.credentials",
+        "UPDATE isp_auth.one_time_tokens SET expires_at = now()",
+        "UPDATE isp_auth.one_time_tokens SET token_sha256 = sha256('x')",
+        "DELETE FROM isp_auth.one_time_tokens",
+        "ALTER FUNCTION isp_auth.bootstrap_admin(text, bytea) SECURITY INVOKER",
         // Segment rows, quarantine contents, checkpoints, the old audit table and the migrations.
         "SELECT * FROM isp_catalog.segments",
         "SELECT * FROM isp_catalog.segment_ip_ranges",
@@ -964,6 +1026,7 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "DELETE FROM isp_monitor.open_alerts",
         "DELETE FROM isp_monitor.samples",
         // No new objects anywhere.
+        "CREATE TABLE isp_auth.x (id int)",
         "CREATE TABLE isp_catalog.x (id int)",
         "CREATE TABLE isp_monitor.x (id int)",
         "CREATE TABLE public.x (id int)",
@@ -978,6 +1041,9 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "SELECT * FROM isp_catalog.users",
         "SELECT * FROM isp_catalog.user_roles",
         "INSERT INTO isp_catalog.users (username) VALUES ('ex-reader')",
+        "SELECT * FROM isp_auth.credentials",
+        "SELECT * FROM isp_auth.one_time_tokens",
+        "SELECT isp_auth.bootstrap_admin('ex-reader', sha256('x'))",
     ] {
         denied(&mut reader, sql);
     }
@@ -1480,7 +1546,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=17 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=18 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

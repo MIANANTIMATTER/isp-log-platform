@@ -96,6 +96,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "api_roles",
         sql: include_str!("../../../migrations/0017_api_roles.sql"),
     },
+    Migration {
+        version: 18,
+        name: "auth_credentials",
+        sql: include_str!("../../../migrations/0018_auth_credentials.sql"),
+    },
 ];
 
 const BOOTSTRAP: &str = "SELECT pg_advisory_xact_lock(7464321001);

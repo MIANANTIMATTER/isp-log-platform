@@ -49,6 +49,27 @@
       long common passwords; one short part repeated; a straight run of letters or digits; or only common words
       (this service's own names among them) with digits, symbols and separators around or between them, also
       written with look-alike characters. No composition rules. Each refusal names the rule, never the password.
+  - **2.4b2 (13 Dec 2026), decision 3, with the tables for decisions 1, 4 and 6** (migration 18, schema
+    `isp_auth`; `services/api-go/internal/accounts`):
+    - **`credentials`:** an Argon2id PHC string whose form the table checks, whether it must be changed, and when it
+      was set. `totp_secret` stays `NULL` until MFA is built.
+    - **`one_time_tokens`:** only a token's SHA-256, its purpose (`bootstrap`, `recover` or `reset`), at most 30
+      minutes of validity, and when it ended.
+    - **`api_identity` here:** reads and adds rows, changes only a password's columns and a token's end, deletes
+      nothing and assigns no role.
+    - **`isp-api bootstrap-admin --username NAME`** calls `isp_auth.bootstrap_admin`, the only way to the first
+      `platform_admin`.
+      - **What it makes:** the role for every tenant, no password, and a 30-minute token.
+      - **When it refuses:** while any active `platform_admin` exists.
+      - **Two runs at once** take turns on an advisory lock, so only one admin is made.
+    - **`--recover`** is for an existing `platform_admin`: the account is made active, its password cleared, its
+      earlier tokens ended, and a new token made. From 2.4b3 it also ends the account's sessions.
+    - **The token** is 32 random bytes (43 characters), printed once on stdout and never logged.
+    - **The system log:** every run writes one line to it (facility auth): a notice for a bootstrap, a warning for a
+      recovery, an error for a failure.
+      - A refusal's line does not name the account.
+      - Without the system log, nothing is changed.
+    - **Runbook:** `docs/runbooks/accounts.md`.
 
 ## Context
 

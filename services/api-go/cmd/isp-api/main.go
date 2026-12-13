@@ -2,12 +2,17 @@
 //
 //	isp-api run --config /etc/isp-log-platform/platform.yaml
 //	isp-api check-config --config /etc/isp-log-platform/platform.yaml
+//	isp-api bootstrap-admin --config /etc/isp-log-platform/platform.yaml --username NAME [--recover]
 //	isp-api version
 //
-// Exit codes: 0 done, 1 failed while running, 2 bad usage, config or password file.
+// Exit codes: 0 done, 1 failed or refused, 2 bad usage, config or password file.
 //
 // From part 2.4a2b, isp-api logs in to the catalog's PostgreSQL as api.user, and /ready is 503 until it can use
 // it (internal/catalog). check-config checks the config file only, not the password file.
+//
+// bootstrap-admin (part 2.4b2) makes the first platform_admin, and is refused while an active one exists; with
+// --recover it gives an existing platform_admin who cannot log in a new one-time token. It is run as root, as the
+// password file needs, and prints the token once (bootstrap.go, docs/runbooks/accounts.md).
 package main
 
 import (
@@ -46,6 +51,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		b := build()
 		fmt.Fprintf(stdout, "isp-api %s (%s, revision %s)\n", b.Version, b.Go, b.Revision)
 		return 0
+	case "bootstrap-admin":
+		return bootstrapAdmin(args[1:], stdout, stderr)
 	case "check-config", "run":
 	default:
 		usage(stderr)
@@ -140,5 +147,8 @@ func build() server.BuildInfo {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: isp-api run --config PATH | isp-api check-config --config PATH | isp-api version")
+	fmt.Fprintln(w, `usage: isp-api run --config PATH
+       isp-api check-config --config PATH
+       isp-api bootstrap-admin --config PATH --username NAME [--recover]
+       isp-api version`)
 }

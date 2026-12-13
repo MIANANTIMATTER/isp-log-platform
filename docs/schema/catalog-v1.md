@@ -20,7 +20,7 @@
 | `segment_input_ranges` | Stream and offset range per segment | Used for replay protection |
 | `writer_checkpoints` | Next Kafka offset per writer group, topic and partition | Advanced in the same transaction that registers the segments (ADR 0021) |
 | `writer_stream_positions` | Highest committed ingest position per input stream | A row at or below it is a replay, so the writer skips it |
-| `users` | Identity only | Credentials arrive in Phase 2 |
+| `users` | Identity only | Credentials are in `isp_auth` (migration 18, below) |
 | `roles` | `viewer`, `investigator`, `device_admin`, `platform_admin`, `auditor` | Seeded |
 | `user_roles` | Role per user, per tenant or global | A null tenant means global |
 | `search_audit` | Actor, tenant, criteria, result count, outcome | Append-only |
@@ -82,8 +82,31 @@ makes that segment unavailable. The search reports it and never reads that file.
 `isp-api` logs in as `isp_api`, a member of the two group roles of migration 17 (ADR 0031, decision 11):
 `api_reader` reads the searchable views, `tenants`, `devices`, `inventory_versions`, `device_audit` and the
 `isp_monitor` tables, and `api_identity` reads and creates `users`, changes only their `status`, and reads `roles`
-and `user_roles`. Neither reads segment rows, quarantine contents, checkpoints or `search_audit`, and neither writes
-anything else. Search results come only from `isp-search` (ADR 0030).
+and `user_roles`. From migration 18, `api_identity` also has the accounts' rows in `isp_auth` (below). Neither reads
+segment rows, quarantine contents, checkpoints or `search_audit`, and neither writes anything else. Search results
+come only from `isp-search` (ADR 0030).
+
+## Accounts: `isp_auth`
+
+Migration 18 (part 2.4b2, ADR 0031 decisions 1, 3, 4 and 6) adds the schema `isp_auth`. Only `api_identity` may use
+it.
+
+| Table | Holds | Key points |
+|---|---|---|
+| `credentials` | One row per account with a password, or about to set one: an Argon2id PHC string, whether it must be changed, when it was set | The hash is `NULL` until the first password and after a recovery. Its form is checked: Argon2id version 19 only, at most 6 digits of memory, a 22- to 86-character salt and a 43- to 86-character hash. `totp_secret` stays `NULL` until MFA is built |
+| `one_time_tokens` | The SHA-256 of each one-time token, its account, its purpose (`bootstrap`, `recover`, `reset`), when it was made, ends and ended | The token itself is shown once and never stored. A token is good for at most 30 minutes, and `ended_at` is set when it is used or replaced |
+
+- **What `api_identity` may do here:**
+  - read and add rows in both tables;
+  - change only a password's columns and `updated_at`, and only a token's `ended_at`;
+  - delete nothing and assign no role. A test lists every privilege it holds.
+- **The first `platform_admin`** comes only from the function `isp_auth.bootstrap_admin`. Only `api_identity` may call
+  it, and it runs with its owner's rights.
+  - **What it makes:** an active account with the role for every tenant, a credentials row without a password, and a
+    `bootstrap` token.
+  - **When it refuses:** while any active `platform_admin` exists (SQLSTATE `ISA01`).
+  - **Two calls at once** take turns on advisory lock 7464321004, so only one makes an admin.
+  - It is called by `isp-api bootstrap-admin` (`docs/runbooks/accounts.md`).
 
 ## Checkpoints
 

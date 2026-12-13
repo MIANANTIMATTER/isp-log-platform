@@ -128,6 +128,9 @@ func classify(err error) Reason {
 	return Failed
 }
 
+// Classify is classify for isp-api's own queries (isp-api bootstrap-admin): the reason a query failed.
+func Classify(err error) Reason { return classify(err) }
+
 // ReadPassword reads api.password_file under the Rust services' rules (crates/catalog, config.rs): a regular file
 // with no access for other users, at most MaxPasswordBytes, its trailing line ends removed, and not empty. It is
 // opened without blocking, so a FIFO in its place is refused at once instead of waiting for a writer. Errors name

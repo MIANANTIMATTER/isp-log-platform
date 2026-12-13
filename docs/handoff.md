@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4b1 (password hashing and rules); next 2.4b2 (migration 18 and the admin bootstrap) after the owner's "go"
+# Handoff: Phase 2, part 2.4b2 (migration 18 and the admin bootstrap); next 2.4b3 (sessions, migration 19) after the owner's "go"
 
 ## Exact state (13 Dec 2026)
 
@@ -330,7 +330,8 @@
   decisions 1 to 9): 2.4b1 passwords; 2.4b2 migration 18 and `isp-api bootstrap-admin`; 2.4b3 sessions; 2.4b4 CSRF,
   throttling and lockout. The owner approved `golang.org/x/crypto` v0.61.0 for Argon2id, the split, and the choices
   listed in ADR 0031, "Built so far".
-  - **2.4b1 (this part):** `services/api-go/internal/password`. Details in ADR 0031, "Built so far".
+  - **2.4b1 (`5e4f44d`, with the fix `4cb1f2e`; CI run 49137001877: every job green, gate and not-gate):**
+    `services/api-go/internal/password`. Details in ADR 0031, "Built so far".
     - **Modules:** `golang.org/x/crypto` v0.61.0 (only `argon2` and `blake2b` compiled in) with `golang.org/x/sys`
       v0.51.0 (`cpu`); `golang.org/x/text` raised to v0.45.0 and used directly for NFKC; `golang.org/x/sync` raised
       to v0.25.0. `govulncheck`: no vulnerability.
@@ -372,7 +373,88 @@
         every time and the new one passed.
       - **What the local tests missed:** nothing in 2.4b1's code. The race is in a 2.3b3 test and had passed every
         earlier run, locally and in CI.
-      - **Fixed** in the next commit, after `make check`, the whole `make test-integration` and the leak scan.
+      - **Fixed** in `4cb1f2e`, after `make check`, the whole `make test-integration` and the leak scan. Its CI run,
+        49137001877, passed every job, gate and not-gate.
+  - **2.4b2 (this part):** migration 18 and `isp-api bootstrap-admin`. Details in ADR 0031, "Built so far",
+    `docs/schema/catalog-v1.md` ("Accounts: `isp_auth`") and the new `docs/runbooks/accounts.md`.
+    - **Migration 18 (`0018_auth_credentials.sql`, schema `isp_auth`):** `credentials` and `one_time_tokens`, with
+      checks on a hash's form and on a token's length, purpose and 30 minutes. `api_identity` reads and adds rows,
+      changes only a password's columns and a token's end, and deletes nothing.
+    - **Changed from the plan:** the design gate's row said `api_identity` may add the first role assignment. It may
+      not, which is stricter:
+      - `user_roles` stays read-only to it;
+      - the first `platform_admin` comes only from the function `isp_auth.bootstrap_admin`, which runs with its
+        owner's rights and a fixed search path, may be called only by `api_identity`, refuses while an active admin
+        exists, and takes the advisory lock 7464321004;
+      - so the login cannot give any account a role, even when there is no admin.
+    - **`isp-api bootstrap-admin --config PATH --username NAME [--recover]`** (`cmd/isp-api/bootstrap.go`,
+      `internal/accounts`):
+      - logs in as `api.user`, as `isp-api` does;
+      - prints a one-time token (32 random bytes, 43 characters) on stdout once; the database keeps its SHA-256;
+      - **`--recover`:** for an existing `platform_admin`: active again, password cleared, earlier tokens ended, a
+        new token;
+      - **the system log:** every outcome is one line there (facility auth): a notice for a bootstrap, a warning
+        for a recovery, an error for a failure. A refusal's line does not name the account. No token is in any
+        line, and without the system log nothing is changed;
+      - **exit codes:** 0 done; 1 refused or failed; 2 usage, username, config or password file.
+    - **Tests without PostgreSQL (`make check`):**
+      - bad usernames are refused before the database;
+      - the token's form and its hash; each database answer's refusal;
+      - the command's arguments, config and password file (exit 2, the system log never opened);
+      - no PostgreSQL (exit 1 and an error line);
+      - the real syslog writer: facility auth, with the three severities.
+    - **Tests against PostgreSQL (`make test-integration` and CI's catalog job):**
+      - **7 accounts tests:**
+        - the bootstrap's rows, with the token nowhere in the database (a search of every table);
+        - only the first bootstrap makes an admin; a disabled admin and a viewer do not count; a taken username is
+          refused;
+        - four at once make one admin;
+        - recovery's effects, twice;
+        - recovery only for admins, including an admin made by hand without credentials;
+        - 13 statements refused to the login;
+        - 21 rows as the superuser, well-formed and malformed, each accepted or refused by the right check.
+      - **2 command tests:**
+        - exit codes, stdout, stderr and every system-log line for a bootstrap, a refused one, a recovery and a
+          refused one, with no token outside stdout;
+        - a login without `api_identity`, no system log, a system log that takes no line, and a catalog without
+          migration 18.
+      - **The Rust catalog suite:**
+        - `api_identity`'s exact privilege list now has migration 18's grants;
+        - the login is refused 40 statements (31 before), the reader alone 6 (3 before);
+        - schema version 18;
+        - on a catalog migrated by a non-superuser owner, as the deploy's migrator is, the function runs with that
+          owner's rights: called by a login holding `api_identity`, it makes the first admin and refuses a second
+          (SQLSTATE `ISA01`). The Go tests migrate as the development superuser, so they could not show this.
+    - **Deliberate breaks: 19, of which 18 were caught:**
+      - in the migration: no advisory lock, disabled admins counted, a 29-minute token, a whole-table `UPDATE`, the
+        function left to PUBLIC;
+      - in the function's rights: run with the caller's rights; its owner without the right to add a role
+        assignment. The Go tests pass with the second, because their owner is the superuser; the Rust test with a
+        non-superuser owner catches it;
+      - in `Recover`: old tokens kept, the password kept, the account left disabled, any account recovered;
+      - in the token and its refusals: the hash of the raw bytes, any unique violation taken for a taken username;
+      - in the command: the token in the system log, the token on stderr, the change made before the system log's
+        failure was noticed, a system-log line not taken ignored, no SQLSTATE in a failure.
+      - **The 19th changes nothing:** leaving out `REVOKE ALL ON SCHEMA isp_auth FROM PUBLIC`. PostgreSQL gives
+        PUBLIC no right on a schema made by `CREATE SCHEMA`. The statement stays, as in migration 4.
+    - **For 2.4b3:** `/ready`'s check should then also read `isp_auth`, which the login needs, with "migration 19
+      is needed" in its reason.
+    - **Local tests before the push (13 and 14 Dec 2026),** with the static binaries and the RPMs rebuilt
+      (`isp-catalog` carries the migrations):
+      - `make check`: 430 Rust tests, the Go checks (`go mod verify` included) and the config validator (79 of 79
+        broken configs rejected), run again after the last change;
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 76 of 76 (catalog 32, oracle 2, search-core 21, search-service 1, Kafka 7, and
+        `isp-api`'s 13, 9 of them new); the owner test again after it was extended;
+      - `make test-rpm`, which also rebuilt `target/rpm`;
+      - the pipeline gate, 18 of 18 (22 minutes), and the crash and outage scenarios, 3 of 3 (8 minutes, no
+        discard, nothing unexplained), with migration 18 applied by the new `isp-catalog`;
+      - the deploy test, 18 of 18 (38 minutes): migration 18 applied by the non-superuser migrator, schema
+        version 18;
+      - the leak scan: no hits.
+      - **Not run, not affected:** the forward suite (it uses no migration, and neither the platform example nor
+        the schema changed) and the fuzz smoke (no parser changed). The UI seed uses the owner's container name
+        locally; CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
