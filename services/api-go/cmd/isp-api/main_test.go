@@ -250,7 +250,10 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 	// Started, and the first check found nothing listening where the catalog should be.
 	s.waitFor(t, fmt.Sprintf("http://127.0.0.1:%d/ready", monPort), 503, "catalog unavailable: PostgreSQL does not answer\n")
 	_, text := get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
-	for _, want := range []string{"\nisp_api_ready 0\n", "\nisp_api_catalog_up 0\n", "\nisp_api_catalog_connections_limit 8\n"} {
+	for _, want := range []string{
+		"\nisp_api_ready 0\n", "\nisp_api_catalog_up 0\n", "\nisp_api_catalog_connections_limit 8\n",
+		"\nisp_api_password_hashes_limit 4\n", "\nisp_api_password_hashes_total 0\n",
+	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
 		}

@@ -54,13 +54,18 @@ const (
 	monitoringConnections  = 8
 )
 
+// MetricsWriter is something with series of its own on /metrics, such as the password hasher (part 2.4b1).
+type MetricsWriter interface {
+	// WriteMetrics writes its series; every label value comes from a fixed list.
+	WriteMetrics(w io.Writer)
+}
+
 // Dependency is something isp-api needs in order to answer, such as the catalog (part 2.4a2b). /ready is 503
 // while one is not usable.
 type Dependency interface {
+	MetricsWriter
 	// Ready reports whether it is usable now and, if not, why: words from a fixed list that hold no secret.
 	Ready() (bool, string)
-	// WriteMetrics writes its series to /metrics.
-	WriteMetrics(w io.Writer)
 }
 
 // Server is isp-api's two listeners.
@@ -71,6 +76,7 @@ type Server struct {
 	metrics  *Metrics
 	routes   map[string]map[string]http.HandlerFunc
 	deps     []Dependency
+	reports  []MetricsWriter
 	started  atomic.Bool
 	draining atomic.Bool
 
@@ -127,6 +133,9 @@ func (s *Server) Metrics() *Metrics { return s.metrics }
 
 // Require adds a dependency that /ready waits for. Call it before Start.
 func (s *Server) Require(d Dependency) { s.deps = append(s.deps, d) }
+
+// Report adds series to /metrics from something /ready does not wait for. Call it before Start.
+func (s *Server) Report(m MetricsWriter) { s.reports = append(s.reports, m) }
 
 // readiness is /ready's answer: ready once started and while every dependency is usable; otherwise the reason, the
 // first dependency's when several are not usable.
@@ -372,6 +381,9 @@ func (s *Server) serveMonitoring(w http.ResponseWriter, r *http.Request) {
 		b.WriteString(s.metrics.render(ready, s.build))
 		for _, d := range s.deps {
 			d.WriteMetrics(&b)
+		}
+		for _, m := range s.reports {
+			m.WriteMetrics(&b)
 		}
 		_, _ = w.Write([]byte(b.String()))
 	case "/health":

@@ -53,6 +53,8 @@ type Settings struct {
 	ShutdownTimeout time.Duration
 	// LogLevel is debug, info, warn or error.
 	LogLevel string
+	// PasswordHashesAtOnce bounds the Argon2id hashes computed at once, each using 64 MiB (ADR 0031).
+	PasswordHashesAtOnce int
 	// Catalog is where and as whom isp-api logs in to PostgreSQL (part 2.4a2b).
 	Catalog Catalog
 }
@@ -96,6 +98,7 @@ var Bounds = []Bound{
 	{"idle_timeout_seconds", 1, 3600},
 	{"shutdown_seconds", 1, 300},
 	{"db_max_connections", 1, 64},
+	{"password_hashes_at_once", 1, 16},
 }
 
 // LogLevels are the accepted values of api.log_level.
@@ -117,6 +120,7 @@ type apiDoc struct {
 	User                *string `yaml:"user"`
 	PasswordFile        *string `yaml:"password_file"`
 	DBMaxConnections    *int64  `yaml:"db_max_connections"`
+	PasswordHashes      *int64  `yaml:"password_hashes_at_once"`
 }
 
 // catalogDoc is the part of the catalog section isp-api reads. The section's other keys are the writer's.
@@ -248,7 +252,7 @@ func (d apiDoc) settings() (Settings, error) {
 		"max_header_bytes": d.MaxHeaderBytes, "read_header_timeout_ms": d.ReadHeaderTimeoutMS,
 		"read_timeout_seconds": d.ReadTimeoutSeconds, "write_timeout_seconds": d.WriteTimeoutSeconds,
 		"idle_timeout_seconds": d.IdleTimeoutSeconds, "shutdown_seconds": d.ShutdownSeconds,
-		"db_max_connections": d.DBMaxConnections,
+		"db_max_connections": d.DBMaxConnections, "password_hashes_at_once": d.PasswordHashes,
 	}
 	for _, b := range Bounds {
 		v := values[b.Key]
@@ -267,6 +271,7 @@ func (d apiDoc) settings() (Settings, error) {
 	s.WriteTimeout = time.Duration(*d.WriteTimeoutSeconds) * time.Second
 	s.IdleTimeout = time.Duration(*d.IdleTimeoutSeconds) * time.Second
 	s.ShutdownTimeout = time.Duration(*d.ShutdownSeconds) * time.Second
+	s.PasswordHashesAtOnce = int(*d.PasswordHashes)
 	if s.ReadHeaderTimeout > s.ReadTimeout {
 		return Settings{}, errors.New("api.read_header_timeout_ms must not exceed api.read_timeout_seconds")
 	}

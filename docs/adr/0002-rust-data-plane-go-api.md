@@ -114,3 +114,10 @@ for the API.
     `isp_monitor`, a wrong password, no such login, no migrations, no such database), with the password in no
     reason, log line or metric; recovery without a restart after a grant and after a password change; and the
     binary ready on the example config, then stopping cleanly.
+- **2.4b1 (13 Dec 2026), the modules for passwords:** `golang.org/x/crypto` v0.61.0 for Argon2id (the owner's
+  "proceed", 13 Dec 2026), because Go 1.27's standard library has none and security code is not written here. Only
+  its `argon2` and `blake2b` packages are compiled in, with `golang.org/x/sys` v0.51.0 for CPU features.
+  `golang.org/x/text` (already compiled in for pgx) rises to v0.45.0 and is used directly for NFKC, and
+  `golang.org/x/sync` to v0.25.0. `x/crypto`'s other requirements (`x/net`, `x/term`) are pruned from the module
+  graph and not in `go.sum`. `govulncheck` covers what is compiled in. The hashing itself is in ADR 0031, "Built so
+  far".

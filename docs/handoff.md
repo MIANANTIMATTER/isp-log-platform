@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4a2b (isp-api on PostgreSQL); next 2.4b (login and sessions) after the owner's "go"
+# Handoff: Phase 2, part 2.4b1 (password hashing and rules); next 2.4b2 (migration 18 and the admin bootstrap) after the owner's "go"
 
 ## Exact state (13 Dec 2026)
 
@@ -289,8 +289,9 @@
       - **Not run, not affected:** the forward suite (it uses no migration, no rules and no real `isp-monitor`, and
         the platform example did not change) and the fuzz smoke (no parser changed). The UI seed uses the owner's
         container name locally; CI's UI job runs it.
-  - **2.4a2b (this part; `pgx` v5 approved with the owner's "proceed", 13 Dec 2026):** `isp-api` on PostgreSQL as
-    `isp_api`. Details in ADR 0002, "Built so far", and `docs/runbooks/metrics.md` section 5.
+  - **2.4a2b (`81e42a1`, CI run 49126041145: every job green, gate and not-gate; `pgx` v5 approved with the owner's
+    "proceed", 13 Dec 2026):** `isp-api` on PostgreSQL as `isp_api`. Details in ADR 0002, "Built so far", and
+    `docs/runbooks/metrics.md` section 5.
     - **Modules:** `github.com/jackc/pgx/v5` v5.13.0 and the five it brings (`docs/dev-setup.md`); `govulncheck`
       finds no vulnerability.
     - **Config:** `api.user`, `api.password_file` and `api.db_max_connections` in the example, the schema and
@@ -325,6 +326,40 @@
         checks installation, accounts, `--version`, units, modes and removal, none of which reads the schema's
         `api` rules. The fuzz smoke: no parser changed. The UI seed uses the owner's container name locally; CI's
         UI job runs it.
+- **2.4b (owner's "proceed", 13 Dec 2026), in four sub-parts:** login and sessions (prompt's 2.4b; ADR 0031
+  decisions 1 to 9): 2.4b1 passwords; 2.4b2 migration 18 and `isp-api bootstrap-admin`; 2.4b3 sessions; 2.4b4 CSRF,
+  throttling and lockout. The owner approved `golang.org/x/crypto` v0.61.0 for Argon2id, the split, and the choices
+  listed in ADR 0031, "Built so far".
+  - **2.4b1 (this part):** `services/api-go/internal/password`. Details in ADR 0031, "Built so far".
+    - **Modules:** `golang.org/x/crypto` v0.61.0 (only `argon2` and `blake2b` compiled in) with `golang.org/x/sys`
+      v0.51.0 (`cpu`); `golang.org/x/text` raised to v0.45.0 and used directly for NFKC; `golang.org/x/sync` raised
+      to v0.25.0. `govulncheck`: no vulnerability.
+    - **Hashing:** Argon2id at 64 MiB, 3 passes and 4 lanes; about 74 ms per hash on the development machine
+      (i7-1185G7, `BenchmarkTheRecommendedSetting`), under ADR 0031's 0.2 to 0.5 s target, which is measured on
+      the pilot (2.10d).
+    - **Config:** `api.password_hashes_at_once` (1 to 16, default 4) in the example, the schema, `isp-api`'s checks
+      and the validator (one new self-test case, rejected). `/metrics` has the hasher's series; nothing hashes
+      until the login in 2.4b3.
+    - **Tests:** four known answers from the reference C implementation (Ubuntu's `argon2` 0~20190702+dfsg-5 in a
+      throwaway container: two at the production setting, ASCII and not, and two older settings that are to be
+      written again); 23 refused stored hashes; NFKC; an overlong input never hashed; the limit at once with a
+      waiting and a cancelled hash; 40 rule cases. Thirteen deliberate breaks (the setting, strict Base64,
+      NFKC, the compare, the rehash flag, the wait count, two ceilings, the minimum length, control characters,
+      runs, look-alikes at the edges, the username) were each caught.
+    - **Found on the way:** a look-alike at the edge of a common word (`@dministrator2026!!`) was trimmed away with
+      the digits around it; the rules now try up to four look-alike characters at each edge.
+    - **Local tests before the push (13 Dec 2026),** with the static binaries rebuilt (the schema changed):
+      - `make check`: 430 Rust tests, the Go checks (`go mod verify` included) and the config validator (79 of 79
+        broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `isp-api`'s integration tests against PostgreSQL (`make test-integration`'s Go line), 4 of 4, because the
+        binary's wiring changed;
+      - the forward suite, 20 of 20 (it runs the example config, `api` section included, through the binaries);
+      - the leak scan: no hits.
+      - **Not run, not affected:** `make test-integration`'s Rust parts, the pipeline gate, the crash and outage
+        scenarios and the deploy test (no Rust code, migration or rule changed, and those suites leave out the
+        `api` section, the only part of the schema that changed); `make test-rpm` (it reads no schema rule); the
+        fuzz smoke (no parser changed). The UI seed uses the owner's container name locally; CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

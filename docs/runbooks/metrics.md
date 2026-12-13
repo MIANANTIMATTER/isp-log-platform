@@ -414,3 +414,6 @@ loopback, because TLS is not built yet.
 | `isp_api_catalog_last_check_timestamp_seconds` | When the last check ended, in Unix time. It stops moving only if checks stop |
 | `isp_api_catalog_connections_limit`, `isp_api_catalog_connections_open`, `isp_api_catalog_connections_in_use` | The catalog pool: `api.db_max_connections`, connections open now, and in use now |
 | `isp_api_catalog_acquire_waits_total` | Uses of the pool that found no idle connection and waited for one to open or be given back. Rising while in use equals the limit means the pool is too small |
+| `isp_api_password_hashes_limit`, `isp_api_password_hashes_in_flight` | Argon2id hashes allowed at once (`api.password_hashes_at_once`, 64 MiB each) and running now (part 2.4b1; logins use them from 2.4b3) |
+| `isp_api_password_hash_waits_total` | Hashes that waited because every slot was taken. Rising steadily means more logins at once than the limit, or a password-guessing run |
+| `isp_api_password_hashes_total`, `isp_api_password_hash_seconds_total` | Hashes computed and the time they took; the second over the first is the time per hash, which ADR 0031 targets at 0.2 to 0.5 s (measured on the pilot, 2.10d) |

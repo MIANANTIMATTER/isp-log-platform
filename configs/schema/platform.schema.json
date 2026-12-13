@@ -1024,6 +1024,7 @@
         "user",
         "password_file",
         "db_max_connections",
+        "password_hashes_at_once",
         "log_level"
       ],
       "properties": {
@@ -1087,6 +1088,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 64
+        },
+        "password_hashes_at_once": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "description": "Argon2id hashes computed at once, 64 MiB each (ADR 0031): bounds the memory logins can take"
         },
         "log_level": {
           "enum": [

@@ -25,6 +25,7 @@ import (
 
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
+	"isp-log-platform/services/api-go/internal/password"
 	"isp-log-platform/services/api-go/internal/server"
 )
 
@@ -87,6 +88,8 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		return 1
 	}
 	srv.Require(cat)
+	// Logins (part 2.4b3) hash through it; at most api.password_hashes_at_once at once, 64 MiB each.
+	srv.Report(password.New(settings.PasswordHashesAtOnce))
 	if err := srv.Start(); err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1

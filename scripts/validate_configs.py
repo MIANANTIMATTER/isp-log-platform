@@ -349,6 +349,7 @@ def self_test() -> int:
         ("platform", "api password file relative", mut(platform, lambda d: d["api"].update(
             password_file="secrets/api-password"))),
         ("platform", "api pool of 0", mut(platform, lambda d: d["api"].update(db_max_connections=0))),
+        ("platform", "api 17 hashes at once", mut(platform, lambda d: d["api"].update(password_hashes_at_once=17))),
         ("rules", "unknown check", mut(rules, lambda d: d["rules"][0].update(check="free_form_query"))),
         ("rules", "expression field", mut(rules, lambda d: d["rules"][0].update(expr="rate(x[5m]) > 1"))),
         ("rules", "duplicate id", mut(rules, lambda d: d["rules"][1].update(id=d["rules"][0]["id"]))),

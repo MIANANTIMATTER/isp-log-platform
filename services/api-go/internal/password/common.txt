@@ -1,0 +1,49 @@
+# Long passwords that are tried first (ADR 0031 decision 2), lower case, one per line. Only entries of 15 or more
+# characters matter: shorter ones are refused for their length. Rules in rules.go also refuse one short part
+# repeated, a straight run of letters or digits, and a common word with only digits and symbols around it.
+qwertyuiopasdfghjklzxcvbnm
+qwertyuiopasdfghjkl
+qwertyuiopasdfgh
+qwertyuiopasdfg
+qwertyuiop123456
+qwertyuiop1234567890
+1234567890qwertyuiop
+asdfghjklqwertyuiop
+zxcvbnmasdfghjklqwertyuiop
+asdfghjklzxcvbnm
+qazwsxedcrfvtgb
+qazwsxedcrfvtgbyhn
+qazwsxedcrfvtgbyhnujm
+qazwsxedcrfvtgbyhnujmikolp
+1qaz2wsx3edc4rfv
+1qaz2wsx3edc4rfv5tgb
+1qaz2wsx3edc4rfv5tgb6yhn
+1qaz@wsx3edc$rfv
+!qaz@wsx#edc$rfv
+1qazxsw23edcvfr4
+zaq12wsxcde34rfv
+zaq1xsw2cde3vfr4
+1q2w3e4r5t6y7u8i
+1q2w3e4r5t6y7u8i9o
+1q2w3e4r5t6y7u8i9o0p
+q1w2e3r4t5y6u7i8
+q1w2e3r4t5y6u7i8o9
+q1w2e3r4t5y6u7i8o9p0
+123qweasdzxc456rty
+123456789987654321
+1234567890987654321
+12345678987654321
+123456789876543210
+12345678910111213
+1234567891011121314
+123456789101112131415
+11223344556677889900
+112233445566778899
+1122334455667788
+1234567890!@#$%^&*()
+!@#$%^&*()1234567890
+thequickbrownfox
+thequickbrownfoxjumpsoverthelazydog
+correcthorsebatterystaple
+correct horse battery staple
+iloveyouforever

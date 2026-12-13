@@ -26,6 +26,29 @@
     `/ready` check reads no row from a table of each role, so the login must hold both: a login with only one, a
     group role without its grants, a wrong password and a database without migration 17 each give their own reason,
     tested against PostgreSQL. `api.user` may not be `catalog.user`.
+  - **2.4b (owner's "proceed", 13 Dec 2026)** is built in four parts: 2.4b1 passwords; 2.4b2 migration 18 and the
+    admin bootstrap; 2.4b3 sessions; 2.4b4 CSRF, throttling and lockout. Choices taken with it: the login and
+    password endpoints take form-encoded bodies (what an HTML form and HTMX send) and answer JSON; a failed login's
+    journal line never carries the attempted username, because people type passwords into that field; `--recover`
+    warns in the journal from 2.4b2, and its audit row and alert email come with the audit in 2.5.
+  - **2.4b1 (13 Dec 2026), decisions 1 and 2** (`services/api-go/internal/password`):
+    - **Argon2id** at RFC 9106's second setting (64 MiB, 3 passes, 4 lanes, 16-byte salt, 32-byte hash) as a PHC
+      string, from `golang.org/x/crypto` (ADR 0002). Checked against four known answers made by the reference C
+      implementation (Ubuntu's `argon2` 0~20190702+dfsg-5). About 74 ms per hash on the development machine; the
+      pilot's figure (2.10d) decides whether to raise the passes.
+    - **Verifying** compares in constant time and says when a stored hash was made with other parameters, so the
+      login can write a new one. A stored hash is read strictly: Argon2id version 19 only, one spelling, a 16- to
+      64-byte salt and a 32- to 64-byte output, and at most 256 MiB, 10 passes and 16 lanes, so a row changed in
+      the database cannot make a login take more.
+    - **NFKC** before hashing (NIST SP 800-63B), so one password has one hash however it was typed; at most 512
+      bytes are hashed.
+    - **At most `api.password_hashes_at_once` hashes at once** (default 4, so about 256 MiB), with metrics; a
+      waiting login gives up when its request ends.
+    - **The rules for a new password:** 15 to 128 characters after NFKC, no control characters, not containing the
+      username (when it has 4 or more characters), and not guessable. Guessable means one of a built-in list of
+      long common passwords; one short part repeated; a straight run of letters or digits; or only common words
+      (this service's own names among them) with digits, symbols and separators around or between them, also
+      written with look-alike characters. No composition rules. Each refusal names the rule, never the password.
 
 ## Context
 

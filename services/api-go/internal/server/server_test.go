@@ -70,15 +70,23 @@ type running struct {
 
 func start(t *testing.T, settings config.Settings, routes []Route, deps ...Dependency) *running {
 	t.Helper()
+	return startWith(t, settings, routes, func(srv *Server) {
+		for _, d := range deps {
+			srv.Require(d)
+		}
+	})
+}
+
+// startWith starts a server after prepare has added what it needs.
+func startWith(t *testing.T, settings config.Settings, routes []Route, prepare func(*Server)) *running {
+	t.Helper()
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	srv, err := New(settings, logger, BuildInfo{Version: "0.1.0", Go: "go-test", Revision: "unknown"}, routes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range deps {
-		srv.Require(d)
-	}
+	prepare(srv)
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -424,6 +432,23 @@ func TestReadyWaitsForEveryDependency(t *testing.T) {
 	}
 	first.ok.Store(false)
 	check(503, "first unavailable: a fixed reason\n", "0")
+}
+
+// reporter has series of its own and no say in readiness.
+type reporter struct{}
+
+func (reporter) WriteMetrics(w io.Writer) { fmt.Fprint(w, "isp_api_reporter_series 7\n") }
+
+// TestReportedSeriesDoNotDecideReadiness: series added with Report are on /metrics, and /ready does not wait for
+// them.
+func TestReportedSeriesDoNotDecideReadiness(t *testing.T) {
+	r := startWith(t, testSettings(), nil, func(srv *Server) { srv.Report(reporter{}) })
+	if resp, body := do(t, "GET", r.mon+"/ready", nil, nil); resp.StatusCode != 200 || string(body) != "ready\n" {
+		t.Errorf("/ready: %d %q", resp.StatusCode, body)
+	}
+	if series := scrape(t, r); series["isp_api_reporter_series"] != "7" {
+		t.Errorf("the reported series: %v", series)
+	}
 }
 
 func TestMonitoringListener(t *testing.T) {
