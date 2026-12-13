@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,13 +68,16 @@ type running struct {
 	stoppedOK bool
 }
 
-func start(t *testing.T, settings config.Settings, routes []Route) *running {
+func start(t *testing.T, settings config.Settings, routes []Route, deps ...Dependency) *running {
 	t.Helper()
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	srv, err := New(settings, logger, BuildInfo{Version: "0.1.0", Go: "go-test", Revision: "unknown"}, routes)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, d := range deps {
+		srv.Require(d)
 	}
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
@@ -380,6 +384,46 @@ func TestMetricsAreWellFormedAndBounded(t *testing.T) {
 	if requestSeries != 4 {
 		t.Errorf("%d request series for 40 different paths and 13 methods, want 4", requestSeries)
 	}
+}
+
+// dependency stands in for the catalog.
+type dependency struct {
+	name string
+	ok   atomic.Bool
+}
+
+func (d *dependency) Ready() (bool, string) {
+	return d.ok.Load(), d.name + " unavailable: a fixed reason"
+}
+func (d *dependency) WriteMetrics(w io.Writer) {
+	fmt.Fprintf(w, "isp_api_%s_up %d\n", d.name, map[bool]int{true: 1}[d.ok.Load()])
+}
+
+// TestReadyWaitsForEveryDependency: /ready and isp_api_ready say not ready, with the first unusable dependency's
+// reason, until each one is usable; /metrics carries each dependency's series.
+func TestReadyWaitsForEveryDependency(t *testing.T) {
+	first, second := &dependency{name: "first"}, &dependency{name: "second"}
+	r := start(t, testSettings(), nil, first, second)
+	check := func(status int, body, ready string) {
+		t.Helper()
+		resp, got := do(t, "GET", r.mon+"/ready", nil, nil)
+		if resp.StatusCode != status || string(got) != body {
+			t.Errorf("/ready: %d %q, want %d %q", resp.StatusCode, got, status, body)
+		}
+		if series := scrape(t, r); series["isp_api_ready"] != ready {
+			t.Errorf("isp_api_ready %s, want %s", series["isp_api_ready"], ready)
+		}
+	}
+	check(503, "first unavailable: a fixed reason\n", "0")
+	first.ok.Store(true)
+	check(503, "second unavailable: a fixed reason\n", "0")
+	second.ok.Store(true)
+	check(200, "ready\n", "1")
+	if series := scrape(t, r); series["isp_api_first_up"] != "1" || series["isp_api_second_up"] != "1" {
+		t.Errorf("the dependencies' series: %v", series)
+	}
+	first.ok.Store(false)
+	check(503, "first unavailable: a fixed reason\n", "0")
 }
 
 func TestMonitoringListener(t *testing.T) {

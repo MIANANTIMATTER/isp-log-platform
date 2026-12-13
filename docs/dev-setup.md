@@ -29,6 +29,7 @@ Project dependencies (pinned in the repo, installed per checkout):
 | pbjson / pbjson-build / pbjson-types | **0.9.0** | `Cargo.toml`, `Cargo.lock` | proto3 JSON (golden fixtures) |
 | serde / serde_json | **1.0.229 / 1.0.154** | `Cargo.toml`, `Cargo.lock` | JSON in tests |
 | go.yaml.in/yaml/v3 | **v3.0.6** | `services/api-go/go.mod`, `go.sum` | `isp-api` reads `platform.yaml` (the YAML project's maintained line of `gopkg.in/yaml.v3`) |
+| github.com/jackc/pgx/v5 | **v5.13.0** | `services/api-go/go.mod`, `go.sum` | `isp-api`'s PostgreSQL driver and pool (part 2.4a2b). It brings `jackc/pgpassfile` v1.0.0, `jackc/pgservicefile` v0.0.0-20240606120523-5a60cdf6a761, `jackc/puddle/v2` v2.2.3, `golang.org/x/sync` v0.22.0 and `golang.org/x/text` v0.41.0 |
 | jiff / jiff-tzdb | **0.2.39 / 0.1.9** | `Cargo.toml`, `Cargo.lock` | Time conversion with a timezone database bundled into the binary. `chrono` is not used directly because RustSec lists it as unmaintained |
 | parquet / arrow-array / arrow-schema | **60.2.0** (RUSTSEC-2026-0595 fixed) | `Cargo.toml`, `Cargo.lock` | Segment files |
 | zstd / zstd-safe / zstd-sys | **0.14.3 / 8.2.0 / 2.1.2** | `Cargo.lock` | Compression; RUSTSEC-2026-0391 requires zstd >= 0.14.3 |
@@ -403,7 +404,7 @@ tests. `make check` does not need Docker.
 
 ```bash
 make dev-up            # PostgreSQL on 127.0.0.1:55432, Kafka on 127.0.0.1:59092
-make test-integration  # catalog and Kafka tests, including a broker crash
+make test-integration  # catalog, search, isp-api and Kafka tests, including a broker crash
 make dev-down          # stop it and keep its data
 ```
 

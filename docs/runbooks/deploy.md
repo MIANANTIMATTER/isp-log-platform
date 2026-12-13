@@ -12,6 +12,8 @@ Rocky's own `ansible-core`; every run is logged in `/var/log/isp-log/deploy-run-
 - `platform.yaml`, `devices.yaml` and the secret files under `/etc/isp-log-platform/`.
 - **Leave out the `search` section of `platform.yaml` until part 2.10 packages `isp-search`.** With it, preflight
   demands its secret, and `isp-monitor` alerts that `isp-search` is down (`docs/runbooks/search.md`).
+- **Leave out the `api` section too until part 2.10 packages `isp-api`.** With it, `isp-monitor` polls `isp-api`
+  and alerts `ApiDown` (`docs/runbooks/metrics.md` section 5).
 
 ## 2. Deploy or upgrade
 

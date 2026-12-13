@@ -82,3 +82,35 @@ for the API.
     get `api.shutdown_seconds`; what is still running then is closed and the exit code is 1.
   - **CI:** `make go-check` in `make check` (gofmt, `go mod tidy -diff`, `go mod verify`, `go vet`, tests with the
     race detector) and `make govulncheck` (v1.11.0) in the `make check` job.
+- **2.4a2b (13 Dec 2026), `isp-api` on PostgreSQL:**
+  - **Driver:** `github.com/jackc/pgx/v5` v5.13.0 and its pool, `pgxpool`, with the modules they bring
+    (`jackc/pgpassfile`, `jackc/pgservicefile`, `jackc/puddle/v2`, `golang.org/x/sync`, `golang.org/x/text`), pinned
+    in `go.sum` and under `govulncheck`. No ORM.
+  - **Config:** `api.user`, `api.password_file` and `api.db_max_connections` (1 to 64). The host, port, database
+    and sslmode are the `catalog` section's, under the Rust catalog's rules: loopback only, `sslmode: disable` until
+    TLS is implemented. `api.user` must not be `catalog.user` (the writer's login); `isp-api` and the config
+    validator both refuse it.
+  - **The password file** follows the Rust services' rules: a regular file (a link is followed), no access for
+    other users, at most 1024 bytes, trailing line ends removed, not empty. It is read at the start (a bad file is
+    exit 2) and again for every new connection, so a changed password needs no restart. An error names the file
+    and the rule, never the content.
+  - **The environment is ignored.** pgx reads `PG*` variables, service files and password files; `isp-api` sets
+    every connection setting itself and clears the rest (fallback hosts, TLS, Kerberos), so only `platform.yaml`
+    decides where and as whom it connects. A test sets each of those variables and checks that nothing changes.
+  - **Every session** starts with `application_name` `isp-api`, `statement_timeout` 15 s, `lock_timeout` 5 s and
+    `idle_in_transaction_session_timeout` 30 s; a connection gets 5 s to open. The pool opens connections when
+    needed, keeps none idle on purpose, and holds at most `api.db_max_connections`.
+  - **`/ready`:** a check every 2 s, at most 2 s each, reads no row from one table of each kind the pages need: the
+    searchable view and the open alerts (`api_reader`) and `users` (`api_identity`). Every table's privileges are
+    checked even though no row is read, so a missing role, grant or migration shows. When it fails, `/ready` is 503
+    `catalog unavailable: <reason>`, from a fixed list (`docs/runbooks/metrics.md` section 5) that holds no secret
+    and no server message. `openapi.yaml` lists every answer, and a test holds that list to the code. A log line
+    at each change gives the reason and the SQLSTATE.
+  - **Metrics:** `isp_api_catalog_up`, `isp_api_catalog_checks_total{result}`, the last check's time, and the
+    pool's limit, open and in-use connections and waits.
+  - **Tests:** without PostgreSQL, the password-file rules, the reason of each error, the environment ignored, and
+    an unreachable catalog in the binary. Against PostgreSQL, in `make test-integration` and CI's catalog job:
+    ready with both roles and the session settings; each reason (one role only, `api_reader` without
+    `isp_monitor`, a wrong password, no such login, no migrations, no such database), with the password in no
+    reason, log line or metric; recovery without a restart after a grant and after a password change; and the
+    binary ready on the example config, then stopping cleanly.

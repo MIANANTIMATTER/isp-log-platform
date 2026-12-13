@@ -117,6 +117,9 @@ api:                               # ADR 0002, ADR 0031: isp-api, the only servi
   write_timeout_seconds: 60        # the whole answer
   idle_timeout_seconds: 60         # an idle keep-alive connection
   shutdown_seconds: 20             # at SIGTERM, in-flight requests may finish for this long, then are closed
+  user: isp_api                    # login role, member of api_reader and api_identity (migration 17); never catalog.user
+  password_file: /etc/isp-log-platform/secrets/api-password   # file contents never in git
+  db_max_connections: 8            # catalog connections at once (pool); the host, port and database are catalog's
   log_level: info                  # debug | info | warn | error; no level logs paths, queries, headers or bodies
 
 admission:                         # ADR 0010, docs/spec/SOURCE_ADMISSION_POLICY.md

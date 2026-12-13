@@ -54,6 +54,15 @@ const (
 	monitoringConnections  = 8
 )
 
+// Dependency is something isp-api needs in order to answer, such as the catalog (part 2.4a2b). /ready is 503
+// while one is not usable.
+type Dependency interface {
+	// Ready reports whether it is usable now and, if not, why: words from a fixed list that hold no secret.
+	Ready() (bool, string)
+	// WriteMetrics writes its series to /metrics.
+	WriteMetrics(w io.Writer)
+}
+
 // Server is isp-api's two listeners.
 type Server struct {
 	settings config.Settings
@@ -61,7 +70,8 @@ type Server struct {
 	build    BuildInfo
 	metrics  *Metrics
 	routes   map[string]map[string]http.HandlerFunc
-	ready    atomic.Bool
+	deps     []Dependency
+	started  atomic.Bool
 	draining atomic.Bool
 
 	api, monitoring      *http.Server
@@ -115,7 +125,27 @@ func New(settings config.Settings, logger *slog.Logger, build BuildInfo, routes 
 // Metrics gives the server's metrics, for tests.
 func (s *Server) Metrics() *Metrics { return s.metrics }
 
-// Start binds both listeners and starts serving; the server is ready once it returns nil.
+// Require adds a dependency that /ready waits for. Call it before Start.
+func (s *Server) Require(d Dependency) { s.deps = append(s.deps, d) }
+
+// readiness is /ready's answer: ready once started and while every dependency is usable; otherwise the reason, the
+// first dependency's when several are not usable.
+func (s *Server) readiness() (bool, string) {
+	switch {
+	case s.draining.Load():
+		return false, "shutting down"
+	case !s.started.Load():
+		return false, "starting"
+	}
+	for _, d := range s.deps {
+		if ok, why := d.Ready(); !ok {
+			return false, why
+		}
+	}
+	return true, "ready"
+}
+
+// Start binds both listeners and starts serving; the server is ready once it returns nil and its dependencies are.
 func (s *Server) Start() error {
 	apiLn, err := net.Listen("tcp", s.settings.Listen.String())
 	if err != nil {
@@ -132,7 +162,7 @@ func (s *Server) Start() error {
 	s.apiAddr, s.monitorAddr = apiLn.Addr(), monitoringLn.Addr()
 	go func() { s.serveErrors <- s.api.Serve(s.apiLn) }()
 	go func() { s.serveErrors <- s.monitoring.Serve(s.monitoringLn) }()
-	s.ready.Store(true)
+	s.started.Store(true)
 	s.logger.Info("isp-api started", "listen", s.apiAddr.String(), "metrics_listen", s.monitorAddr.String(),
 		"version", s.build.Version, "go", s.build.Go, "revision", s.build.Revision)
 	return nil
@@ -153,7 +183,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	case err := <-s.serveErrors:
 		failure = fmt.Errorf("a listener stopped: %w", err)
 	}
-	s.ready.Store(false)
 	s.draining.Store(true)
 	s.logger.Info("isp-api stopping", "in_flight", s.metrics.InFlight.Load(),
 		"shutdown_seconds", int(s.settings.ShutdownTimeout/time.Second))
@@ -338,20 +367,21 @@ func (s *Server) serveMonitoring(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/metrics":
-		_, _ = w.Write([]byte(s.metrics.render(s.ready.Load(), s.build)))
+		ready, _ := s.readiness()
+		var b strings.Builder
+		b.WriteString(s.metrics.render(ready, s.build))
+		for _, d := range s.deps {
+			d.WriteMetrics(&b)
+		}
+		_, _ = w.Write([]byte(b.String()))
 	case "/health":
 		_, _ = w.Write([]byte("ok\n"))
 	case "/ready":
-		switch {
-		case s.ready.Load():
-			_, _ = w.Write([]byte("ready\n"))
-		case s.draining.Load():
+		ready, why := s.readiness()
+		if !ready {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("shutting down\n"))
-		default:
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("starting\n"))
 		}
+		_, _ = w.Write([]byte(why + "\n"))
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("not found: use /metrics, /health or /ready\n"))

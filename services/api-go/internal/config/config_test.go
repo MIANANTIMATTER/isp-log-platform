@@ -25,14 +25,35 @@ const section = `api:
   write_timeout_seconds: 60
   idle_timeout_seconds: 60
   shutdown_seconds: 20
+  user: isp_api
+  password_file: /run/isp-test/api-password
+  db_max_connections: 8
   log_level: info
+`
+
+// catalogSection is the writer's catalog section; isp-api reads its server, never its login.
+const catalogSection = `catalog:
+  host: 127.0.0.1
+  port: 5432
+  database: isp_log_catalog
+  user: isp_log_writer
+  password_file: /etc/isp-log-platform/secrets/catalog-password
+  sslmode: disable
+  max_connections: 16
 `
 
 func with(old, replacement string) []byte {
 	if !strings.Contains(section, old) {
 		panic("test section has no " + old)
 	}
-	return []byte("other: {kept: for other services}\n" + strings.Replace(section, old, replacement, 1))
+	return []byte("other: {kept: for other services}\n" + strings.Replace(section, old, replacement, 1) + catalogSection)
+}
+
+func withCatalog(old, replacement string) []byte {
+	if !strings.Contains(catalogSection, old) {
+		panic("test catalog section has no " + old)
+	}
+	return []byte(section + strings.Replace(catalogSection, old, replacement, 1))
 }
 
 func TestTheExampleLoads(t *testing.T) {
@@ -48,6 +69,8 @@ func TestTheExampleLoads(t *testing.T) {
 		MaxHeaderBytes: 16384, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
 		WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, ShutdownTimeout: 20 * time.Second,
 		LogLevel: "info",
+		Catalog: Catalog{Host: "127.0.0.1", Port: 5432, Database: "isp_log_catalog", User: "isp_api",
+			PasswordFile: "/etc/isp-log-platform/secrets/api-password", MaxConnections: 8},
 	}
 	if s != want {
 		t.Errorf("got %+v, want %+v", s, want)
@@ -96,12 +119,52 @@ func TestRefused(t *testing.T) {
 		{"a negative number", "max_connections: 64", "max_connections: -1", "api.max_connections"},
 		{"a string for a number", "max_connections: 64", "max_connections: many", "invalid api section"},
 		{"unknown log level", "log_level: info", "log_level: trace", "api.log_level must be"},
+		{"a login in capitals", "user: isp_api", "user: ISP_API", "api.user has a form"},
+		{"a login with a quote", "user: isp_api", `user: "isp'api"`, "api.user has a form"},
+		{"the writer's login", "user: isp_api", "user: isp_log_writer", "not catalog.user"},
+		{"a relative secret", "password_file: /run/isp-test/api-password", "password_file: secrets/api", "api.password_file has a form"},
+		{"a secret with a space", "password_file: /run/isp-test/api-password", "password_file: /run/a b", "api.password_file has a form"},
+		{"a pool of 0", "db_max_connections: 8", "db_max_connections: 0", "api.db_max_connections must be 1 to 64"},
+		{"a pool of 65", "db_max_connections: 8", "db_max_connections: 65", "api.db_max_connections must be 1 to 64"},
 	}
 	for _, c := range cases {
 		_, err := Parse(with(c.old, c.replacement))
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: got %v, want an error containing %q", c.name, err, c.want)
 		}
+	}
+}
+
+// TestTheCatalogServer: isp-api takes the server from the catalog section, under the rule every service's catalog
+// connection follows (crates/catalog, config.rs): loopback with sslmode disable until TLS is built.
+func TestTheCatalogServer(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "127.0.0.2", "localhost"} {
+		s, err := Parse(withCatalog("host: 127.0.0.1", "host: "+host))
+		if err != nil || s.Catalog.Host != host {
+			t.Errorf("%s: %v", host, err)
+		}
+	}
+	cases := []struct{ name, old, replacement, want string }{
+		{"a public address", "host: 127.0.0.1", "host: 192.0.2.10", "catalog.host must be loopback"},
+		{"a host name", "host: 127.0.0.1", "host: db.example", "catalog.host must be loopback"},
+		{"the wildcard", "host: 127.0.0.1", "host: 0.0.0.0", "catalog.host must be loopback"},
+		{"IPv6, which the schema refuses", "host: 127.0.0.1", "host: '::1'", "catalog.host has a form"},
+		{"no host", "  host: 127.0.0.1\n", "", "catalog.host is missing"},
+		{"port 0", "port: 5432", "port: 0", "catalog.port must be 1 to 65535"},
+		{"no port", "  port: 5432\n", "", "catalog.port must be 1 to 65535"},
+		{"a database with a dash", "database: isp_log_catalog", "database: isp-log", "catalog.database has a form"},
+		{"TLS, not built yet", "sslmode: disable", "sslmode: verify-full", "catalog.sslmode must be disable"},
+		{"no sslmode", "  sslmode: disable\n", "", "catalog.sslmode must be disable"},
+		{"a string for the port", "port: 5432", "port: postgres", "the catalog section cannot be read"},
+	}
+	for _, c := range cases {
+		_, err := Parse(withCatalog(c.old, c.replacement))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want an error containing %q", c.name, err, c.want)
+		}
+	}
+	if _, err := Parse([]byte(section)); err == nil || !strings.Contains(err.Error(), "no catalog section") {
+		t.Errorf("without a catalog section: %v", err)
 	}
 }
 
@@ -146,21 +209,28 @@ func TestTheseChecksAreTheSchemasRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type property struct {
+		Type    string   `json:"type"`
+		Minimum *int64   `json:"minimum"`
+		Maximum *int64   `json:"maximum"`
+		Pattern string   `json:"pattern"`
+		Enum    []string `json:"enum"`
+		Ref     string   `json:"$ref"`
+	}
 	var schema struct {
 		Properties struct {
 			API struct {
-				AdditionalProperties *bool    `json:"additionalProperties"`
-				Required             []string `json:"required"`
-				Properties           map[string]struct {
-					Type    string   `json:"type"`
-					Minimum *int64   `json:"minimum"`
-					Maximum *int64   `json:"maximum"`
-					Pattern string   `json:"pattern"`
-					Enum    []string `json:"enum"`
-				} `json:"properties"`
+				AdditionalProperties *bool               `json:"additionalProperties"`
+				Required             []string            `json:"required"`
+				Properties           map[string]property `json:"properties"`
 			} `json:"api"`
+			Catalog struct {
+				Required   []string            `json:"required"`
+				Properties map[string]property `json:"properties"`
+			} `json:"catalog"`
 		} `json:"properties"`
-		Required []string `json:"required"`
+		Definitions map[string]property `json:"definitions"`
+		Required    []string            `json:"required"`
 	}
 	if err := json.Unmarshal(data, &schema); err != nil {
 		t.Fatal(err)
@@ -174,7 +244,7 @@ func TestTheseChecksAreTheSchemasRules(t *testing.T) {
 			t.Error("the schema requires the api section; it is optional for hosts without isp-api")
 		}
 	}
-	keys := []string{"listen", "metrics_listen", "log_level"}
+	keys := []string{"listen", "metrics_listen", "log_level", "user", "password_file"}
 	for _, b := range Bounds {
 		keys = append(keys, b.Key)
 		p, ok := api.Properties[b.Key]
@@ -199,6 +269,35 @@ func TestTheseChecksAreTheSchemasRules(t *testing.T) {
 	}
 	if got := strings.Join(api.Properties["log_level"].Enum, ","); got != strings.Join(LogLevels, ",") {
 		t.Errorf("log levels: the schema %s, isp-api %v", got, LogLevels)
+	}
+	// The string keys isp-api reads, in api and in catalog: the same patterns, following a $ref.
+	catalog := schema.Properties.Catalog
+	for place, want := range Patterns {
+		section, key, _ := strings.Cut(place, ".")
+		p, ok := api.Properties[key], true
+		if section == "catalog" {
+			p, ok = catalog.Properties[key]
+			if !strings.Contains(","+strings.Join(catalog.Required, ",")+",", ","+key+",") {
+				t.Errorf("%s: the schema does not require it", place)
+			}
+		}
+		if ref, found := strings.CutPrefix(p.Ref, "#/definitions/"); found {
+			p = schema.Definitions[ref]
+		}
+		if !ok || p.Pattern != want {
+			t.Errorf("%s: the schema's pattern is %q, isp-api's %q", place, p.Pattern, want)
+		}
+	}
+	for _, key := range []string{"port", "sslmode"} {
+		if !strings.Contains(","+strings.Join(catalog.Required, ",")+",", ","+key+",") {
+			t.Errorf("catalog.%s: the schema does not require it", key)
+		}
+	}
+	if p := catalog.Properties["port"]; p.Minimum == nil || *p.Minimum != 1 || p.Maximum == nil || *p.Maximum != 65535 {
+		t.Error("catalog.port: the schema's range is not 1 to 65535")
+	}
+	if !strings.Contains(","+strings.Join(catalog.Properties["sslmode"].Enum, ",")+",", ",disable,") {
+		t.Error("catalog.sslmode: the schema no longer allows disable, the only mode isp-api accepts")
 	}
 	// The listeners: the schema's pattern, and isp-api accepting nothing it refuses.
 	const pattern = `^(127\.0\.0\.1|\[::1\]):[0-9]{1,5}$`

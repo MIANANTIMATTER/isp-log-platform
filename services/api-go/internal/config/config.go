@@ -6,6 +6,9 @@
 // the schema's rules, strictly: an unknown or missing key, a value out of range, or a listener off loopback is
 // refused before anything starts. TestTheseChecksAreTheSchemasRules fails when the two differ. Errors name the
 // key, never a secret.
+//
+// From part 2.4a2b it also reads the catalog section's host, port, database and sslmode: isp-api logs in to the same
+// PostgreSQL as its own role (api.user, a member of api_reader and api_identity, migration 17), never as the writer.
 package config
 
 import (
@@ -16,6 +19,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -49,6 +53,29 @@ type Settings struct {
 	ShutdownTimeout time.Duration
 	// LogLevel is debug, info, warn or error.
 	LogLevel string
+	// Catalog is where and as whom isp-api logs in to PostgreSQL (part 2.4a2b).
+	Catalog Catalog
+}
+
+// Catalog is isp-api's PostgreSQL login: api.user with the secret in api.password_file, on the server the catalog
+// section names. As for every service, the server must be on loopback with sslmode disable until TLS is built.
+type Catalog struct {
+	Host         string
+	Port         uint16
+	Database     string
+	User         string
+	PasswordFile string
+	// MaxConnections bounds the pool (api.db_max_connections).
+	MaxConnections int
+}
+
+// Patterns are the schema's patterns for the string keys checked here, by their place in platform.yaml. They must
+// equal the schema's (TestTheseChecksAreTheSchemasRules).
+var Patterns = map[string]string{
+	"api.user":          `^[a-z_][a-z0-9_]{0,62}$`,
+	"api.password_file": `^/[A-Za-z0-9._/-]+$`,
+	"catalog.host":      `^[A-Za-z0-9.-]+$`,
+	"catalog.database":  `^[a-z_][a-z0-9_]{0,62}$`,
 }
 
 // Bound is the allowed range of one integer key of the api section.
@@ -68,6 +95,7 @@ var Bounds = []Bound{
 	{"write_timeout_seconds", 1, 3600},
 	{"idle_timeout_seconds", 1, 3600},
 	{"shutdown_seconds", 1, 300},
+	{"db_max_connections", 1, 64},
 }
 
 // LogLevels are the accepted values of api.log_level.
@@ -86,6 +114,18 @@ type apiDoc struct {
 	IdleTimeoutSeconds  *int64  `yaml:"idle_timeout_seconds"`
 	ShutdownSeconds     *int64  `yaml:"shutdown_seconds"`
 	LogLevel            *string `yaml:"log_level"`
+	User                *string `yaml:"user"`
+	PasswordFile        *string `yaml:"password_file"`
+	DBMaxConnections    *int64  `yaml:"db_max_connections"`
+}
+
+// catalogDoc is the part of the catalog section isp-api reads. The section's other keys are the writer's.
+type catalogDoc struct {
+	Host     *string `yaml:"host"`
+	Port     *int64  `yaml:"port"`
+	Database *string `yaml:"database"`
+	User     *string `yaml:"user"`
+	SSLMode  *string `yaml:"sslmode"`
 }
 
 // Load reads path and returns the api section's settings.
@@ -126,7 +166,69 @@ func Parse(data []byte) (Settings, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return Settings{}, fmt.Errorf("invalid api section: %w", err)
 	}
-	return doc.settings()
+	s, err := doc.settings()
+	if err != nil {
+		return Settings{}, err
+	}
+	catalogNode, ok := top["catalog"]
+	if !ok {
+		return Settings{}, errors.New("the platform config has no catalog section")
+	}
+	var c catalogDoc
+	if err := catalogNode.Decode(&c); err != nil {
+		return Settings{}, errors.New("the catalog section cannot be read")
+	}
+	if s.Catalog, err = c.catalog(doc); err != nil {
+		return Settings{}, err
+	}
+	return s, nil
+}
+
+func (c catalogDoc) catalog(api apiDoc) (Catalog, error) {
+	host, err := matching("catalog.host", c.Host)
+	if err != nil {
+		return Catalog{}, err
+	}
+	// The rule of every service's catalog connection (crates/catalog, config.rs): no credentials over a network.
+	if addr, err := netip.ParseAddr(host); host != "localhost" && (err != nil || !addr.IsLoopback()) {
+		return Catalog{}, errors.New("catalog.host must be loopback: TLS is not implemented yet")
+	}
+	if c.Port == nil || *c.Port < 1 || *c.Port > 65535 {
+		return Catalog{}, errors.New("catalog.port must be 1 to 65535")
+	}
+	database, err := matching("catalog.database", c.Database)
+	if err != nil {
+		return Catalog{}, err
+	}
+	if c.SSLMode == nil || *c.SSLMode != "disable" {
+		return Catalog{}, errors.New("catalog.sslmode must be disable on loopback until TLS is implemented")
+	}
+	user, err := matching("api.user", api.User)
+	if err != nil {
+		return Catalog{}, err
+	}
+	if c.User != nil && *c.User == user {
+		return Catalog{}, errors.New("api.user must be isp-api's own login, not catalog.user (the writer's)")
+	}
+	passwordFile, err := matching("api.password_file", api.PasswordFile)
+	if err != nil {
+		return Catalog{}, err
+	}
+	return Catalog{
+		Host: host, Port: uint16(*c.Port), Database: database, User: user, PasswordFile: passwordFile,
+		MaxConnections: int(*api.DBMaxConnections),
+	}, nil
+}
+
+// matching returns a required string key that matches its schema pattern.
+func matching(key string, value *string) (string, error) {
+	if value == nil {
+		return "", fmt.Errorf("%s is missing", key)
+	}
+	if !regexp.MustCompile(Patterns[key]).MatchString(*value) {
+		return "", fmt.Errorf("%s has a form the schema does not allow", key)
+	}
+	return *value, nil
 }
 
 func (d apiDoc) settings() (Settings, error) {
@@ -146,6 +248,7 @@ func (d apiDoc) settings() (Settings, error) {
 		"max_header_bytes": d.MaxHeaderBytes, "read_header_timeout_ms": d.ReadHeaderTimeoutMS,
 		"read_timeout_seconds": d.ReadTimeoutSeconds, "write_timeout_seconds": d.WriteTimeoutSeconds,
 		"idle_timeout_seconds": d.IdleTimeoutSeconds, "shutdown_seconds": d.ShutdownSeconds,
+		"db_max_connections": d.DBMaxConnections,
 	}
 	for _, b := range Bounds {
 		v := values[b.Key]

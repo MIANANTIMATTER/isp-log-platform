@@ -4,7 +4,10 @@
 //	isp-api check-config --config /etc/isp-log-platform/platform.yaml
 //	isp-api version
 //
-// Exit codes: 0 done, 1 failed while running, 2 bad usage or config.
+// Exit codes: 0 done, 1 failed while running, 2 bad usage, config or password file.
+//
+// From part 2.4a2b, isp-api logs in to the catalog's PostgreSQL as api.user, and /ready is 503 until it can use
+// it (internal/catalog). check-config checks the config file only, not the password file.
 package main
 
 import (
@@ -20,6 +23,7 @@ import (
 	"runtime/debug"
 	"syscall"
 
+	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/server"
 )
@@ -70,18 +74,36 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	_ = level.UnmarshalText([]byte(settings.LogLevel)) // validated by config
 	// JSON lines on stderr, which systemd sends to the journal.
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
+	// The password file is part of the config: a missing or unsafe one stops the start before anything listens.
+	cat, err := catalog.Open(settings.Catalog, logger)
+	if err != nil {
+		logger.Error("isp-api cannot start", "error", err.Error())
+		return 2
+	}
+	defer cat.Close()
 	srv, err := server.New(settings, logger, build(), server.APIRoutes())
 	if err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
 	}
+	srv.Require(cat)
 	if err := srv.Start(); err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
 	}
+	// The first check runs at once, then every 2 s; /ready is 503 until one finds the catalog usable.
+	checks, stopChecks := context.WithCancel(context.Background())
+	checking := make(chan struct{})
+	go func() {
+		defer close(checking)
+		cat.Run(checks)
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	if err := srv.Serve(ctx); err != nil {
+	err = srv.Serve(ctx)
+	stopChecks()
+	<-checking
+	if err != nil {
 		if !errors.Is(err, server.ErrShutdownForced) {
 			logger.Error("isp-api failed", "error", err.Error())
 		}

@@ -186,6 +186,8 @@ def cross_check_platform(doc: dict) -> list[str]:
             errors.append("api.listen and api.metrics_listen must use different ports")
         if api["read_header_timeout_ms"] > api["read_timeout_seconds"] * 1000:
             errors.append("api.read_header_timeout_ms must not exceed api.read_timeout_seconds")
+        if api["user"] == catalog["user"]:  # part 2.4a2b: never the writer's login
+            errors.append("api.user must be isp-api's own login, not catalog.user")
     return errors
 
 
@@ -343,6 +345,10 @@ def self_test() -> int:
         ("platform", "api unknown log level", mut(platform, lambda d: d["api"].update(log_level="trace"))),
         ("platform", "api header wait > request", mut(platform, lambda d: d["api"].update(
             read_header_timeout_ms=40000, read_timeout_seconds=30))),
+        ("platform", "api as the writer's login", mut(platform, lambda d: d["api"].update(user="isp_log_writer"))),
+        ("platform", "api password file relative", mut(platform, lambda d: d["api"].update(
+            password_file="secrets/api-password"))),
+        ("platform", "api pool of 0", mut(platform, lambda d: d["api"].update(db_max_connections=0))),
         ("rules", "unknown check", mut(rules, lambda d: d["rules"][0].update(check="free_form_query"))),
         ("rules", "expression field", mut(rules, lambda d: d["rules"][0].update(expr="rate(x[5m]) > 1"))),
         ("rules", "duplicate id", mut(rules, lambda d: d["rules"][1].update(id=d["rules"][0]["id"]))),

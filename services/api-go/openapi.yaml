@@ -45,7 +45,9 @@ paths:
         description: api.metrics_listen, read by isp-monitor
     get:
       operationId: ready
-      summary: Readiness, 200 while the API listener serves; 503 while starting and from the start of a shutdown.
+      summary: >-
+        Readiness, 200 while the API listener serves and the last catalog check (every 2 s, as api.user) passed;
+        503 while starting, from the start of a shutdown, and while the catalog cannot be used.
       responses:
         "200":
           description: Ready.
@@ -53,10 +55,22 @@ paths:
             text/plain:
               schema: {type: string, const: "ready\n"}
         "503":
-          description: Not ready, with the reason.
+          description: Not ready, with a reason from this fixed list; none holds a secret (docs/runbooks/metrics.md, section 5).
           content:
             text/plain:
-              schema: {type: string, enum: ["starting\n", "shutting down\n"]}
+              schema:
+                type: string
+                enum:
+                  - "starting\n"
+                  - "shutting down\n"
+                  - "catalog unavailable: not checked yet\n"
+                  - "catalog unavailable: PostgreSQL does not answer\n"
+                  - "catalog unavailable: the login was refused\n"
+                  - "catalog unavailable: the login lacks a privilege of api_reader or api_identity\n"
+                  - "catalog unavailable: the database, schema or tables are missing (migration 17 is needed)\n"
+                  - "catalog unavailable: no answer within the check's 2 s\n"
+                  - "catalog unavailable: the password file cannot be read\n"
+                  - "catalog unavailable: the check failed\n"
   /metrics:
     x-isp-listener: monitoring
     servers:

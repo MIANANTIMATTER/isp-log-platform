@@ -1021,6 +1021,9 @@
         "write_timeout_seconds",
         "idle_timeout_seconds",
         "shutdown_seconds",
+        "user",
+        "password_file",
+        "db_max_connections",
         "log_level"
       ],
       "properties": {
@@ -1071,6 +1074,19 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 300
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "description": "isp-api's own login, a member of api_reader and api_identity (migration 17)"
+        },
+        "password_file": {
+          "$ref": "#/definitions/abs_path"
+        },
+        "db_max_connections": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
         },
         "log_level": {
           "enum": [

@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4a2a (isp-api's database roles); next 2.4a2b (isp-api on PostgreSQL) after the owner's "go"
+# Handoff: Phase 2, part 2.4a2b (isp-api on PostgreSQL); next 2.4b (login and sessions) after the owner's "go"
 
 ## Exact state (13 Dec 2026)
 
@@ -257,7 +257,8 @@
         - the deploy test (18 of 18, 41 minutes; it installs the RPMs from `target/rpm`).
       - **The UI seed** was not run locally: it uses the owner's UI-stack container name `isp-ui-postgres`. CI's UI
         job runs it.
-  - **2.4a2a (this part):** migration 17 and `isp-monitor` polling `isp-api`. Details in ADR 0031, "Built so far".
+  - **2.4a2a (`6af7331`, CI run 49118554580: every job green, gate and not-gate; owner's "proceed" 13 Dec 2026):**
+    migration 17 and `isp-monitor` polling `isp-api`. Details in ADR 0031, "Built so far".
     - **Migration 17 (`0017_api_roles.sql`):** the group roles `api_reader` (the searchable views, the inventory
       and its history, every `isp_monitor` table; read-only) and `api_identity` (users: read, create, and change
       `status` only; roles and assignments: read). Credentials and sessions come with their tables in 2.4b, the
@@ -288,9 +289,42 @@
       - **Not run, not affected:** the forward suite (it uses no migration, no rules and no real `isp-monitor`, and
         the platform example did not change) and the fuzz smoke (no parser changed). The UI seed uses the owner's
         container name locally; CI's UI job runs it.
-  - **2.4a2b (next):** `isp-api` connects to PostgreSQL as `isp_api` (`api.user`, `api.password_file`, the
-    `catalog` section's host, port, database and sslmode), and `/ready` checks it. It needs a PostgreSQL driver for
-    Go, the first module beyond YAML: the proposal is `github.com/jackc/pgx/v5`, with `govulncheck` on it.
+  - **2.4a2b (this part; `pgx` v5 approved with the owner's "proceed", 13 Dec 2026):** `isp-api` on PostgreSQL as
+    `isp_api`. Details in ADR 0002, "Built so far", and `docs/runbooks/metrics.md` section 5.
+    - **Modules:** `github.com/jackc/pgx/v5` v5.13.0 and the five it brings (`docs/dev-setup.md`); `govulncheck`
+      finds no vulnerability.
+    - **Config:** `api.user`, `api.password_file` and `api.db_max_connections` in the example, the schema and
+      `isp-api`'s own checks. The host, port, database and sslmode come from the `catalog` section, under the Rust
+      catalog's rules (loopback, `disable`). `api.user` may not be `catalog.user`, checked by `isp-api` and by the
+      config validator (3 new self-test cases, all rejected).
+    - **The service:** a bounded pool whose connections ignore the `PG*` environment, set their session limits,
+      and read the password file for each new connection. `/ready` checks both roles every 2 s and gives one of a
+      fixed list of reasons; metrics for the check and the pool. A bad password file at the start is exit 2.
+    - **Tests:** without PostgreSQL in `make check` (the password-file rules, every error's reason, the environment
+      ignored, the binary with no catalog, an unsafe password file at the start). Against PostgreSQL in
+      `make test-integration` and CI's catalog job, which now installs Go: 3 catalog tests (ready with both roles
+      and the session settings; 7 failure cases each with its reason and no password in a reason, log line or
+      metric; recovery without a restart after a grant and after a password change) and the binary ready on the
+      example config. `openapi.yaml` lists every `/ready` answer, held to the reasons by a test. Eight deliberate
+      breaks (the `api.user` pattern, a SQLSTATE's reason, the mode check, a session limit, the `users` or the
+      `isp_monitor` part of the check, a reason's words, an answer left out of `openapi.yaml`) were each caught.
+    - **The test helper (`internal/testpg`)** creates a database per test from the migration files, as the
+      catalog's runner applies them, and serializes its changes across test processes with an advisory lock,
+      because roles belong to the whole server.
+    - **The deploy runbook** now says to leave out the `api` section, like `search`, until 2.10 packages `isp-api`.
+    - **Local tests before the push (13 Dec 2026),** with the static binaries rebuilt (the schema changed):
+      - `make check`: 430 Rust tests, the Go checks (`go mod verify` included) and the config validator (78 of 78
+        broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 67 of 67 (catalog 32, oracle 2, search-core 21, search-service 1, Kafka 7, and
+        `isp-api`'s 4);
+      - the forward suite, 20 of 20 (it runs the example config, `api` section included, through the binaries);
+      - the leak scan: no hits.
+      - **Not run, not affected:** the pipeline gate, the crash and outage scenarios and the deploy test leave out
+        the `api` section, the only part of the schema that changed, and no Rust code changed. `make test-rpm`
+        checks installation, accounts, `--version`, units, modes and removal, none of which reads the schema's
+        `api` rules. The fuzz smoke: no parser changed. The UI seed uses the owner's container name locally; CI's
+        UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

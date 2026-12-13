@@ -21,7 +21,11 @@
       databases, replicate or bypass row security. A test lists every privilege each role holds on the database,
       the schemas, every table, view, column, sequence and function, and fails on any other.
     - **The login `isp_api`** (member of both) is created by the deploy with its secret in 2.10, like the other
-      services' logins; the tests create it now. `isp-api` connects with it in 2.4a2b.
+      services' logins; the tests create it now.
+  - **2.4a2b (13 Dec 2026), `isp-api` logs in as `isp_api`** (`api.user`, `api.password_file`; ADR 0002). Its
+    `/ready` check reads no row from a table of each role, so the login must hold both: a login with only one, a
+    group role without its grants, a wrong password and a database without migration 17 each give their own reason,
+    tested against PostgreSQL. `api.user` may not be `catalog.user`.
 
 ## Context
 

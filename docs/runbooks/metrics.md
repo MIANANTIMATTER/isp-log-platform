@@ -35,7 +35,7 @@ curl -s http://127.0.0.1:9610/ready        # e.g. "paused: free disk space is be
 | `isp-ingest-worker` | Its Kafka session is up with partitions assigned, and its loop made progress in the last 60 s |
 | `isp-segment-writer` | Its catalog and Kafka sessions are up, it is not paused for low disk, and its loop made progress in the last 60 s |
 | `isp-search` | Its data root is a directory and it can read the catalog's searchable view, checked every 2 s |
-| `isp-api` | Its API listener serves. 503 `starting` before that and `shutting down` from SIGTERM on (part 2.4a1; PostgreSQL is added in 2.4a2b) |
+| `isp-api` | Its API listener serves and its last catalog check passed, logged in as `api.user` (every 2 s). Otherwise 503 `starting`, `shutting down` from SIGTERM on, or `catalog unavailable: <reason>` (section 5) |
 
 The 10-minute liveness limit is above the longest Kafka retry, so a slow broker makes a service not ready,
 not dead.
@@ -377,6 +377,21 @@ loopback, because TLS is not built yet.
   test until the RPM carries `isp-api` (part 2.10), and the pipeline suite, which also leaves out the rule.
 - **When `ApiDown` fires:** `curl -s http://127.0.0.1:9650/ready` gives the reason, or nothing if the process is
   not running; `journalctl -u isp-api` has its log. Ingestion and search go on meanwhile.
+- **The catalog check (part 2.4a2b):** every 2 s, at most 2 s each, `isp-api` logs in as `api.user` with
+  `api.password_file` and reads no row from the searchable view, the open alerts and `users`, which needs both of
+  its roles (migration 17). The password file is read again for every new connection, so after fixing a cause
+  the next check recovers without a restart. A log line `catalog unavailable` with `reason` and `sqlstate` (and
+  `detail` for the password file) is written when the state changes, and `catalog available` when it recovers.
+
+| Reason (`result` label) | `/ready` says `catalog unavailable:` | What to check |
+|---|---|---|
+| `unreachable` | PostgreSQL does not answer | `systemctl status postgresql`; `catalog.host` and `catalog.port`; also PostgreSQL out of connections, starting or stopping |
+| `login_refused` | the login was refused | The password in `api.password_file` against the login's, whether the login exists, `pg_hba.conf`; PostgreSQL's own log says which |
+| `missing_privileges` | the login lacks a privilege of api_reader or api_identity | `\du` on the login: it needs both roles. If it has them, a grant of migration 17 was changed (`docs/schema/catalog-v1.md`, "What `isp-api` can see") |
+| `schema_not_ready` | the database, schema or tables are missing (migration 17 is needed) | `catalog.database`, and `isp-catalog migrate` run as the migration role |
+| `timeout` | no answer within the check's 2 s | Load and locks on PostgreSQL (`pg_stat_activity`) |
+| `password_file` | the password file cannot be read | The log line's `detail` names the rule: a regular file, no access for other users, 1 to 1024 bytes |
+| `failed` | the check failed | The log line's `sqlstate` |
 - **Labels** take values from fixed lists only: `route` is a path from the route table or `unmatched`, `method`
   one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS or `other`, and `status` one of a fixed list or `other`.
   A request's own path, query, headers and body never become a label or a log field.
@@ -394,3 +409,8 @@ loopback, because TLS is not built yet.
 | `isp_api_request_ids_replaced_total` | Requests whose `X-Request-Id` was not 1 to 64 characters of `A-Z a-z 0-9 . _ : -`, so a new id was given |
 | `isp_api_panics_total` | Handlers that panicked, answered 500 `internal`. Expected 0; the log names where, never the value |
 | `isp_api_monitoring_connections_refused_total` | Connections to this port closed because 8 were open |
+| `isp_api_catalog_up` | 1 while the last catalog check passed |
+| `isp_api_catalog_checks_total{result}` | Catalog checks by result: `ok` or a reason above |
+| `isp_api_catalog_last_check_timestamp_seconds` | When the last check ended, in Unix time. It stops moving only if checks stop |
+| `isp_api_catalog_connections_limit`, `isp_api_catalog_connections_open`, `isp_api_catalog_connections_in_use` | The catalog pool: `api.db_max_connections`, connections open now, and in use now |
+| `isp_api_catalog_acquire_waits_total` | Uses of the pool that found no idle connection and waited for one to open or be given back. Rising while in use equals the limit means the pool is too small |

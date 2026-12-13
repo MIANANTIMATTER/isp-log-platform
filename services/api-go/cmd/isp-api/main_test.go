@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -52,83 +54,220 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// TestTheBinaryStopsCleanlyOnSIGTERM builds isp-api, runs it on the example config with free ports, and checks
-// that it serves, logs JSON lines, and exits 0 on SIGTERM with /ready turned off.
-func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds and runs the binary")
-	}
-	dir := t.TempDir()
+// buildBinary builds isp-api into dir.
+func buildBinary(t *testing.T, dir string) string {
+	t.Helper()
 	bin := filepath.Join(dir, "isp-api")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v: %s", err, out)
 	}
+	return bin
+}
+
+// fictionalPassword is a made-up secret that must never appear in a log line, /ready or /metrics.
+const fictionalPassword = "fictional-api-secret-7f3a"
+
+// The example config's lines that the tests replace.
+const (
+	examplePasswordFile = "password_file: /etc/isp-log-platform/secrets/api-password"
+	exampleCatalogPort  = "  port: 5432\n"
+)
+
+// fictionalSecret writes fictionalPassword to a file in dir with the given mode.
+func fictionalSecret(t *testing.T, dir string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(dir, "api-password")
+	if err := os.WriteFile(path, []byte(fictionalPassword+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// exampleConfig writes the example config with the given listener ports and each replacement made once.
+func exampleConfig(t *testing.T, dir string, apiPort, monPort int, replace map[string]string) string {
+	t.Helper()
 	text, err := os.ReadFile(example)
 	if err != nil {
 		t.Fatal(err)
 	}
-	apiPort, monPort := freePort(t), freePort(t)
-	cfg := strings.Replace(string(text), "listen: 127.0.0.1:9660", fmt.Sprintf("listen: 127.0.0.1:%d", apiPort), 1)
-	cfg = strings.Replace(cfg, "metrics_listen: 127.0.0.1:9650", fmt.Sprintf("metrics_listen: 127.0.0.1:%d", monPort), 1)
+	replace["listen: 127.0.0.1:9660"] = fmt.Sprintf("listen: 127.0.0.1:%d", apiPort)
+	replace["metrics_listen: 127.0.0.1:9650"] = fmt.Sprintf("metrics_listen: 127.0.0.1:%d", monPort)
+	cfg := string(text)
+	for old, replacement := range replace {
+		if !strings.Contains(cfg, old) {
+			t.Fatalf("the example config has no %q", old)
+		}
+		cfg = strings.Replace(cfg, old, replacement, 1)
+	}
 	path := filepath.Join(dir, "platform.yaml")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
-	cmd := exec.Command(bin, "run", "--config", path)
-	cmd.Stderr = &logs
-	if err := cmd.Start(); err != nil {
+	return path
+}
+
+// noCatalog points the example config at a fictional password file with the given mode and a catalog port where
+// nothing listens.
+func noCatalog(t *testing.T, dir string, mode os.FileMode) map[string]string {
+	t.Helper()
+	return map[string]string{
+		examplePasswordFile: "password_file: " + fictionalSecret(t, dir, mode),
+		exampleCatalogPort:  fmt.Sprintf("  port: %d\n", freePort(t)),
+	}
+}
+
+// lockedBuffer collects a child's stderr; the test reads it while the child still writes.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// started is isp-api running as a child process, killed when the test ends if it is still running.
+type started struct {
+	cmd    *exec.Cmd
+	logs   *lockedBuffer
+	exited chan error
+}
+
+func start(t *testing.T, bin, config string) *started {
+	t.Helper()
+	s := &started{cmd: exec.Command(bin, "run", "--config", config), logs: &lockedBuffer{}, exited: make(chan error, 1)}
+	s.cmd.Stderr = s.logs
+	if err := s.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	defer func() { _ = cmd.Process.Kill() }()
+	go func() { s.exited <- s.cmd.Wait() }()
+	t.Cleanup(func() { _ = s.cmd.Process.Kill() })
+	return s
+}
 
-	ready := fmt.Sprintf("http://127.0.0.1:%d/ready", monPort)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		resp, err := http.Get(ready)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == 200 {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("not ready in 10 s: %s", logs.String())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/anything", apiPort))
+// get answers a GET's status and body.
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 404 || !strings.Contains(string(body), `"code":"not_found"`) {
-		t.Errorf("the API listener: %d %s", resp.StatusCode, body)
-	}
+	return resp.StatusCode, string(body)
+}
 
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+// waitFor polls url until it answers status with body, for up to 10 s.
+func (s *started) waitFor(t *testing.T, url string, status int, body string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if resp, err := http.Get(url); err == nil {
+			got, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == status && string(got) == body {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no %d %q from %s in 10 s: %s", status, body, url, s.logs.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// stop sends SIGTERM and answers the messages of the JSON log lines once isp-api has exited 0.
+func (s *started) stop(t *testing.T) string {
+	t.Helper()
+	if err := s.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-exited:
+	case err := <-s.exited:
 		if err != nil {
-			t.Errorf("exit after SIGTERM: %v: %s", err, logs.String())
+			t.Errorf("exit after SIGTERM: %v: %s", err, s.logs.String())
 		}
 	case <-time.After(25 * time.Second):
 		t.Fatal("no exit within api.shutdown_seconds")
 	}
 	var messages []string
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(s.logs.String()), "\n") {
 		var m map[string]any
 		if err := json.Unmarshal([]byte(line), &m); err != nil {
 			t.Fatalf("not a JSON log line: %q", line)
 		}
 		messages = append(messages, fmt.Sprint(m["msg"]))
 	}
-	if got := strings.Join(messages, ", "); got != "isp-api started, request, isp-api stopping, isp-api stopped" {
+	return strings.Join(messages, ", ")
+}
+
+// TestAnUnsafePasswordFileStopsTheStart: a password file other users can read is a config error, exit 2, named
+// in the log without its content.
+func TestAnUnsafePasswordFileStopsTheStart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the binary")
+	}
+	dir := t.TempDir()
+	bin := buildBinary(t, dir)
+	path := exampleConfig(t, dir, freePort(t), freePort(t), noCatalog(t, dir, 0o644))
+	var logs bytes.Buffer
+	cmd := exec.Command(bin, "run", "--config", path)
+	cmd.Stderr = &logs
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Fatalf("exit: %v: %s", err, logs.String())
+	}
+	if !strings.Contains(logs.String(), "must not be accessible to other users") ||
+		strings.Contains(logs.String(), fictionalPassword) {
+		t.Errorf("the log: %s", logs.String())
+	}
+}
+
+// TestTheBinaryStopsCleanlyOnSIGTERM builds isp-api and runs it on the example config with free ports and no
+// PostgreSQL. It serves, says why it is not ready, logs JSON lines, and exits 0 on SIGTERM. The catalog itself is
+// tested against PostgreSQL in the integration tests (make test-integration).
+func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the binary")
+	}
+	dir := t.TempDir()
+	bin := buildBinary(t, dir)
+	apiPort, monPort := freePort(t), freePort(t)
+	s := start(t, bin, exampleConfig(t, dir, apiPort, monPort, noCatalog(t, dir, 0o600)))
+
+	// Started, and the first check found nothing listening where the catalog should be.
+	s.waitFor(t, fmt.Sprintf("http://127.0.0.1:%d/ready", monPort), 503, "catalog unavailable: PostgreSQL does not answer\n")
+	_, text := get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
+	for _, want := range []string{"\nisp_api_ready 0\n", "\nisp_api_catalog_up 0\n", "\nisp_api_catalog_connections_limit 8\n"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
+		}
+	}
+	if !strings.Contains(text, `isp_api_catalog_checks_total{result="unreachable"} `) ||
+		strings.Contains(text, `isp_api_catalog_checks_total{result="unreachable"} 0`) {
+		t.Error("/metrics does not count the unreachable checks")
+	}
+	status, body := get(t, fmt.Sprintf("http://127.0.0.1:%d/anything", apiPort))
+	if status != 404 || !strings.Contains(body, `"code":"not_found"`) {
+		t.Errorf("the API listener: %d %s", status, body)
+	}
+
+	if got := s.stop(t); got != "isp-api started, catalog unavailable, request, isp-api stopping, isp-api stopped" {
 		t.Errorf("log lines: %s", got)
+	}
+	if strings.Contains(s.logs.String(), fictionalPassword) || strings.Contains(text, fictionalPassword) {
+		t.Error("the password reached the log or /metrics")
 	}
 }
