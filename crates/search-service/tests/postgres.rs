@@ -391,29 +391,31 @@ fn lookups_over_the_socket_return_the_callers_rows_with_their_ids_and_window() {
         .expect("tenant-b's segment")
         .get(0);
     change_a_data_byte(&db.root().join(b_path));
+    // A pass marks the segment changed as soon as it finds it, and adds its counts when it ends: wait for both, or
+    // a scrape in between sees the segment changed and the counts still 0 (CI run 49133799430).
+    let counted = |text: &str| {
+        [
+            "isp_search_scrub_failures_total{reason=\"checksum_differs\"} ",
+            "isp_search_scrub_failures_total{reason=\"missing\"} ",
+        ]
+        .iter()
+        .all(|line| {
+            text.lines()
+                .any(|l| l.starts_with(line) && !l.ends_with(" 0"))
+        })
+    };
     let started = Instant::now();
-    let scraped = loop {
+    loop {
         let (status, text) = get(metrics, "GET /metrics HTTP/1.1\r\n\r\n");
         assert_eq!(status, 200);
-        if text.contains("\nisp_search_segments_changed 1\n") {
-            break text;
+        if text.contains("\nisp_search_segments_changed 1\n") && counted(&text) {
+            break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "the scrub never found it: {text}"
+            "the scrub never found and counted both: {text}"
         );
         std::thread::sleep(Duration::from_millis(100));
-    };
-    for line in [
-        "isp_search_scrub_failures_total{reason=\"checksum_differs\"} ",
-        "isp_search_scrub_failures_total{reason=\"missing\"} ",
-    ] {
-        assert!(
-            scraped
-                .lines()
-                .any(|l| l.starts_with(line) && !l.ends_with(" 0")),
-            "{line}: {scraped}"
-        );
     }
     let changed = search(&server.socket, "it-changed", &lookup(&["tenant-b"]));
     assert_eq!(

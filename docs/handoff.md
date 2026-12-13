@@ -360,6 +360,19 @@
         scenarios and the deploy test (no Rust code, migration or rule changed, and those suites leave out the
         `api` section, the only part of the schema that changed); `make test-rpm` (it reads no schema rule); the
         fuzz smoke (no parser changed). The UI seed uses the owner's container name locally; CI's UI job runs it.
+    - **CI run 49133799430 (`5e4f44d`): one gate test failed;** every other job passed, the not-gate job
+      included.
+      - **What failed:** in the catalog integration tests, `search-service`'s
+        `lookups_over_the_socket_return_the_callers_rows_with_their_ids_and_window` (part 2.3b3). It read
+        `/metrics` between a scrub pass marking the changed segment (`isp_search_segments_changed 1`) and the same
+        pass adding its counts, so the failure counts it checks were still 0.
+      - **The service is right:** the segment is excluded at once, and a pass's counts come at its end. The test now
+        waits for both, within the same 30 s.
+      - **Proof:** with a 500 ms pause put between the two for the check only, the old test failed at the same line
+        every time and the new one passed.
+      - **What the local tests missed:** nothing in 2.4b1's code. The race is in a 2.3b3 test and had passed every
+        earlier run, locally and in CI.
+      - **Fixed** in the next commit, after `make check`, the whole `make test-integration` and the leak scan.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
