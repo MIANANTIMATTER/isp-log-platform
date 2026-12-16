@@ -1,0 +1,244 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"isp-log-platform/services/api-go/internal/sessions"
+)
+
+// unusedDB fails the test if anything reaches the database.
+type unusedDB struct{ t *testing.T }
+
+func (d unusedDB) Begin(context.Context) (pgx.Tx, error) {
+	d.t.Error("the database was used")
+	return nil, context.Canceled
+}
+
+func (d unusedDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	d.t.Error("the database was used")
+	return pgconn.CommandTag{}, context.Canceled
+}
+
+func (d unusedDB) QueryRow(context.Context, string, ...any) pgx.Row {
+	d.t.Error("the database was used")
+	return errRow{}
+}
+
+type errRow struct{}
+
+func (errRow) Scan(...any) error { return context.Canceled }
+
+func offline(t *testing.T) *Handler {
+	t.Helper()
+	store, err := sessions.New(unusedDB{t}, sessions.Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Handler{db: unusedDB{t}, store: store}
+}
+
+func errorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body struct {
+		Error struct{ Code, Message string } `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("not the error format: %s", rec.Body)
+	}
+	return body.Error.Code
+}
+
+// TestTheCookieHasItsFlags: exactly the flags ADR 0031 decision 8 names, and a clearing cookie with the same.
+func TestTheCookieHasItsFlags(t *testing.T) {
+	rec := httptest.NewRecorder()
+	setCookie(rec, "abc")
+	clearCookie(rec)
+	got := rec.Result().Header.Values("Set-Cookie")
+	want := []string{
+		"__Host-isp_session=abc; Path=/; HttpOnly; Secure; SameSite=Strict",
+		"__Host-isp_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("Set-Cookie:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestOnlyOneCookieIsASession: none, or several of the name, is no session.
+func TestOnlyOneCookieIsASession(t *testing.T) {
+	for header, want := range map[string]string{
+		"":                                      "",
+		"other=1":                               "",
+		CookieName + "=a":                       "a",
+		"x=1; " + CookieName + "=b":             "b",
+		CookieName + "=a; " + CookieName + "=b": "",
+		"isp_session=a":                         "",
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		if header != "" {
+			r.Header.Set("Cookie", header)
+		}
+		if got := cookieToken(r); got != want {
+			t.Errorf("Cookie %q: %q, want %q", header, got, want)
+		}
+	}
+}
+
+// TestTheClientAddress: nginx's X-Real-IP when there is exactly one valid address, else the connection's.
+func TestTheClientAddress(t *testing.T) {
+	cases := []struct{ remote, real, want string }{
+		{"127.0.0.1:40000", "198.51.100.7", "198.51.100.7"},
+		{"127.0.0.1:40000", " 2001:db8::7 ", "2001:db8::7"},
+		{"127.0.0.1:40000", "::ffff:192.0.2.9", "192.0.2.9"},
+		{"127.0.0.1:40000", "", "127.0.0.1"},
+		{"127.0.0.1:40000", "not an address", "127.0.0.1"},
+		{"127.0.0.1:40000", "198.51.100.7, 192.0.2.1", "127.0.0.1"},
+		{"127.0.0.1:40000", "fe80::1%eth0", "127.0.0.1"},
+		{"[::1]:40000", "", "::1"},
+		{"garbage", "", "invalid IP"},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = c.remote
+		if c.real != "" {
+			r.Header.Set("X-Real-IP", c.real)
+		}
+		if got := clientAddress(r).String(); got != c.want {
+			t.Errorf("%s %q: %s, want %s", c.remote, c.real, got, c.want)
+		}
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:1"
+	r.Header.Add("X-Real-IP", "198.51.100.7")
+	r.Header.Add("X-Real-IP", "192.0.2.1")
+	if got := clientAddress(r); got != netip.MustParseAddr("127.0.0.1") {
+		t.Errorf("two X-Real-IP headers: %s", got)
+	}
+	if addressText(netip.Addr{}) != "unknown" {
+		t.Error("no address")
+	}
+}
+
+// TestALoginIsOneForm: anything but one username and one password in a UTF-8 form is refused before the database.
+func TestALoginIsOneForm(t *testing.T) {
+	h := offline(t)
+	cases := []struct{ name, contentType, body string }{
+		{"no type", "", "username=a&password=b"},
+		{"JSON", "application/json", `{"username":"a","password":"b"}`},
+		{"a form sent as text", "text/plain", "username=a&password=b"},
+		{"multipart", "multipart/form-data; boundary=x", "--x--"},
+		{"another charset", formType + "; charset=iso-8859-1", "username=a&password=b"},
+		{"a malformed type", formType + "; charset", "username=a&password=b"},
+		{"a malformed form", formType, "username=%zz&password=b"},
+		{"no password", formType, "username=a"},
+		{"no username", formType, "password=b"},
+		{"two usernames", formType, "username=a&username=c&password=b"},
+		{"two passwords", formType, "username=a&password=b&password=c"},
+		{"empty", formType, ""},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest("POST", LoginPath, strings.NewReader(c.body))
+		if c.contentType != "" {
+			r.Header.Set("Content-Type", c.contentType)
+		}
+		rec := httptest.NewRecorder()
+		h.login(rec, r)
+		if rec.Code != 400 || errorCode(t, rec) != "invalid_request" {
+			t.Errorf("%s: %d %s", c.name, rec.Code, rec.Body)
+		}
+		if strings.Contains(rec.Body.String(), "password=") || rec.Header().Get("Set-Cookie") != "" {
+			t.Errorf("%s: %s %v", c.name, rec.Body, rec.Header())
+		}
+	}
+	// A charset that is UTF-8, in any case, is a form.
+	if _, ok := readForm(httptest.NewRecorder(), formRequest(formType+"; charset=UTF-8", "a=1")); !ok {
+		t.Error("charset=UTF-8 refused")
+	}
+}
+
+func formRequest(contentType, body string) *http.Request {
+	r := httptest.NewRequest("POST", LoginPath, strings.NewReader(body))
+	r.Header.Set("Content-Type", contentType)
+	return r
+}
+
+// TestRequireWithoutASession: no cookie, a malformed one or two of them never reach the database and are answered
+// 401 unauthenticated; a cookie that names no session is cleared.
+func TestRequireWithoutASession(t *testing.T) {
+	h := offline(t)
+	served := false
+	handler := h.Require(Settling, func(http.ResponseWriter, *http.Request, sessions.Session) { served = true })
+	for _, c := range []struct {
+		cookie  string
+		cleared bool
+	}{
+		{"", false},
+		{CookieName + "=not-a-token", true},
+		{CookieName + "=" + strings.Repeat("A", 43) + "; " + CookieName + "=x", false},
+	} {
+		r := httptest.NewRequest("GET", SessionPath, nil)
+		if c.cookie != "" {
+			r.Header.Set("Cookie", c.cookie)
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		if rec.Code != 401 || errorCode(t, rec) != "unauthenticated" {
+			t.Errorf("%q: %d %s", c.cookie, rec.Code, rec.Body)
+		}
+		if cleared := strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0"); cleared != c.cleared {
+			t.Errorf("%q: cookie cleared %t", c.cookie, cleared)
+		}
+	}
+	if served {
+		t.Error("served without a session")
+	}
+}
+
+// TestLogoutWithoutASession: nothing to end, the cookie cleared, 204, and no database.
+func TestLogoutWithoutASession(t *testing.T) {
+	h := offline(t)
+	rec := httptest.NewRecorder()
+	h.logout(rec, httptest.NewRequest("POST", LogoutPath, nil))
+	if rec.Code != 204 || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") || rec.Body.Len() != 0 {
+		t.Errorf("%d %v %q", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
+// TestTheRoutes: the table can be built without a handler (for the OpenAPI test), and each route's method.
+func TestTheRoutes(t *testing.T) {
+	var got []string
+	for _, r := range Routes(nil) {
+		got = append(got, r.Method+" "+r.Path)
+	}
+	want := "POST /api/v1/auth/login, POST /api/v1/auth/logout, GET /api/v1/auth/session"
+	if strings.Join(got, ", ") != want {
+		t.Errorf("routes %v", got)
+	}
+}
+
+// TestTheSeriesAreAFixedList: the logins' and logouts' series, whatever happened.
+func TestTheSeriesAreAFixedList(t *testing.T) {
+	h := &Handler{}
+	h.logins[loginOK].Add(2)
+	h.logins[loginFailedResult].Add(3)
+	h.logouts.Add(1)
+	var b strings.Builder
+	h.WriteMetrics(&b)
+	want := `isp_api_logins_total{result="ok"} 2
+isp_api_logins_total{result="failed"} 3
+isp_api_logins_total{result="full"} 0
+isp_api_logins_total{result="error"} 0
+isp_api_logouts_total 1
+`
+	if b.String() != want {
+		t.Errorf("metrics:\n%s", b.String())
+	}
+}

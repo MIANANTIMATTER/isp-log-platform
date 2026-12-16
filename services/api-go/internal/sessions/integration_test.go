@@ -83,7 +83,7 @@ func TestIntegrationASessionIsStartedAndChecked(t *testing.T) {
 	db, _, store := open(t, Default)
 	ctx := context.Background()
 	user := users(t, db, 1)[0]
-	sess, err := store.Start(ctx, user, Active, client)
+	sess, err := store.Start(ctx, user, Active, client, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +118,11 @@ func TestIntegrationASessionIsStartedAndChecked(t *testing.T) {
 		t.Error("the token itself is in the database")
 	}
 	// An IPv4 address seen as IPv6 is kept as IPv4, and no address is kept as none.
-	mapped, err := store.Start(ctx, user, PasswordChange, netip.MustParseAddr("::ffff:198.51.100.7"))
+	mapped, err := store.Start(ctx, user, PasswordChange, netip.MustParseAddr("::ffff:198.51.100.7"), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	none, err := store.Start(ctx, user, Active, netip.Addr{})
+	none, err := store.Start(ctx, user, Active, netip.Addr{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestIntegrationSessionsExpire(t *testing.T) {
 	var s [3]Session
 	for i := range s {
 		var err error
-		if s[i], err = store.Start(ctx, user, Active, client); err != nil {
+		if s[i], err = store.Start(ctx, user, Active, client, "", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -194,7 +194,7 @@ func TestIntegrationAUserHasAtMostThreeSessions(t *testing.T) {
 	user := users(t, db, 1)[0]
 	var s []Session
 	for range 4 {
-		sess, err := store.Start(ctx, user, Active, client)
+		sess, err := store.Start(ctx, user, Active, client, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -214,7 +214,7 @@ func TestIntegrationAUserHasAtMostThreeSessions(t *testing.T) {
 	db.Exec(`UPDATE isp_auth.sessions SET created_at = now() - interval '31 minutes',
 		last_seen_at = now() - interval '31 minutes', idle_expires_at = now() - interval '1 minute'
 		WHERE session_sha256 = sha256(convert_to('` + s[1].Token + `', 'UTF8'))`)
-	if _, err := store.Start(ctx, user, Active, client); err != nil {
+	if _, err := store.Start(ctx, user, Active, client, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := live(t, db); got != "live 3; ended: limit 1" {
@@ -229,17 +229,17 @@ func TestIntegrationThePlatformCapRefusesANewSession(t *testing.T) {
 	ctx := context.Background()
 	ids := users(t, db, 2)
 	for _, user := range []string{ids[0], ids[0], ids[0], ids[1]} {
-		if _, err := store.Start(ctx, user, Active, client); err != nil {
+		if _, err := store.Start(ctx, user, Active, client, "", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.Start(ctx, ids[1], Active, client); !errors.Is(err, ErrFull) {
+	if _, err := store.Start(ctx, ids[1], Active, client, "", nil); !errors.Is(err, ErrFull) {
 		t.Errorf("a fifth session: %v", err)
 	}
 	if got := live(t, db); got != "live 4; ended: " {
 		t.Errorf("after the refusal: %s", got)
 	}
-	if _, err := store.Start(ctx, ids[0], Active, client); err != nil {
+	if _, err := store.Start(ctx, ids[0], Active, client, "", nil); err != nil {
 		t.Errorf("a fourth for the first account: %v", err)
 	}
 	if got := live(t, db); got != "live 4; ended: limit 1" {
@@ -279,7 +279,7 @@ func TestIntegrationLoginsAtOnceKeepTheCap(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, err := store.Start(ctx, user, Active, client)
+			_, err := store.Start(ctx, user, Active, client, "", nil)
 			results <- err
 		}()
 	}
@@ -311,15 +311,15 @@ func TestIntegrationEndedSessionsAndAccounts(t *testing.T) {
 	db, _, store := open(t, Default)
 	ctx := context.Background()
 	ids := users(t, db, 2)
-	sess, err := store.Start(ctx, ids[0], Active, client)
+	sess, err := store.Start(ctx, ids[0], Active, client, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ended, err := store.End(ctx, sess.Token, Logout); !ended || err != nil {
-		t.Fatalf("logout: %t, %v", ended, err)
+	if ended, err := store.End(ctx, sess.Token, Logout); ended != sess.UserID || err != nil {
+		t.Fatalf("logout: %q, %v", ended, err)
 	}
-	if ended, err := store.End(ctx, sess.Token, Logout); ended || err != nil {
-		t.Errorf("a second logout: %t, %v", ended, err)
+	if ended, err := store.End(ctx, sess.Token, Logout); ended != "" || err != nil {
+		t.Errorf("a second logout: %q, %v", ended, err)
 	}
 	if _, err := store.Check(ctx, sess.Token); !errors.Is(err, ErrEnded) {
 		t.Errorf("after logout: %v", err)
@@ -328,7 +328,7 @@ func TestIntegrationEndedSessionsAndAccounts(t *testing.T) {
 	if _, err := store.Check(ctx, unknown); !errors.Is(err, ErrNone) {
 		t.Errorf("an unknown token: %v", err)
 	}
-	other, err := store.Start(ctx, ids[1], Active, client)
+	other, err := store.Start(ctx, ids[1], Active, client, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,14 +336,62 @@ func TestIntegrationEndedSessionsAndAccounts(t *testing.T) {
 	if _, err := store.Check(ctx, other.Token); !errors.Is(err, ErrEnded) {
 		t.Errorf("a disabled account's session: %v", err)
 	}
-	if _, err := store.Start(ctx, ids[1], Active, client); !errors.Is(err, ErrNotActive) {
+	if _, err := store.Start(ctx, ids[1], Active, client, "", nil); !errors.Is(err, ErrNotActive) {
 		t.Errorf("a session for a disabled account: %v", err)
 	}
-	if _, err := store.Start(ctx, "00000000-0000-4000-8000-999999999999", Active, client); !errors.Is(err, ErrNotActive) {
+	if _, err := store.Start(ctx, "00000000-0000-4000-8000-999999999999", Active, client, "", nil); !errors.Is(err, ErrNotActive) {
 		t.Errorf("a session for no account: %v", err)
 	}
 	if got := live(t, db); got != "live 0; ended: disabled 1, logout 1" {
 		t.Errorf("rows: %s", got)
+	}
+}
+
+// TestIntegrationALoginEndsTheBrowsersSession: Start ends the session the browser sent, whosever it is, before it
+// counts the account's sessions, so a login from a browser that already had one does not also end an older one;
+// and nothing ends when the login's own change fails.
+func TestIntegrationALoginEndsTheBrowsersSession(t *testing.T) {
+	db, _, store := open(t, Default)
+	ctx := context.Background()
+	ids := users(t, db, 2)
+	var s []Session
+	for range 3 {
+		sess, err := store.Start(ctx, ids[0], Active, client, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = append(s, sess)
+	}
+	failing := func(pgx.Tx) error { return errors.New("fictional: the token was used meanwhile") }
+	if _, err := store.Start(ctx, ids[0], Active, client, s[2].Token, failing); err == nil {
+		t.Fatal("a login whose change failed was committed")
+	}
+	if got := live(t, db); got != "live 3; ended: " {
+		t.Errorf("after the failed login: %s", got)
+	}
+	again, err := store.Start(ctx, ids[0], Active, client, s[2].Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := live(t, db); got != "live 3; ended: replaced 1" {
+		t.Errorf("after a login from the third session's browser: %s", got)
+	}
+	for i, want := range []error{nil, nil, ErrEnded} {
+		if _, err := store.Check(ctx, s[i].Token); !errors.Is(err, want) {
+			t.Errorf("session %d: %v, want %v", i, err, want)
+		}
+	}
+	// Another account's login in the same browser ends that session too.
+	if _, err := store.Start(ctx, ids[1], Active, client, again.Token, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := live(t, db); got != "live 3; ended: replaced 2" {
+		t.Errorf("after the other account's login: %s", got)
+	}
+	var b strings.Builder
+	store.WriteMetrics(&b)
+	if !strings.Contains(b.String(), `isp_api_sessions_ended_total{reason="replaced"} 2`+"\n") {
+		t.Errorf("metrics:\n%s", b.String())
 	}
 }
 
@@ -355,7 +403,7 @@ func TestIntegrationReplaceGivesANewID(t *testing.T) {
 	user := users(t, db, 1)[0]
 	var old []Session
 	for range 2 {
-		sess, err := store.Start(ctx, user, PasswordChange, client)
+		sess, err := store.Start(ctx, user, PasswordChange, client, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,7 +454,7 @@ func TestIntegrationCleanupRemovesOnlyOldSessions(t *testing.T) {
 	var s [4]Session
 	for i := range s {
 		var err error
-		if s[i], err = store.Start(ctx, user, Active, client); err != nil {
+		if s[i], err = store.Start(ctx, user, Active, client, "", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -438,7 +486,7 @@ func TestIntegrationTheLoginCannotRewriteASession(t *testing.T) {
 	db, pool, store := open(t, Default)
 	ctx := context.Background()
 	user := users(t, db, 1)[0]
-	if _, err := store.Start(ctx, user, PasswordChange, client); err != nil {
+	if _, err := store.Start(ctx, user, PasswordChange, client, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, sql := range []string{

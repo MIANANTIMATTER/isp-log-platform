@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -23,6 +24,7 @@ import (
 	"isp-log-platform/services/api-go/internal/password"
 	"isp-log-platform/services/api-go/internal/sessions"
 	"isp-log-platform/services/api-go/internal/testpg"
+	"isp-log-platform/services/api-go/internal/token"
 )
 
 const login = "it_go_accounts"
@@ -210,7 +212,7 @@ func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 	}
 	var open []sessions.Session
 	for range 2 {
-		sess, err := store.Start(ctx, first.UserID, sessions.Active, netip.MustParseAddr("192.0.2.10"))
+		sess, err := store.Start(ctx, first.UserID, sessions.Active, netip.MustParseAddr("192.0.2.10"), "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -390,6 +392,96 @@ func TestIntegrationTheTablesRefuseMalformedRows(t *testing.T) {
 			t.Errorf("%s: refused: %v", c.name, err)
 		case c.code != "" && (!errors.As(err, &pgErr) || pgErr.Code != c.code):
 			t.Errorf("%s: %v, want SQLSTATE %s", c.name, err, c.code)
+		}
+	}
+}
+
+// TestIntegrationWhatALoginReads: FindLogin, TokenOwner, UseToken and Rehash. A token is used once, also by two
+// transactions at once: the second waits for the first and then finds it used.
+func TestIntegrationWhatALoginReads(t *testing.T) {
+	db, pool := open(t)
+	ctx := context.Background()
+	tok, err := Bootstrap(ctx, pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Exec(`INSERT INTO isp_catalog.users (user_id, username, status) VALUES
+			('00000000-0000-4000-8000-000000000001', 'fictional.user.1', 'disabled'),
+			('00000000-0000-4000-8000-000000000002', 'fictional.user.2', 'active')`,
+		`INSERT INTO isp_auth.credentials (user_id, password_hash, must_change_password)
+			VALUES ('00000000-0000-4000-8000-000000000001', '`+storedHash+`', false)`)
+	for username, want := range map[string]Login{
+		"fictional.admin":  {UserID: tok.UserID, Username: "fictional.admin", Active: true, MustChange: true},
+		"fictional.user.1": {UserID: "00000000-0000-4000-8000-000000000001", Username: "fictional.user.1", PasswordHash: storedHash},
+		// No credentials row at all: no password, and it must be changed.
+		"fictional.user.2": {UserID: "00000000-0000-4000-8000-000000000002", Username: "fictional.user.2", Active: true, MustChange: true},
+	} {
+		if got, err := FindLogin(ctx, pool, username); err != nil || got != want {
+			t.Errorf("%s: %+v, %v", username, got, err)
+		}
+	}
+	for _, username := range []string{"fictional.nobody", "FICTIONAL.ADMIN", "a b", "", strings.Repeat("a", 129)} {
+		if _, err := FindLogin(ctx, pool, username); !errors.Is(err, ErrNoSuchUser) {
+			t.Errorf("%q: %v", username, err)
+		}
+	}
+	sum := token.Sum(tok.Text)
+	if owner, err := TokenOwner(ctx, pool, sum); owner != tok.UserID || err != nil {
+		t.Errorf("owner %q, %v", owner, err)
+	}
+	if err := inTx(ctx, pool, func(tx pgx.Tx) error {
+		return UseToken(ctx, tx, "00000000-0000-4000-8000-000000000002", sum)
+	}); !errors.Is(err, ErrTokenNotValid) {
+		t.Errorf("another account's use: %v", err)
+	}
+	first, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UseToken(ctx, first, tok.UserID, sum); err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		second <- inTx(ctx, pool, func(tx pgx.Tx) error { return UseToken(ctx, tx, tok.UserID, sum) })
+	}()
+	time.Sleep(300 * time.Millisecond) // the second waits on the token's row
+	if err := first.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; !errors.Is(err, ErrTokenNotValid) {
+		t.Errorf("the second use at once: %v", err)
+	}
+	if owner, err := TokenOwner(ctx, pool, sum); owner != "" || err != nil {
+		t.Errorf("a used token's owner %q, %v", owner, err)
+	}
+	// Past its 30 minutes, a token has no owner and cannot be used.
+	rec, err := Recover(ctx, pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Exec(`UPDATE isp_auth.one_time_tokens SET created_at = now() - interval '31 minutes',
+		expires_at = now() - interval '1 minute' WHERE purpose = 'recover'`)
+	if owner, _ := TokenOwner(ctx, pool, token.Sum(rec.Text)); owner != "" {
+		t.Error("an expired token has an owner")
+	}
+	if err := inTx(ctx, pool, func(tx pgx.Tx) error {
+		return UseToken(ctx, tx, rec.UserID, token.Sum(rec.Text))
+	}); !errors.Is(err, ErrTokenNotValid) {
+		t.Errorf("an expired token used: %v", err)
+	}
+	// Rehash replaces only the hash it was given.
+	const newer = "$argon2id$v=19$m=65536,t=3,p=4$ZmljdGlvbmFsLXNhbHQtMg$FHshlkS/++Tc2RTAKfm3sMjiRKy+61HUt0yoq0m/z38"
+	for _, old := range []string{"$argon2id$v=19$m=65536,t=3,p=4$b3RoZXItc2FsdC0xMjM$FHshlkS/++Tc2RTAKfm3sMjiRKy+61HUt0yoq0m/z38", storedHash} {
+		if err := inTx(ctx, pool, func(tx pgx.Tx) error {
+			return Rehash(ctx, tx, "00000000-0000-4000-8000-000000000001", old, newer)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var stored string
+		db.Scan("SELECT password_hash FROM isp_auth.credentials WHERE user_id = '00000000-0000-4000-8000-000000000001'", nil, &stored)
+		if want := map[bool]string{true: newer, false: storedHash}[old == storedHash]; stored != want {
+			t.Errorf("after Rehash from %.40s: %.40s", old, stored)
 		}
 	}
 }

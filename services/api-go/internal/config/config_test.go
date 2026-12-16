@@ -29,6 +29,10 @@ const section = `api:
   password_file: /run/isp-test/api-password
   db_max_connections: 8
   password_hashes_at_once: 4
+  session_idle_minutes: 30
+  session_absolute_hours: 8
+  sessions_per_user: 3
+  sessions_max: 30
   log_level: info
 `
 
@@ -69,7 +73,8 @@ func TestTheExampleLoads(t *testing.T) {
 		Listen: s.Listen, MetricsListen: s.MetricsListen, MaxConnections: 64, MaxRequestBytes: 65536,
 		MaxHeaderBytes: 16384, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
 		WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, ShutdownTimeout: 20 * time.Second,
-		LogLevel: "info", PasswordHashesAtOnce: 4,
+		LogLevel: "info", PasswordHashesAtOnce: 4, SessionIdle: 30 * time.Minute, SessionAbsolute: 8 * time.Hour,
+		SessionsPerUser: 3, SessionsMax: 30,
 		Catalog: Catalog{Host: "127.0.0.1", Port: 5432, Database: "isp_log_catalog", User: "isp_api",
 			PasswordFile: "/etc/isp-log-platform/secrets/api-password", MaxConnections: 8},
 	}
@@ -129,6 +134,13 @@ func TestRefused(t *testing.T) {
 		{"a pool of 65", "db_max_connections: 8", "db_max_connections: 65", "api.db_max_connections must be 1 to 64"},
 		{"no hash at once", "password_hashes_at_once: 4", "password_hashes_at_once: 0", "api.password_hashes_at_once must be 1 to 16"},
 		{"17 hashes at once", "password_hashes_at_once: 4", "password_hashes_at_once: 17", "api.password_hashes_at_once must be 1 to 16"},
+		{"idle 0 minutes", "session_idle_minutes: 30", "session_idle_minutes: 0", "api.session_idle_minutes must be 1 to 1440"},
+		{"absolute 25 hours", "session_absolute_hours: 8", "session_absolute_hours: 25", "api.session_absolute_hours must be 1 to 24"},
+		{"idle above absolute", "session_idle_minutes: 30", "session_idle_minutes: 481", "api.session_idle_minutes must not exceed"},
+		{"no session per user", "sessions_per_user: 3", "sessions_per_user: 0", "api.sessions_per_user must be 1 to 20"},
+		{"21 sessions per user", "sessions_per_user: 3", "sessions_per_user: 21", "api.sessions_per_user must be 1 to 20"},
+		{"no session at all", "sessions_max: 30", "sessions_max: 0", "api.sessions_max must be 1 to 10000"},
+		{"a cap below one user's", "sessions_max: 30", "sessions_max: 2", "api.sessions_max must be at least"},
 	}
 	for _, c := range cases {
 		_, err := Parse(with(c.old, c.replacement))

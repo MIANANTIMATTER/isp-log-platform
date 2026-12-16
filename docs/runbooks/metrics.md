@@ -414,6 +414,14 @@ loopback, because TLS is not built yet.
 | `isp_api_catalog_last_check_timestamp_seconds` | When the last check ended, in Unix time. It stops moving only if checks stop |
 | `isp_api_catalog_connections_limit`, `isp_api_catalog_connections_open`, `isp_api_catalog_connections_in_use` | The catalog pool: `api.db_max_connections`, connections open now, and in use now |
 | `isp_api_catalog_acquire_waits_total` | Uses of the pool that found no idle connection and waited for one to open or be given back. Rising while in use equals the limit means the pool is too small |
-| `isp_api_password_hashes_limit`, `isp_api_password_hashes_in_flight` | Argon2id hashes allowed at once (`api.password_hashes_at_once`, 64 MiB each) and running now (part 2.4b1; logins use them from 2.4b3) |
+| `isp_api_password_hashes_limit`, `isp_api_password_hashes_in_flight` | Argon2id hashes allowed at once (`api.password_hashes_at_once`, 64 MiB each) and running now (part 2.4b1). Every login attempt takes one (part 2.4b3b1) |
 | `isp_api_password_hash_waits_total` | Hashes that waited because every slot was taken. Rising steadily means more logins at once than the limit, or a password-guessing run |
-| `isp_api_password_hashes_total`, `isp_api_password_hash_seconds_total` | Hashes computed and the time they took; the second over the first is the time per hash, which ADR 0031 targets at 0.2 to 0.5 s (measured on the pilot, 2.10d) |
+| `isp_api_password_hashes_total`, `isp_api_password_hash_seconds_total` | Hashes computed and the time they took; the second over the first is the time per hash, which ADR 0031 targets at 0.2 to 0.5 s (measured on the pilot, 2.10d). One at the start: the hash an unknown account's login is checked against |
+| `isp_api_logins_total{result}` | Login attempts (part 2.4b3b1): `ok`; `failed` (any wrong username, password or token, or an account not active, all with one answer); `full` (refused at `api.sessions_max`); `error` (the account database could not be used). The journal's `login failed` lines give each failure's reason and account id, never what was typed. A rising `failed` is a guessing run until throttling (2.4b4) |
+| `isp_api_logouts_total` | Logouts that ended a session |
+| `isp_api_sessions_limit{per}` | `user` is `api.sessions_per_user`, `platform` is `api.sessions_max` |
+| `isp_api_sessions_started_total` | Sessions started by logins (and from 2.4b3b2 by password changes) |
+| `isp_api_sessions_refused_total{reason="full"}` | Sessions refused at `api.sessions_max`. More than now and then: raise it, or look for one account logging in again and again |
+| `isp_api_sessions_ended_total{reason}` | Sessions this process ended: `logout`, `replaced` (the browser logged in again), `limit` (an account's oldest beyond `api.sessions_per_user`), `password_changed`, `disabled` (seen at the account's next use). Expiry is not counted here; `recovered` is ended by `isp-api bootstrap-admin --recover` |
+| `isp_api_session_checks_total{result}` | Requests that sent a session cookie: `ok`, `none` (no such session, or a malformed cookie), `ended`, `expired` |
+| `isp_api_sessions_removed_total` | Rows of sessions that ended or expired more than 24 hours ago, removed every 10 minutes. A failed round is a journal warning `old sessions could not be removed` with its reason |

@@ -17,6 +17,13 @@ var Codes = map[string]int{
 	"request_too_large":  http.StatusRequestEntityTooLarge,
 	"busy":               http.StatusServiceUnavailable,
 	"internal":           http.StatusInternalServerError,
+	// Part 2.4b3b1 (internal/auth).
+	"login_failed":             http.StatusUnauthorized,
+	"unauthenticated":          http.StatusUnauthorized,
+	"session_expired":          http.StatusUnauthorized,
+	"password_change_required": http.StatusForbidden,
+	"sessions_full":            http.StatusServiceUnavailable,
+	"unavailable":              http.StatusServiceUnavailable,
 }
 
 // errorBody is the one error format: {"request_id": ..., "error": {"code": ..., "message": ...}}, the same shape
@@ -38,6 +45,27 @@ func errorJSON(requestID, code, message string) []byte {
 		return []byte(`{"request_id":"","error":{"code":"internal","message":"internal error"}}`)
 	}
 	return append(body, '\n')
+}
+
+// WriteError answers a request handled by the API listener with the uniform error format. code must be one of
+// Codes, and message a fixed text that repeats no value from the request.
+func WriteError(w http.ResponseWriter, r *http.Request, code, message string) {
+	writeError(w, RequestID(r), code, message)
+}
+
+// WriteJSON answers with v as JSON and the given status.
+func WriteJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		writeError(w, "", "internal", "internal error")
+		return
+	}
+	body = append(body, '\n')
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 // writeError answers with the uniform error format. code must be one of Codes.

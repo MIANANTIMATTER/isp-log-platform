@@ -13,6 +13,9 @@
 // bootstrap-admin (part 2.4b2) makes the first platform_admin, and is refused while an active one exists; with
 // --recover it gives an existing platform_admin who cannot log in a new one-time token. It is run as root, as the
 // password file needs, and prints the token once (bootstrap.go, docs/runbooks/accounts.md).
+//
+// From part 2.4b3b1, run serves the login, logout and session endpoints (internal/auth) with sessions in the
+// catalog (internal/sessions), and removes old session rows every 10 minutes.
 package main
 
 import (
@@ -27,12 +30,25 @@ import (
 	"runtime"
 	"runtime/debug"
 	"syscall"
+	"time"
 
+	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/password"
 	"isp-log-platform/services/api-go/internal/server"
+	"isp-log-platform/services/api-go/internal/sessions"
 )
+
+// Old session rows: every cleanupEvery, the rows that ended or expired more than cleanupKeep ago are removed. Logins
+// and logouts are recorded by the audit (part 2.5), not by these rows.
+const (
+	cleanupEvery = 10 * time.Minute
+	cleanupKeep  = 24 * time.Hour
+)
+
+// apiRoutes is the production route table; openapi.yaml must describe exactly these (TestOpenAPIMatchesTheServer).
+func apiRoutes(a *auth.Handler) []server.Route { return auth.Routes(a) }
 
 // Version is isp-api's release; packaging (part 2.10a) sets it with -ldflags "-X main.Version=...".
 var Version = "0.1.0"
@@ -89,14 +105,28 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		return 2
 	}
 	defer cat.Close()
-	srv, err := server.New(settings, logger, build(), server.APIRoutes())
+	// Logins hash through it; at most api.password_hashes_at_once at once, 64 MiB each.
+	hasher := password.New(settings.PasswordHashesAtOnce)
+	store, err := sessions.New(cat.Pool(), sessions.Limits{Idle: settings.SessionIdle, Absolute: settings.SessionAbsolute,
+		PerUser: settings.SessionsPerUser, Total: settings.SessionsMax})
+	if err != nil {
+		logger.Error("isp-api cannot start", "error", err.Error())
+		return 2
+	}
+	handler, err := auth.New(context.Background(), cat.Pool(), store, hasher, logger)
+	if err != nil {
+		logger.Error("isp-api cannot start", "error", err.Error())
+		return 1
+	}
+	srv, err := server.New(settings, logger, build(), apiRoutes(handler))
 	if err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
 	}
 	srv.Require(cat)
-	// Logins (part 2.4b3) hash through it; at most api.password_hashes_at_once at once, 64 MiB each.
-	srv.Report(password.New(settings.PasswordHashesAtOnce))
+	srv.Report(hasher)
+	srv.Report(store)
+	srv.Report(handler)
 	if err := srv.Start(); err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
@@ -108,11 +138,17 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		defer close(checking)
 		cat.Run(checks)
 	}()
+	cleaning := make(chan struct{})
+	go func() {
+		defer close(cleaning)
+		removeOldSessions(checks, store, logger)
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	err = srv.Serve(ctx)
 	stopChecks()
 	<-checking
+	<-cleaning
 	if err != nil {
 		if !errors.Is(err, server.ErrShutdownForced) {
 			logger.Error("isp-api failed", "error", err.Error())
@@ -120,6 +156,23 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// removeOldSessions removes old session rows every cleanupEvery until ctx ends. A failure is logged by its class
+// only, and the next round tries again.
+func removeOldSessions(ctx context.Context, store *sessions.Store, logger *slog.Logger) {
+	tick := time.NewTicker(cleanupEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if _, err := store.Cleanup(ctx, cleanupKeep); err != nil && ctx.Err() == nil {
+			logger.Warn("old sessions could not be removed", "reason", catalog.Classify(err).Label())
+		}
+	}
 }
 
 // build names this binary: its version, Go release and source revision ("unknown" outside a git checkout).

@@ -154,19 +154,28 @@ func New(db DB, limits Limits) (*Store, error) {
 // Limits are the store's limits.
 func (s *Store) Limits() Limits { return s.limits }
 
-// Start starts a session for an active account, after ending the account's oldest when it already has PerUser.
-// It is refused with ErrFull when the platform has Total, and then nothing is changed.
-func (s *Store) Start(ctx context.Context, userID string, state State, client netip.Addr) (Session, error) {
-	return s.Replace(ctx, userID, -1, state, client, nil)
+// Start starts a session for an active account: a login. In one transaction it runs also (nil for none), such as
+// using up a one-time token; ends the session of old, the token of the browser's current session if it sent one
+// ("" for none), whosever it is, as replaced; and ends the account's oldest when it already has PerUser. It is
+// refused with ErrFull when the platform has Total, and then nothing is changed.
+func (s *Store) Start(ctx context.Context, userID string, state State, client netip.Addr, old string,
+	also func(pgx.Tx) error) (Session, error) {
+	return s.start(ctx, userID, -1, state, client, old, also)
 }
 
 // Replace ends every session of userID for why, and starts a new one, in one transaction that first runs also
 // (nil for none), such as a password change's update. It is how an account gets a new session id: at a password
-// change, and later at a change of its privileges. With why -1 it ends none: that is Start.
+// change, and later at a change of its privileges.
 func (s *Store) Replace(ctx context.Context, userID string, why EndReason, state State, client netip.Addr,
 	also func(pgx.Tx) error) (Session, error) {
+	return s.start(ctx, userID, why, state, client, "", also)
+}
+
+// start is Start (why -1, which ends none of the account's sessions) and Replace.
+func (s *Store) start(ctx context.Context, userID string, why EndReason, state State, client netip.Addr, old string,
+	also func(pgx.Tx) error) (Session, error) {
 	var sess Session
-	var replaced, limited int64
+	var replaced, replacedOld, limited int64
 	err := inTx(ctx, s.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(LockKey)); err != nil {
 			return err
@@ -191,6 +200,14 @@ func (s *Store) Replace(ctx context.Context, userID string, why EndReason, state
 				return err
 			}
 			replaced = tag.RowsAffected()
+		}
+		if token.Valid(old) {
+			tag, err := tx.Exec(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = 'replaced'
+				WHERE session_sha256 = $1 AND ended_at IS NULL`, token.Sum(old))
+			if err != nil {
+				return err
+			}
+			replacedOld = tag.RowsAffected()
 		}
 		// The account's newest PerUser-1 live sessions stay; any older ones end.
 		tag, err := tx.Exec(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = 'limit'
@@ -239,6 +256,7 @@ func (s *Store) Replace(ctx context.Context, userID string, why EndReason, state
 	if why >= 0 {
 		s.ended[why].Add(uint64(replaced))
 	}
+	s.ended[Replaced].Add(uint64(replacedOld))
 	s.ended[Limit].Add(uint64(limited))
 	return sess, nil
 }
@@ -306,22 +324,25 @@ func (s *Store) check(ctx context.Context, text string) (Session, error) {
 	return sess, nil
 }
 
-// End ends the session of a cookie's token for why, and says whether there was one to end.
-func (s *Store) End(ctx context.Context, text string, why EndReason) (bool, error) {
+// End ends the session of a cookie's token for why, and answers its account, or "" if there was none to end.
+func (s *Store) End(ctx context.Context, text string, why EndReason) (string, error) {
 	if !token.Valid(text) {
-		return false, nil
+		return "", nil
 	}
 	return s.end(ctx, token.Sum(text), why)
 }
 
-func (s *Store) end(ctx context.Context, sum []byte, why EndReason) (bool, error) {
-	tag, err := s.db.Exec(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = $2
-		WHERE session_sha256 = $1 AND ended_at IS NULL`, sum, why.String())
-	if err != nil {
-		return false, err
+func (s *Store) end(ctx context.Context, sum []byte, why EndReason) (string, error) {
+	var userID string
+	err := s.db.QueryRow(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = $2
+		WHERE session_sha256 = $1 AND ended_at IS NULL RETURNING user_id::text`, sum, why.String()).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	} else if err != nil {
+		return "", err
 	}
-	s.ended[why].Add(uint64(tag.RowsAffected()))
-	return tag.RowsAffected() == 1, nil
+	s.ended[why].Add(1)
+	return userID, nil
 }
 
 // Cleanup deletes the sessions that ended or expired more than keep ago, and answers how many.

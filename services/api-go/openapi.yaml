@@ -1,4 +1,4 @@
-# isp-api's HTTP description (part 2.4a1). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
+# isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
 # added to the server without being described here, or described here without being served, and when an error
 # code is missing from components.schemas.Error.
 openapi: 3.1.0
@@ -9,9 +9,9 @@ info:
   description: |
     Two loopback listeners (ADR 0002, ADR 0031):
 
-    - **api.listen** (`127.0.0.1:9660` in the example config) serves the API to nginx. Part 2.4a1 has no
-      endpoint yet: every path answers 404 `not_found` in the error format below. Login and logout come with
-      authentication in part 2.4b; no endpoint is ever served without authentication and an authorization check.
+    - **api.listen** (`127.0.0.1:9660` in the example config) serves the API to nginx: the login, logout and
+      session endpoints below (part 2.4b3b1); every other path answers 404 `not_found` in the error format below.
+      No other endpoint is ever served without a session and an authorization check (ADR 0031).
     - **api.metrics_listen** (`127.0.0.1:9650`) serves `/metrics`, `/health` and `/ready` to isp-monitor in plain
       text (docs/runbooks/metrics.md). It is never proxied by nginx.
 
@@ -20,10 +20,74 @@ info:
     `X-Content-Type-Options: nosniff`. Every error is `{"request_id", "error": {"code", "message"}}`; a message
     never repeats a value from the request. Two answers come from Go's HTTP server before any handler and are
     plain text: 400 for a malformed request line and 431 for headers over `api.max_header_bytes`.
+
+    **Sessions** (ADR 0031 decisions 7 and 8): a login sets the cookie `__Host-isp_session` (`Secure`,
+    `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`), which holds the session's token; the database keeps
+    only its SHA-256. A session ends after `api.session_idle_minutes` without use and `api.session_absolute_hours`
+    after its login. A session in state `password_change` (after a login with a one-time token, or with a password
+    that must be changed) gets only its own answer, logout and the password change (part 2.4b3b2); every other
+    endpoint answers it 403 `password_change_required`. A request whose session ended or expired is answered 401
+    `session_expired` and the cookie is cleared.
 servers:
   - url: http://127.0.0.1:9660
     description: api.listen, reached only by nginx
 paths:
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      summary: >-
+        Log in with a username and a password, or a one-time token from `isp-api bootstrap-admin` in place of the
+        password. Every failure has one answer, 401 `login_failed`, and costs the same one hash.
+      description: >-
+        A new session with a new token, never one the browser chose; the session the browser sent, if any, ends.
+        A one-time token is used up by the login, also when two logins send it at once. A login beyond
+        `api.sessions_per_user` ends the account's oldest session; one beyond `api.sessions_max` is refused with
+        503 `sessions_full`. Throttling and lockout come in part 2.4b4.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string, description: "Exactly once."}
+                password: {type: string, description: "Exactly once: the password, or a one-time token."}
+      responses:
+        "200":
+          description: Logged in. The answer and the cookie are the new session's.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
+            Set-Cookie: {$ref: "#/components/headers/SetSessionCookie"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Session"}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      summary: End the cookie's session, if there is one, and clear the cookie. Without a session it does nothing else.
+      responses:
+        "204":
+          description: Logged out.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
+            Set-Cookie: {$ref: "#/components/headers/ClearSessionCookie"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/v1/auth/session:
+    get:
+      operationId: session
+      summary: >-
+        The cookie's session, in state `active` or `password_change`. A use more than 30 s after the last one
+        moves its idle expiry forward, never past the absolute one.
+      responses:
+        "200":
+          description: The session.
+          headers: {X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Session"}}}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
   /health:
     x-isp-listener: monitoring
     servers:
@@ -90,7 +154,25 @@ components:
     X-Request-Id:
       description: The request id, also in every error body and in every log line about the request.
       schema: {type: string, pattern: "^[A-Za-z0-9._:-]{1,64}$"}
+    SetSessionCookie:
+      description: The new session's token, 43 URL-safe Base64 characters.
+      schema:
+        type: string
+        pattern: "^__Host-isp_session=[A-Za-z0-9_-]{43}; Path=/; HttpOnly; Secure; SameSite=Strict$"
+    ClearSessionCookie:
+      description: Clears the session cookie; also sent with 401 for a cookie whose session ended, expired or never was.
+      schema: {type: string, const: "__Host-isp_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"}
   schemas:
+    Session:
+      type: object
+      additionalProperties: false
+      required: [user_id, username, state, idle_expires_at, absolute_expires_at]
+      properties:
+        user_id: {type: string, format: uuid}
+        username: {type: string}
+        state: {enum: [active, password_change]}
+        idle_expires_at: {type: string, format: date-time, description: "UTC; never after absolute_expires_at."}
+        absolute_expires_at: {type: string, format: date-time, description: UTC}
     Error:
       type: object
       additionalProperties: false
@@ -106,10 +188,18 @@ components:
               type: string
               description: |
                 invalid_request 400, not_found 404, method_not_allowed 405 (with Allow), request_too_large 413
-                (over api.max_request_bytes), busy 503 (api.max_connections open; Retry-After), internal 500.
-              enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal]
+                (over api.max_request_bytes), busy 503 (api.max_connections open; Retry-After), internal 500;
+                login_failed 401 (every failed login), unauthenticated 401 (no session), session_expired 401
+                (the session ended or expired), password_change_required 403, sessions_full 503
+                (api.sessions_max), unavailable 503 (the account database cannot be used).
+              enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal, login_failed,
+                unauthenticated, session_expired, password_change_required, sessions_full, unavailable]
             message: {type: string}
   responses:
+    Error:
+      description: An error, in the one format.
+      headers: {X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}
     NotFound:
       description: No such endpoint.
       headers: {X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}}

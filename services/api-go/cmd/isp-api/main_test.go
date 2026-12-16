@@ -252,7 +252,10 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 	_, text := get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
 	for _, want := range []string{
 		"\nisp_api_ready 0\n", "\nisp_api_catalog_up 0\n", "\nisp_api_catalog_connections_limit 8\n",
-		"\nisp_api_password_hashes_limit 4\n", "\nisp_api_password_hashes_total 0\n",
+		// One hash at the start: the one an unknown account's login is checked against (internal/auth).
+		"\nisp_api_password_hashes_limit 4\n", "\nisp_api_password_hashes_total 1\n",
+		"\nisp_api_sessions_limit{per=\"user\"} 3\n", "\nisp_api_sessions_limit{per=\"platform\"} 30\n",
+		"\nisp_api_logins_total{result=\"ok\"} 0\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
@@ -266,8 +269,20 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 	if status != 404 || !strings.Contains(body, `"code":"not_found"`) {
 		t.Errorf("the API listener: %d %s", status, body)
 	}
+	// A login without the catalog: 503, with the class of the failure in the journal.
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/api/v1/auth/login", apiPort),
+		"application/x-www-form-urlencoded", strings.NewReader("username=fictional.user&password="+fictionalPassword))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 503 || !strings.Contains(string(login), `"code":"unavailable"`) {
+		t.Errorf("a login without the catalog: %d %s", resp.StatusCode, login)
+	}
 
-	if got := s.stop(t); got != "isp-api started, catalog unavailable, request, isp-api stopping, isp-api stopped" {
+	if got := s.stop(t); got != "isp-api started, catalog unavailable, request, "+
+		"login: the account database cannot be used, request, isp-api stopping, isp-api stopped" {
 		t.Errorf("log lines: %s", got)
 	}
 	if strings.Contains(s.logs.String(), fictionalPassword) || strings.Contains(text, fictionalPassword) {

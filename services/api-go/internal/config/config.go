@@ -55,6 +55,13 @@ type Settings struct {
 	LogLevel string
 	// PasswordHashesAtOnce bounds the Argon2id hashes computed at once, each using 64 MiB (ADR 0031).
 	PasswordHashesAtOnce int
+	// SessionIdle ends a session not used for this long; SessionAbsolute ends it this long after the login, at most
+	// 24 hours (ADR 0031 decision 7, part 2.4b3b1).
+	SessionIdle, SessionAbsolute time.Duration
+	// SessionsPerUser is how many sessions one account may have; a login beyond it ends the account's oldest.
+	SessionsPerUser int
+	// SessionsMax is how many sessions the platform may have; a login beyond it is refused.
+	SessionsMax int
 	// Catalog is where and as whom isp-api logs in to PostgreSQL (part 2.4a2b).
 	Catalog Catalog
 }
@@ -99,6 +106,10 @@ var Bounds = []Bound{
 	{"shutdown_seconds", 1, 300},
 	{"db_max_connections", 1, 64},
 	{"password_hashes_at_once", 1, 16},
+	{"session_idle_minutes", 1, 1440},
+	{"session_absolute_hours", 1, 24},
+	{"sessions_per_user", 1, 20},
+	{"sessions_max", 1, 10000},
 }
 
 // LogLevels are the accepted values of api.log_level.
@@ -121,6 +132,10 @@ type apiDoc struct {
 	PasswordFile        *string `yaml:"password_file"`
 	DBMaxConnections    *int64  `yaml:"db_max_connections"`
 	PasswordHashes      *int64  `yaml:"password_hashes_at_once"`
+	SessionIdleMinutes  *int64  `yaml:"session_idle_minutes"`
+	SessionAbsoluteHrs  *int64  `yaml:"session_absolute_hours"`
+	SessionsPerUser     *int64  `yaml:"sessions_per_user"`
+	SessionsMax         *int64  `yaml:"sessions_max"`
 }
 
 // catalogDoc is the part of the catalog section isp-api reads. The section's other keys are the writer's.
@@ -253,6 +268,8 @@ func (d apiDoc) settings() (Settings, error) {
 		"read_timeout_seconds": d.ReadTimeoutSeconds, "write_timeout_seconds": d.WriteTimeoutSeconds,
 		"idle_timeout_seconds": d.IdleTimeoutSeconds, "shutdown_seconds": d.ShutdownSeconds,
 		"db_max_connections": d.DBMaxConnections, "password_hashes_at_once": d.PasswordHashes,
+		"session_idle_minutes": d.SessionIdleMinutes, "session_absolute_hours": d.SessionAbsoluteHrs,
+		"sessions_per_user": d.SessionsPerUser, "sessions_max": d.SessionsMax,
 	}
 	for _, b := range Bounds {
 		v := values[b.Key]
@@ -272,8 +289,18 @@ func (d apiDoc) settings() (Settings, error) {
 	s.IdleTimeout = time.Duration(*d.IdleTimeoutSeconds) * time.Second
 	s.ShutdownTimeout = time.Duration(*d.ShutdownSeconds) * time.Second
 	s.PasswordHashesAtOnce = int(*d.PasswordHashes)
+	s.SessionIdle = time.Duration(*d.SessionIdleMinutes) * time.Minute
+	s.SessionAbsolute = time.Duration(*d.SessionAbsoluteHrs) * time.Hour
+	s.SessionsPerUser = int(*d.SessionsPerUser)
+	s.SessionsMax = int(*d.SessionsMax)
 	if s.ReadHeaderTimeout > s.ReadTimeout {
 		return Settings{}, errors.New("api.read_header_timeout_ms must not exceed api.read_timeout_seconds")
+	}
+	if s.SessionIdle > s.SessionAbsolute {
+		return Settings{}, errors.New("api.session_idle_minutes must not exceed api.session_absolute_hours")
+	}
+	if s.SessionsMax < s.SessionsPerUser {
+		return Settings{}, errors.New("api.sessions_max must be at least api.sessions_per_user")
 	}
 	if d.LogLevel == nil {
 		return Settings{}, errors.New("api.log_level is missing")

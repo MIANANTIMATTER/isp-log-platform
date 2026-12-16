@@ -188,6 +188,10 @@ def cross_check_platform(doc: dict) -> list[str]:
             errors.append("api.read_header_timeout_ms must not exceed api.read_timeout_seconds")
         if api["user"] == catalog["user"]:  # part 2.4a2b: never the writer's login
             errors.append("api.user must be isp-api's own login, not catalog.user")
+        if api["session_idle_minutes"] > api["session_absolute_hours"] * 60:  # part 2.4b3b1
+            errors.append("api.session_idle_minutes must not exceed api.session_absolute_hours")
+        if api["sessions_max"] < api["sessions_per_user"]:
+            errors.append("api.sessions_max must be at least api.sessions_per_user")
     return errors
 
 
@@ -350,6 +354,10 @@ def self_test() -> int:
             password_file="secrets/api-password"))),
         ("platform", "api pool of 0", mut(platform, lambda d: d["api"].update(db_max_connections=0))),
         ("platform", "api 17 hashes at once", mut(platform, lambda d: d["api"].update(password_hashes_at_once=17))),
+        ("platform", "api idle > absolute", mut(platform, lambda d: d["api"].update(
+            session_idle_minutes=481, session_absolute_hours=8))),
+        ("platform", "api cap < per user", mut(platform, lambda d: d["api"].update(sessions_max=2, sessions_per_user=3))),
+        ("platform", "api 25-hour session", mut(platform, lambda d: d["api"].update(session_absolute_hours=25))),
         ("rules", "unknown check", mut(rules, lambda d: d["rules"][0].update(check="free_form_query"))),
         ("rules", "expression field", mut(rules, lambda d: d["rules"][0].update(expr="rate(x[5m]) > 1"))),
         ("rules", "duplicate id", mut(rules, lambda d: d["rules"][1].update(id=d["rules"][0]["id"]))),

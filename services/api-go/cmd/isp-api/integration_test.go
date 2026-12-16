@@ -1,16 +1,25 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 
+	"isp-log-platform/services/api-go/internal/accounts"
+	"isp-log-platform/services/api-go/internal/catalog"
+	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/testpg"
 )
 
 // TestIntegrationTheBinaryIsReadyWithTheCatalog runs isp-api on the example config against a migrated database
-// (make test-integration): ready once its login holds both roles, and a clean stop on SIGTERM.
+// (make test-integration): ready once its login holds both roles; a bootstrap admin's token logs in, the session
+// answers and logs out (part 2.4b3b1); and a clean stop on SIGTERM.
 func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	db := testpg.New(t, true)
 	const login = "it_go_cmd_api"
@@ -32,8 +41,59 @@ func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
 		}
 	}
-	if got := s.stop(t); got != "isp-api started, catalog available, isp-api stopping, isp-api stopped" {
+	c, err := catalog.Open(config.Catalog{Host: "127.0.0.1", Port: db.Port, Database: db.Name, User: login,
+		PasswordFile: file, MaxConnections: 2}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	tok, err := accounts.Bootstrap(context.Background(), c.Pool(), "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
+	resp, err := http.PostForm(api+"/api/v1/auth/login", url.Values{"username": {"fictional.admin"}, "password": {tok.Text}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	cookie := resp.Header.Get("Set-Cookie")
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"state":"password_change"`) ||
+		!strings.HasPrefix(cookie, "__Host-isp_session=") || !strings.HasSuffix(cookie, "; Path=/; HttpOnly; Secure; SameSite=Strict") {
+		t.Fatalf("login: %d %s %q", resp.StatusCode, body, cookie)
+	}
+	session := strings.SplitN(cookie, ";", 2)[0]
+	for _, step := range []struct {
+		method, path string
+		want         int
+	}{{"GET", "/api/v1/auth/session", 200}, {"POST", "/api/v1/auth/logout", 204}, {"GET", "/api/v1/auth/session", 401}} {
+		req, _ := http.NewRequest(step.method, api+step.path, nil)
+		req.Header.Set("Cookie", session)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != step.want {
+			t.Errorf("%s %s: %d, want %d", step.method, step.path, resp.StatusCode, step.want)
+		}
+	}
+	_, text = get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
+	for _, want := range []string{"\nisp_api_logins_total{result=\"ok\"} 1\n", "\nisp_api_logouts_total 1\n",
+		"\nisp_api_sessions_started_total 1\n", "\nisp_api_session_checks_total{result=\"ended\"} 1\n"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
+		}
+	}
+	if got := s.stop(t); got != "isp-api started, catalog available, login, request, request, logout, request, request, "+
+		"isp-api stopping, isp-api stopped" {
 		t.Errorf("log lines: %s", got)
+	}
+	for _, secret := range []string{tok.Text, strings.TrimPrefix(session, "__Host-isp_session=")} {
+		if strings.Contains(s.logs.String(), secret) || strings.Contains(text, secret) {
+			t.Error("a token reached the log or /metrics")
+		}
 	}
 	password, err := os.ReadFile(file)
 	if err != nil {

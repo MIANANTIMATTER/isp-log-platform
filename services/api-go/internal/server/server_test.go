@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -20,8 +19,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"go.yaml.in/yaml/v3"
 
 	"isp-log-platform/services/api-go/internal/config"
 )
@@ -157,7 +154,7 @@ func decodeError(t *testing.T, resp *http.Response, body []byte, status int, cod
 var generatedID = regexp.MustCompile(`^api-[0-9a-f]{24}$`)
 
 func TestEveryPathAnswersTheUniformNotFound(t *testing.T) {
-	r := start(t, testSettings(), APIRoutes())
+	r := start(t, testSettings(), nil)
 	for _, path := range []string{"/", "/api/v1/search", "//double", "/a/../b", "/x?ip=" + secretIP} {
 		resp, body := do(t, "GET", r.api+path, nil, nil)
 		decodeError(t, resp, body, 404, "not_found")
@@ -251,7 +248,7 @@ func TestNewRefusesABadRouteTable(t *testing.T) {
 func TestBodiesAreBounded(t *testing.T) {
 	var s *Server
 	echo := func(w http.ResponseWriter, r *http.Request) {
-		body, ok := s.ReadBody(w, r)
+		body, ok := ReadBody(w, r)
 		if ok {
 			fmt.Fprintf(w, "%d", len(body))
 		}
@@ -641,81 +638,5 @@ func TestShutdownClosesWhatIsStillRunningAtTheLimit(t *testing.T) {
 	}
 	if err := <-failed; err == nil {
 		t.Error("the hanging request was answered")
-	}
-}
-
-// TestOpenAPIMatchesTheServer: every served route and monitoring path is described, nothing else is, and every
-// error code is listed.
-func TestOpenAPIMatchesTheServer(t *testing.T) {
-	data, err := os.ReadFile("../../openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		OpenAPI    string                    `yaml:"openapi"`
-		Paths      map[string]map[string]any `yaml:"paths"`
-		Components struct {
-			Schemas struct {
-				Error struct {
-					Properties struct {
-						Error struct {
-							Properties struct {
-								Code struct {
-									Enum []string `yaml:"enum"`
-								} `yaml:"code"`
-							} `yaml:"properties"`
-						} `yaml:"error"`
-					} `yaml:"properties"`
-				} `yaml:"Error"`
-			} `yaml:"schemas"`
-		} `yaml:"components"`
-	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if doc.OpenAPI != "3.1.0" {
-		t.Errorf("openapi %q", doc.OpenAPI)
-	}
-	verbs := map[string]bool{"get": true, "head": true, "post": true, "put": true, "patch": true, "delete": true, "options": true}
-	described := map[string]bool{}
-	for path, item := range doc.Paths {
-		listener, _ := item["x-isp-listener"].(string)
-		if listener == "" {
-			listener = "api"
-		}
-		for verb := range item {
-			if verbs[verb] {
-				described[listener+" "+strings.ToUpper(verb)+" "+path] = true
-			}
-		}
-	}
-	served := map[string]bool{}
-	for _, r := range APIRoutes() {
-		served["api "+r.Method+" "+r.Path] = true
-	}
-	for _, p := range MonitoringPaths {
-		served["monitoring GET "+p] = true
-	}
-	for k := range served {
-		if !described[k] {
-			t.Errorf("served but not in openapi.yaml: %s", k)
-		}
-	}
-	for k := range described {
-		if !served[k] {
-			t.Errorf("in openapi.yaml but not served: %s", k)
-		}
-	}
-	listed := map[string]bool{}
-	for _, c := range doc.Components.Schemas.Error.Properties.Error.Properties.Code.Enum {
-		listed[c] = true
-	}
-	for code := range Codes {
-		if !listed[code] {
-			t.Errorf("error code %s is not in openapi.yaml", code)
-		}
-	}
-	if len(listed) != len(Codes) {
-		t.Errorf("openapi.yaml lists %d error codes, the server has %d", len(listed), len(Codes))
 	}
 }

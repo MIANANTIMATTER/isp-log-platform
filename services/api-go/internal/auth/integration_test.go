@@ -1,0 +1,639 @@
+package auth
+
+// Integration tests against the development PostgreSQL: make test-integration runs them with
+// ISP_API_INTEGRATION=1 (internal/testpg). Each test has a database of its own with every migration applied, and
+// isp-api's own server, pool (logged in as a member of api_identity only), session store and hasher.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/argon2"
+
+	"isp-log-platform/services/api-go/internal/accounts"
+	"isp-log-platform/services/api-go/internal/catalog"
+	"isp-log-platform/services/api-go/internal/config"
+	"isp-log-platform/services/api-go/internal/password"
+	"isp-log-platform/services/api-go/internal/server"
+	"isp-log-platform/services/api-go/internal/sessions"
+	"isp-log-platform/services/api-go/internal/testpg"
+)
+
+const login = "it_go_auth"
+
+// Fictional passwords and the address nginx would pass on (RFC 5737).
+const (
+	goodPassword  = "fictional correct horse battery 41"
+	otherPassword = "fictional wrong staple orbit 77"
+	browser       = "198.51.100.7"
+)
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+type env struct {
+	db     *testpg.DB
+	pool   *pgxpool.Pool
+	store  *sessions.Store
+	hasher *password.Hasher
+	h      *Handler
+	url    string
+	logs   *syncBuffer
+	users  atomic.Int64
+	// secrets must never be in a log line or in /metrics; checked when the test ends.
+	mu      sync.Mutex
+	secrets []string
+}
+
+func (e *env) secret(s ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.secrets = append(e.secrets, s...)
+}
+
+// serve starts isp-api's server with the auth endpoints, and a route only an active session may use.
+func serve(t *testing.T, limits sessions.Limits) *env {
+	t.Helper()
+	db := testpg.New(t, true)
+	file := db.Login(login, "api_identity")
+	c, err := catalog.Open(config.Catalog{Host: "127.0.0.1", Port: db.Port, Database: db.Name, User: login,
+		PasswordFile: file, MaxConnections: 8}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	store, err := sessions.New(c.Pool(), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{db: db, pool: c.Pool(), store: store, hasher: password.New(4), logs: &syncBuffer{}}
+	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if e.h, err = New(context.Background(), c.Pool(), store, e.hasher, logger); err != nil {
+		t.Fatal(err)
+	}
+	full := e.h.Require(Full, func(w http.ResponseWriter, _ *http.Request, s sessions.Session) {
+		server.WriteJSON(w, 200, view(s))
+	})
+	loop := netip.MustParseAddrPort("127.0.0.1:0")
+	srv, err := server.New(config.Settings{Listen: loop, MetricsListen: loop, MaxConnections: 32,
+		MaxRequestBytes: 65536, MaxHeaderBytes: 8192, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+		WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second, LogLevel: "debug"},
+		logger, server.BuildInfo{}, append(Routes(e.h), server.Route{Method: "GET", Path: "/full", Handler: full}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	api, _ := srv.Addrs()
+	e.url = "http://" + api.String()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		var m strings.Builder
+		e.hasher.WriteMetrics(&m)
+		e.store.WriteMetrics(&m)
+		e.h.WriteMetrics(&m)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, s := range append(e.secrets, goodPassword, otherPassword) {
+			if strings.Contains(e.logs.String(), s) || strings.Contains(m.String(), s) {
+				t.Errorf("a log line or /metrics holds %q", s)
+			}
+		}
+	})
+	return e
+}
+
+// account adds an account with a password (none when pw is ""), and answers its id.
+func (e *env) account(t *testing.T, username, pw string, mustChange, active bool) string {
+	t.Helper()
+	id := fmt.Sprintf("00000000-0000-4000-8000-%012d", e.users.Add(1))
+	status := map[bool]string{true: "active", false: "disabled"}[active]
+	hash := "NULL"
+	if pw != "" {
+		h, err := e.hasher.Hash(context.Background(), pw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash = "'" + h + "'"
+	}
+	e.db.Exec(fmt.Sprintf("INSERT INTO isp_catalog.users (user_id, username, status) VALUES ('%s', '%s', '%s')",
+		id, username, status),
+		fmt.Sprintf("INSERT INTO isp_auth.credentials (user_id, password_hash, must_change_password) VALUES ('%s', %s, %t)",
+			id, hash, mustChange))
+	return id
+}
+
+type answer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (a answer) cookie(t *testing.T) string {
+	t.Helper()
+	values := a.header.Values("Set-Cookie")
+	if len(values) != 1 {
+		t.Fatalf("Set-Cookie %q", values)
+	}
+	value, ok := strings.CutPrefix(values[0], CookieName+"=")
+	if !ok {
+		t.Fatalf("Set-Cookie %q", values[0])
+	}
+	value, _, _ = strings.Cut(value, ";")
+	return value
+}
+
+func (a answer) code() string {
+	var body struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	_ = json.Unmarshal(a.body, &body)
+	return body.Error.Code
+}
+
+func (a answer) session(t *testing.T) sessionView {
+	t.Helper()
+	if a.status != 200 {
+		t.Fatalf("status %d: %s", a.status, a.body)
+	}
+	var v sessionView
+	dec := json.NewDecoder(bytes.NewReader(a.body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		t.Fatalf("%v: %s", err, a.body)
+	}
+	return v
+}
+
+func (e *env) do(t *testing.T, method, path, cookie string, form url.Values) answer {
+	t.Helper()
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequest(method, e.url+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", formType)
+	}
+	if cookie != "" {
+		req.Header.Set("Cookie", CookieName+"="+cookie)
+	}
+	req.Header.Set("X-Real-IP", browser)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer{status: resp.StatusCode, header: resp.Header, body: data}
+}
+
+func (e *env) login(t *testing.T, username, secret, cookie string) answer {
+	t.Helper()
+	return e.do(t, "POST", LoginPath, cookie, url.Values{"username": {username}, "password": {secret}})
+}
+
+// lines are the journal's lines with this message, as their fields.
+func (e *env) lines(t *testing.T, msg string) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(e.logs.String()), "\n") {
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(line), &fields); err != nil {
+			t.Fatalf("not a JSON line: %s", line)
+		}
+		if fields["msg"] == msg {
+			delete(fields, "time")
+			found = append(found, fields)
+		}
+	}
+	return found
+}
+
+func (e *env) hashes() string {
+	var b strings.Builder
+	e.hasher.WriteMetrics(&b)
+	for _, line := range strings.Split(b.String(), "\n") {
+		if n, ok := strings.CutPrefix(line, "isp_api_password_hashes_total "); ok {
+			return n
+		}
+	}
+	return ""
+}
+
+func (e *env) metrics() string {
+	var b strings.Builder
+	e.store.WriteMetrics(&b)
+	e.h.WriteMetrics(&b)
+	return b.String()
+}
+
+// TestIntegrationALoginWithAPassword: the session, its cookie and row, its answer, logout, and their journal lines.
+func TestIntegrationALoginWithAPassword(t *testing.T) {
+	e := serve(t, sessions.Default)
+	id := e.account(t, "fictional.user.1", goodPassword, false, true)
+	before := time.Now()
+	a := e.login(t, "fictional.user.1", goodPassword, "")
+	got := a.session(t)
+	cookie := a.cookie(t)
+	e.secret(cookie)
+	if a.header.Get("Set-Cookie") != CookieName+"="+cookie+"; Path=/; HttpOnly; Secure; SameSite=Strict" || len(cookie) != 43 {
+		t.Errorf("Set-Cookie %q", a.header.Get("Set-Cookie"))
+	}
+	if got.UserID != id || got.Username != "fictional.user.1" || got.State != "active" {
+		t.Errorf("session %+v", got)
+	}
+	if d := got.IdleExpiresAt.Sub(before); d < 29*time.Minute || d > 31*time.Minute {
+		t.Errorf("idle expiry in %v", d)
+	}
+	if d := got.AbsoluteExpiresAt.Sub(before); d < 8*time.Hour-time.Minute || d > 8*time.Hour+time.Minute {
+		t.Errorf("absolute expiry in %v", d)
+	}
+	if got.IdleExpiresAt.Location() != time.UTC {
+		t.Errorf("not UTC: %v", got.IdleExpiresAt)
+	}
+	var address string
+	var n int
+	e.db.Scan(`SELECT host(client_address), (SELECT count(*) FROM isp_auth.sessions) FROM isp_auth.sessions
+		WHERE session_sha256 = sha256(convert_to($1, 'UTF8')) AND user_id = $2 AND state = 'active'`,
+		[]any{cookie, id}, &address, &n)
+	if address != browser || n != 1 {
+		t.Errorf("row: address %s, %d sessions", address, n)
+	}
+	if e.db.Holds(cookie) || e.db.Holds(goodPassword) {
+		t.Error("the token or the password is in the database")
+	}
+	if again := e.do(t, "GET", SessionPath, cookie, nil).session(t); again.UserID != id || again.State != "active" {
+		t.Errorf("the session's answer %+v", again)
+	}
+	if full := e.do(t, "GET", "/full", cookie, nil); full.status != 200 {
+		t.Errorf("an active session on a full route: %d", full.status)
+	}
+	out := e.do(t, "POST", LogoutPath, cookie, nil)
+	if out.status != 204 || out.header.Get("Set-Cookie") != CookieName+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict" {
+		t.Errorf("logout: %d %q", out.status, out.header.Get("Set-Cookie"))
+	}
+	after := e.do(t, "GET", SessionPath, cookie, nil)
+	if after.status != 401 || after.code() != "session_expired" || !strings.Contains(after.header.Get("Set-Cookie"), "Max-Age=0") {
+		t.Errorf("after logout: %d %s %v", after.status, after.body, after.header)
+	}
+	if again := e.do(t, "POST", LogoutPath, cookie, nil); again.status != 204 {
+		t.Errorf("a second logout: %d", again.status)
+	}
+	logins, logouts := e.lines(t, "login"), e.lines(t, "logout")
+	if len(logins) != 1 || logins[0]["user_id"] != id || logins[0]["with"] != "password" ||
+		logins[0]["state"] != "active" || logins[0]["client"] != browser || len(logouts) != 1 || logouts[0]["user_id"] != id {
+		t.Errorf("journal: %v %v", logins, logouts)
+	}
+	if strings.Contains(e.logs.String(), "fictional.user.1") {
+		t.Error("a journal line names the account by its username")
+	}
+	for _, want := range []string{`isp_api_logins_total{result="ok"} 1`, "isp_api_logouts_total 1",
+		`isp_api_sessions_ended_total{reason="logout"} 1`, "isp_api_sessions_started_total 1"} {
+		if !strings.Contains(e.metrics(), want+"\n") {
+			t.Errorf("/metrics has no %s", want)
+		}
+	}
+}
+
+// TestIntegrationEveryFailedLoginHasOneAnswer: an unknown account, a wrong password, a disabled account, an
+// account without a password and the rest each get the same answer, cost the same one hash, start no session, and
+// leave a journal line without what was typed.
+func TestIntegrationEveryFailedLoginHasOneAnswer(t *testing.T) {
+	e := serve(t, sessions.Default)
+	known := e.account(t, "fictional.user.1", goodPassword, false, true)
+	disabled := e.account(t, "fictional.user.2", goodPassword, false, false)
+	bare := e.account(t, "fictional.user.3", "", true, true)
+	tokenShaped := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	cases := []struct {
+		name, username, secret, reason, userID string
+		hashes                                 int
+	}{
+		{"an unknown account", "fictional.nobody", goodPassword, "unknown_account", "", 1},
+		{"a wrong password", "fictional.user.1", otherPassword, "wrong_password", known, 1},
+		{"the username in another case", "FICTIONAL.USER.1", goodPassword, "unknown_account", "", 1},
+		{"a disabled account", "fictional.user.2", goodPassword, "not_active", disabled, 1},
+		{"no password yet", "fictional.user.3", goodPassword, "wrong_password", bare, 1},
+		{"an empty password", "fictional.user.1", "", "wrong_password", known, 1},
+		{"a secret in a token's form", "fictional.user.1", tokenShaped, "wrong_password", known, 1},
+		{"a token's form, no account", "fictional.nobody", tokenShaped, "unknown_account", "", 1},
+		{"a password in the username field", otherPassword, goodPassword, "unknown_account", "", 1},
+		{"a username no account could have", "a b'c", goodPassword, "unknown_account", "", 1},
+		{"a password longer than any", "fictional.user.1", strings.Repeat("p", 600), "wrong_password", known, 0},
+	}
+	var first string
+	for i, c := range cases {
+		before := e.hashes()
+		a := e.login(t, c.username, c.secret, "")
+		if a.status != 401 || a.code() != "login_failed" || a.header.Get("Set-Cookie") != "" {
+			t.Errorf("%s: %d %s %v", c.name, a.status, a.body, a.header)
+		}
+		var body struct {
+			Error struct{ Code, Message string } `json:"error"`
+		}
+		_ = json.Unmarshal(a.body, &body)
+		if i == 0 {
+			first = body.Error.Message
+		} else if body.Error.Message != first {
+			t.Errorf("%s: answer %q, the first was %q", c.name, body.Error.Message, first)
+		}
+		var b, n int
+		fmt.Sscan(before, &b)
+		fmt.Sscan(e.hashes(), &n)
+		if n-b != c.hashes {
+			t.Errorf("%s: %d hashes, want %d", c.name, n-b, c.hashes)
+		}
+		lines := e.lines(t, "login failed")
+		if len(lines) != i+1 {
+			t.Fatalf("%s: %d journal lines", c.name, len(lines))
+		}
+		line := lines[i]
+		uid, hasID := line["user_id"]
+		if line["reason"] != c.reason || line["client"] != browser || (c.userID == "") == hasID || (hasID && uid != c.userID) {
+			t.Errorf("%s: journal %v", c.name, line)
+		}
+	}
+	for _, s := range []string{"fictional.nobody", "FICTIONAL", "fictional.user", tokenShaped, "a b'c"} {
+		if strings.Contains(e.logs.String(), s) {
+			t.Errorf("the journal holds %q", s)
+		}
+	}
+	var sessionsMade int
+	e.db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &sessionsMade)
+	if sessionsMade != 0 || !strings.Contains(e.metrics(), fmt.Sprintf(`isp_api_logins_total{result="failed"} %d`, len(cases))) {
+		t.Errorf("%d sessions; metrics %s", sessionsMade, e.metrics())
+	}
+}
+
+// TestIntegrationAOneTimeTokenLogsInOnce: the bootstrap's token logs in once, in place of a password, to a session
+// that must change its password first; an expired one and another account's do not.
+func TestIntegrationAOneTimeTokenLogsInOnce(t *testing.T) {
+	e := serve(t, sessions.Default)
+	tok, err := accounts.Bootstrap(context.Background(), e.pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.secret(tok.Text)
+	e.account(t, "fictional.user.1", goodPassword, false, true)
+	if a := e.login(t, "fictional.user.1", tok.Text, ""); a.status != 401 || a.code() != "login_failed" {
+		t.Errorf("another account's token: %d %s", a.status, a.body)
+	}
+	a := e.login(t, "fictional.admin", tok.Text, "")
+	got := a.session(t)
+	cookie := a.cookie(t)
+	e.secret(cookie)
+	if got.UserID != tok.UserID || got.State != "password_change" {
+		t.Errorf("session %+v", got)
+	}
+	var ended bool
+	e.db.Scan("SELECT ended_at IS NOT NULL FROM isp_auth.one_time_tokens WHERE user_id = $1", []any{tok.UserID}, &ended)
+	if !ended {
+		t.Error("the token was not used up")
+	}
+	if again := e.login(t, "fictional.admin", tok.Text, ""); again.status != 401 || again.code() != "login_failed" {
+		t.Errorf("the token a second time: %d %s", again.status, again.body)
+	}
+	if s := e.do(t, "GET", SessionPath, cookie, nil).session(t); s.State != "password_change" {
+		t.Errorf("the session's answer %+v", s)
+	}
+	if full := e.do(t, "GET", "/full", cookie, nil); full.status != 403 || full.code() != "password_change_required" {
+		t.Errorf("a full route: %d %s", full.status, full.body)
+	}
+	// A recovery's token, past its 30 minutes, does not log in.
+	rec, err := accounts.Recover(context.Background(), e.pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.secret(rec.Text)
+	e.db.Exec(`UPDATE isp_auth.one_time_tokens SET created_at = now() - interval '31 minutes',
+		expires_at = now() - interval '1 minute' WHERE purpose = 'recover'`)
+	if late := e.login(t, "fictional.admin", rec.Text, ""); late.status != 401 {
+		t.Errorf("an expired token: %d %s", late.status, late.body)
+	}
+	if line := e.lines(t, "login"); len(line) != 1 || line[0]["with"] != "one_time_token" || line[0]["state"] != "password_change" {
+		t.Errorf("journal %v", line)
+	}
+}
+
+// TestIntegrationLoginsAtOnceWithOneToken: eight logins with the same token at once make one session.
+func TestIntegrationLoginsAtOnceWithOneToken(t *testing.T) {
+	e := serve(t, sessions.Default)
+	tok, err := accounts.Bootstrap(context.Background(), e.pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.secret(tok.Text)
+	var wg sync.WaitGroup
+	statuses := make([]int, 8)
+	for i := range statuses {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			statuses[i] = e.login(t, "fictional.admin", tok.Text, "").status
+		}()
+	}
+	wg.Wait()
+	ok := 0
+	for _, s := range statuses {
+		if s == 200 {
+			ok++
+		} else if s != 401 {
+			t.Errorf("status %d", s)
+		}
+	}
+	var n int
+	e.db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &n)
+	if ok != 1 || n != 1 {
+		t.Errorf("%d logins succeeded, %d sessions: %v", ok, n, statuses)
+	}
+}
+
+// TestIntegrationAPasswordThatMustChangeAndAnOlderHash: a password that must be changed logs in to a
+// password_change session; a hash with older parameters is replaced by a current one at the login.
+func TestIntegrationAPasswordThatMustChangeAndAnOlderHash(t *testing.T) {
+	e := serve(t, sessions.Default)
+	e.account(t, "fictional.user.1", goodPassword, true, true)
+	if s := e.login(t, "fictional.user.1", goodPassword, "").session(t); s.State != "password_change" {
+		t.Errorf("must change: %+v", s)
+	}
+	old := e.account(t, "fictional.user.2", "", false, true)
+	salt := make([]byte, 16)
+	_, _ = rand.Read(salt)
+	weak := fmt.Sprintf("$argon2id$v=19$m=8192,t=1,p=1$%s$%s", base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(argon2.IDKey([]byte(otherPassword), salt, 1, 8192, 1, 32)))
+	e.db.Exec(fmt.Sprintf("UPDATE isp_auth.credentials SET password_hash = '%s' WHERE user_id = '%s'", weak, old))
+	if s := e.login(t, "fictional.user.2", otherPassword, "").session(t); s.State != "active" {
+		t.Errorf("an older hash: %+v", s)
+	}
+	var stored string
+	e.db.Scan("SELECT password_hash FROM isp_auth.credentials WHERE user_id = $1", []any{old}, &stored)
+	if !strings.HasPrefix(stored, "$argon2id$v=19$m=65536,t=3,p=4$") {
+		t.Errorf("the hash was not replaced: %.40s", stored)
+	}
+	if s := e.login(t, "fictional.user.2", otherPassword, "").session(t); s.State != "active" {
+		t.Errorf("with the new hash: %+v", s)
+	}
+}
+
+// TestIntegrationALoginNeverKeepsTheBrowsersSession (fixation): a login ends the session the browser sent and gives
+// a new token; a token the browser made up never becomes a session; a failed login ends nothing.
+func TestIntegrationALoginNeverKeepsTheBrowsersSession(t *testing.T) {
+	e := serve(t, sessions.Default)
+	e.account(t, "fictional.user.1", goodPassword, false, true)
+	e.account(t, "fictional.user.2", otherPassword, false, true)
+	first := e.login(t, "fictional.user.1", goodPassword, "").cookie(t)
+	if failed := e.login(t, "fictional.user.1", otherPassword, first); failed.status != 401 {
+		t.Fatalf("a wrong password: %d", failed.status)
+	}
+	if s := e.do(t, "GET", SessionPath, first, nil); s.status != 200 {
+		t.Errorf("a failed login ended the browser's session: %d", s.status)
+	}
+	second := e.login(t, "fictional.user.2", otherPassword, first).cookie(t)
+	if second == first {
+		t.Fatal("the same token again")
+	}
+	if s := e.do(t, "GET", SessionPath, first, nil); s.status != 401 || s.code() != "session_expired" {
+		t.Errorf("the browser's earlier session: %d %s", s.status, s.body)
+	}
+	var reason string
+	e.db.Scan("SELECT end_reason FROM isp_auth.sessions WHERE session_sha256 = sha256(convert_to($1, 'UTF8'))",
+		[]any{first}, &reason)
+	if reason != "replaced" {
+		t.Errorf("ended as %q", reason)
+	}
+	chosen := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	third := e.login(t, "fictional.user.1", goodPassword, chosen).cookie(t)
+	if third == chosen {
+		t.Fatal("the browser's own token became the session's")
+	}
+	if s := e.do(t, "GET", SessionPath, chosen, nil); s.status != 401 || s.code() != "unauthenticated" {
+		t.Errorf("a made-up token: %d %s", s.status, s.body)
+	}
+	e.secret(first, second, third)
+	if !strings.Contains(e.metrics(), `isp_api_sessions_ended_total{reason="replaced"} 1`+"\n") {
+		t.Errorf("metrics %s", e.metrics())
+	}
+}
+
+// TestIntegrationTheSessionLimits: a user's further login ends their oldest session; the platform's cap refuses a
+// login with its own answer and journal line.
+func TestIntegrationTheSessionLimits(t *testing.T) {
+	e := serve(t, sessions.Limits{Idle: 30 * time.Minute, Absolute: 8 * time.Hour, PerUser: 2, Total: 3})
+	one := e.account(t, "fictional.user.1", goodPassword, false, true)
+	e.account(t, "fictional.user.2", otherPassword, false, true)
+	var cookies []string
+	for range 3 {
+		cookies = append(cookies, e.login(t, "fictional.user.1", goodPassword, "").cookie(t))
+	}
+	e.secret(cookies...)
+	if s := e.do(t, "GET", SessionPath, cookies[0], nil); s.status != 401 || s.code() != "session_expired" {
+		t.Errorf("the oldest of three: %d %s", s.status, s.body)
+	}
+	if s := e.do(t, "GET", SessionPath, cookies[2], nil); s.status != 200 {
+		t.Errorf("the newest: %d", s.status)
+	}
+	e.secret(e.login(t, "fictional.user.2", otherPassword, "").cookie(t))
+	full := e.login(t, "fictional.user.2", otherPassword, "")
+	if full.status != 503 || full.code() != "sessions_full" || full.header.Get("Set-Cookie") != "" {
+		t.Errorf("past the cap: %d %s", full.status, full.body)
+	}
+	lines := e.lines(t, "login refused: the platform has as many sessions as it allows")
+	if len(lines) != 1 || lines[0]["level"] != "WARN" || lines[0]["user_id"] == one {
+		t.Errorf("journal %v", lines)
+	}
+	if !strings.Contains(e.metrics(), `isp_api_logins_total{result="full"} 1`+"\n") {
+		t.Errorf("metrics %s", e.metrics())
+	}
+}
+
+// TestIntegrationSessionsThatAreOver: an expired session, one whose account was disabled, and one in a state not
+// yet built are refused.
+func TestIntegrationSessionsThatAreOver(t *testing.T) {
+	e := serve(t, sessions.Default)
+	ids := []string{
+		e.account(t, "fictional.user.1", goodPassword, false, true),
+		e.account(t, "fictional.user.2", otherPassword, false, true),
+	}
+	expired := e.login(t, "fictional.user.1", goodPassword, "").cookie(t)
+	e.db.Exec(fmt.Sprintf(`UPDATE isp_auth.sessions SET created_at = now() - interval '2 hours',
+		last_seen_at = now() - interval '1 hour', idle_expires_at = now() - interval '1 minute'
+		WHERE user_id = '%s'`, ids[0]))
+	if s := e.do(t, "GET", SessionPath, expired, nil); s.status != 401 || s.code() != "session_expired" ||
+		!strings.Contains(s.header.Get("Set-Cookie"), "Max-Age=0") {
+		t.Errorf("expired: %d %s %v", s.status, s.body, s.header)
+	}
+	disabled := e.login(t, "fictional.user.2", otherPassword, "").cookie(t)
+	e.db.Exec(fmt.Sprintf("UPDATE isp_catalog.users SET status = 'disabled' WHERE user_id = '%s'", ids[1]))
+	if s := e.do(t, "GET", SessionPath, disabled, nil); s.status != 401 || s.code() != "session_expired" {
+		t.Errorf("a disabled account: %d %s", s.status, s.body)
+	}
+	e.db.Exec(fmt.Sprintf("UPDATE isp_catalog.users SET status = 'active' WHERE user_id = '%s'", ids[1]))
+	pending := e.login(t, "fictional.user.2", otherPassword, "").cookie(t)
+	e.db.Exec(`UPDATE isp_auth.sessions SET state = 'pending_second_factor'
+		WHERE session_sha256 = sha256(convert_to('` + pending + `', 'UTF8'))`)
+	for _, path := range []string{SessionPath, "/full"} {
+		if s := e.do(t, "GET", path, pending, nil); s.status != 401 || s.code() != "unauthenticated" {
+			t.Errorf("pending_second_factor on %s: %d %s", path, s.status, s.body)
+		}
+	}
+	e.secret(expired, disabled, pending)
+}
+
+// TestIntegrationWithoutTheAccountTables: a login that cannot read the credentials answers 503 unavailable, with a
+// journal line naming the class of the failure only.
+func TestIntegrationWithoutTheAccountTables(t *testing.T) {
+	e := serve(t, sessions.Default)
+	e.account(t, "fictional.user.1", goodPassword, false, true)
+	e.db.Exec("REVOKE SELECT ON isp_auth.credentials FROM api_identity")
+	a := e.login(t, "fictional.user.1", goodPassword, "")
+	if a.status != 503 || a.code() != "unavailable" {
+		t.Errorf("%d %s", a.status, a.body)
+	}
+	lines := e.lines(t, "login: the account database cannot be used")
+	if len(lines) != 1 || lines[0]["reason"] != "missing_privileges" || len(lines[0]) != 4 {
+		t.Errorf("journal %v", lines)
+	}
+	if !strings.Contains(e.metrics(), `isp_api_logins_total{result="error"} 1`+"\n") {
+		t.Errorf("metrics %s", e.metrics())
+	}
+}

@@ -66,8 +66,8 @@ func TestAMalformedTokenNeverReachesTheDatabase(t *testing.T) {
 		if _, err := s.Check(context.Background(), text); !errors.Is(err, ErrNone) {
 			t.Errorf("%q: %v", text, err)
 		}
-		if ended, err := s.End(context.Background(), text, Logout); ended || err != nil {
-			t.Errorf("ending %q: %t, %v", text, ended, err)
+		if ended, err := s.End(context.Background(), text, Logout); ended != "" || err != nil {
+			t.Errorf("ending %q: %q, %v", text, ended, err)
 		}
 	}
 	if db.used != 0 {

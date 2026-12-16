@@ -24,17 +24,13 @@ import (
 )
 
 // Route is one entry of the API's route table. Only exact paths are matched; the table, the metrics labels and the
-// OpenAPI description all use Path as the route's name.
+// OpenAPI description all use Path as the route's name. The production table is assembled in main from the
+// packages that own the endpoints (internal/auth from part 2.4b3b1), and the OpenAPI description must match it.
 type Route struct {
 	Method  string
 	Path    string
 	Handler http.HandlerFunc
 }
-
-// APIRoutes is the production route table, the one main serves and the OpenAPI description must match. It is
-// empty in part 2.4a1: the first endpoints, login and logout, come with authentication in 2.4b, and no endpoint is
-// served without authentication and an authorization check (ADR 0031).
-func APIRoutes() []Route { return nil }
 
 // MonitoringPaths are the monitoring listener's paths, answered to GET and HEAD.
 var MonitoringPaths = []string{"/health", "/metrics", "/ready"}
@@ -86,8 +82,7 @@ type Server struct {
 	serveErrors          chan error
 }
 
-// New builds a server with the given route table. routes may be empty (part 2.4a1 has no API endpoint yet: the
-// first ones, login and logout, come with authentication in 2.4b).
+// New builds a server with the given route table.
 func New(settings config.Settings, logger *slog.Logger, build BuildInfo, routes []Route) (*Server, error) {
 	s := &Server{
 		settings: settings, logger: logger, build: build, metrics: newMetrics(),
@@ -216,6 +211,7 @@ func (s *Server) Serve(ctx context.Context) error {
 type requestState struct {
 	id    string
 	route string
+	srv   *Server
 }
 
 type stateKey struct{}
@@ -257,7 +253,7 @@ func (w *recorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	st := &requestState{id: r.Header.Get("X-Request-Id"), route: "unmatched"}
+	st := &requestState{id: r.Header.Get("X-Request-Id"), route: "unmatched", srv: s}
 	if !validRequestID(st.id) {
 		if st.id != "" {
 			s.metrics.RequestIDsReplaced.Add(1)
@@ -327,19 +323,20 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, st *requestState)
 	handler(w, r)
 }
 
-// ReadBody reads a request body within api.max_request_bytes. A larger body is answered 413, one that cannot be
-// read (the client went away) 400; ok is false after either.
-func (s *Server) ReadBody(w http.ResponseWriter, r *http.Request) (body []byte, ok bool) {
+// ReadBody reads the body of a request handled by the API listener, within api.max_request_bytes. A larger body is
+// answered 413, one that cannot be read (the client went away) 400; ok is false after either.
+func ReadBody(w http.ResponseWriter, r *http.Request) (body []byte, ok bool) {
 	body, err := io.ReadAll(r.Body)
 	if err == nil {
 		return body, true
 	}
 	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		s.metrics.BodiesTooLarge.Add(1)
+	st, _ := r.Context().Value(stateKey{}).(*requestState)
+	if errors.As(err, &tooLarge) && st != nil {
+		st.srv.metrics.BodiesTooLarge.Add(1)
 		w.Header().Set("Connection", "close")
-		writeError(w, RequestID(r), "request_too_large",
-			"the request body is larger than api.max_request_bytes ("+strconv.FormatInt(s.settings.MaxRequestBytes, 10)+")")
+		writeError(w, st.id, "request_too_large",
+			"the request body is larger than api.max_request_bytes ("+strconv.FormatInt(st.srv.settings.MaxRequestBytes, 10)+")")
 		return nil, false
 	}
 	writeError(w, RequestID(r), "invalid_request", "the request body could not be read")

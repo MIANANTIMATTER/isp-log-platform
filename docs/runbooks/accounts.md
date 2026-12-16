@@ -23,7 +23,7 @@ sudo isp-api bootstrap-admin --config /etc/isp-log-platform/platform.yaml --user
 - **The username** is 1 to 128 characters of `A-Z a-z 0-9 . _ @ -`.
 - **The output** names the account and its id, and shows a one-time token, good for 30 minutes, shown only now.
 - **Give the token to the admin** by a safe channel, never a ticket or a chat. They log in once with it in place of a
-  password and then must set a new password (the login comes in part 2.4b3b).
+  password. The session then allows only setting a new password (part 2.4b3b2) and logging out.
 - **Refused** while any active `platform_admin` exists. Further admins are made by an admin, not by this command.
 
 ## 3. A lost admin
@@ -72,3 +72,28 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `the database, schema or function is missing (migration 19 is needed)` | Run `isp-catalog migrate` |
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
+
+## 6. Logins and sessions (part 2.4b3b1)
+
+- **A login** sends a username and a password; a one-time token from this command goes in the password field and
+  works once. A session after a token, or after a password that must be changed, allows only setting a new
+  password and logging out.
+- **Limits** (`platform.yaml`, `api` section): `session_idle_minutes` (30), `session_absolute_hours` (8),
+  `sessions_per_user` (3: a further login ends the account's oldest session) and `sessions_max` (30: a further
+  login is refused with `sessions_full`, and nobody's session is ended for it).
+- **Ending every session of an account:** disable it (its sessions end at their next use) or recover it with
+  `--recover` (they end at once).
+- **The journal** (`journalctl -u isp-api`), JSON lines without passwords, tokens or typed usernames:
+
+| Message | Level | Fields |
+|---|---|---|
+| `login` | info | `user_id`, `with` (`password` or `one_time_token`), `state`, `client` |
+| `login failed` | warn | `reason` (`unknown_account`, `not_active`, `wrong_password`), `user_id` when the username named an account, `client` |
+| `login refused: the platform has as many sessions as it allows` | warn | `user_id`, `client` |
+| `logout` | info | `user_id` |
+| `login: the account database cannot be used` | error | `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5) |
+
+- **`client`** is the browser's address as nginx passes it in `X-Real-IP` (set from part 2.10a), otherwise the
+  connection's.
+- **Many `login failed` lines** for one account or address are a guessing run. Throttling and lockout come in
+  part 2.4b4; until then, disable the account or block the address in nginx.

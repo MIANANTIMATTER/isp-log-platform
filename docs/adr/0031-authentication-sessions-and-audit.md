@@ -70,9 +70,10 @@
       - A refusal's line does not name the account.
       - Without the system log, nothing is changed.
     - **Runbook:** `docs/runbooks/accounts.md`.
-  - **2.4b3 (owner's "proceed", 16 Dec 2026)** is built in two parts, each pushed and stopped for the owner's "go":
-    2.4b3a migration 19 and the session store, with no HTTP; 2.4b3b the login, logout and password endpoints, the
-    cookie, the config for the limits, and the store's wiring into `isp-api`.
+  - **2.4b3 (owner's "proceed", 16 Dec 2026)** is built in three parts, each pushed and stopped for the owner's
+    "go": 2.4b3a migration 19 and the session store, with no HTTP; 2.4b3b1 the login, logout and session
+    endpoints, the cookie, the config for the limits, and the store's wiring into `isp-api`; 2.4b3b2 the password
+    change. 2.4b3b was split at its start (second "proceed", 16 Dec 2026), as it was more than one part.
   - **2.4b3a (16 Dec 2026), decision 7's sessions** (migration 19, `isp_auth.sessions`;
     `services/api-go/internal/sessions` and `internal/token`):
     - **A session row** keeps only its token's SHA-256 (the token, 32 random bytes as 43 characters, is only in the
@@ -103,6 +104,40 @@
       checks by result, rows removed, and the two limits.
     - **`/ready`** also reads no row of each `isp_auth` table, so a login without those grants, or a catalog without
       migration 19, has its own reason.
+  - **2.4b3b1 (16 Dec 2026), decisions 3, 5 (in part), 7 and 8** (`services/api-go/internal/auth`):
+    - **Endpoints:** `POST /api/v1/auth/login` (a form with one `username` and one `password`), `POST
+      /api/v1/auth/logout` (204) and `GET /api/v1/auth/session`, answering JSON (`openapi.yaml`).
+    - **A login** checks the password, or, in the password field, a one-time token, which it uses up in the same
+      transaction that starts the session, so two logins with one token make one session. After a token, or a
+      password that must be changed, the session's state is `password_change`.
+    - **One answer and one hash** (decision 5's uniform answer, taken forward from 2.4b4): every failure is 401
+      `login_failed` with one message, and every attempt costs one Argon2id hash (an unknown account, or one
+      without a password, is checked against a hash computed at the start). A secret in a token's form is looked up
+      whatever the account, so that lookup's time tells nothing either. Only a password over 512 bytes is not
+      hashed, which says nothing about an account.
+    - **A stronger hash** of the same password is written with the session when the stored one has older
+      parameters (decision 1).
+    - **No fixation:** a login always makes a new session with a new token; the session the browser sent, if any,
+      ends as `replaced` in the login's transaction, before the account's sessions are counted; a failed login ends
+      nothing.
+    - **The cookie** `__Host-isp_session`: `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`, no
+      expiry of its own (the server's decides). Cleared by logout and by any answer about a session that ended,
+      expired or never was; several cookies of that name count as none.
+    - **`Require`**, which every later endpoint goes through: no session is 401 `unauthenticated`; an ended or
+      expired one 401 `session_expired` (the UI's "session expired" screen, 2.8a); `password_change` gets only the
+      routes that allow it (here only the session's answer and logout), otherwise 403 `password_change_required`;
+      any other state (`pending_second_factor`) gets nothing.
+    - **Config:** `api.session_idle_minutes` (1 to 1440, 30), `api.session_absolute_hours` (1 to 24, 8),
+      `api.sessions_per_user` (1 to 20, 3), `api.sessions_max` (1 to 10,000, 30); idle at most absolute, the cap at
+      least the per-user limit. In the example, the schema, `isp-api`'s checks and the validator.
+    - **The client address** is nginx's `X-Real-IP` when there is exactly one valid one, otherwise the
+      connection's. `api.listen` is loopback only, so only a process on the host could send its own; nginx's
+      config (2.10a) must set it to `$remote_addr`.
+    - **The journal** names the account by its id: `login` (with what, the state, the client), `login failed` (a
+      reason from a fixed list, the account's id only when the username named one, the client), `logout`, and a
+      warning when the cap refuses a login. Never a password, a token or a typed username.
+    - **Old rows:** sessions that ended or expired more than 24 hours ago are removed every 10 minutes; logins and
+      logouts are kept by the audit (2.5), not by these rows.
 
 ## Context
 

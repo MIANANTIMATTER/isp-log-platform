@@ -1025,6 +1025,10 @@
         "password_file",
         "db_max_connections",
         "password_hashes_at_once",
+        "session_idle_minutes",
+        "session_absolute_hours",
+        "sessions_per_user",
+        "sessions_max",
         "log_level"
       ],
       "properties": {
@@ -1094,6 +1098,30 @@
           "minimum": 1,
           "maximum": 16,
           "description": "Argon2id hashes computed at once, 64 MiB each (ADR 0031): bounds the memory logins can take"
+        },
+        "session_idle_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440,
+          "description": "a session not used for this long ends (ADR 0031 decision 7); at most session_absolute_hours"
+        },
+        "session_absolute_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24,
+          "description": "a session ends this long after its login, however it is used (ADR 0031 decision 7)"
+        },
+        "sessions_per_user": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "sessions one account may have; a login beyond it ends the account's oldest"
+        },
+        "sessions_max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "description": "sessions the platform may have; a login beyond it is refused, no other session is ended. At least sessions_per_user"
         },
         "log_level": {
           "enum": [

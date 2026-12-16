@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4b3a (migration 19 and the session store); next 2.4b3b (the login, logout and password endpoints) after the owner's "go"
+# Handoff: Phase 2, part 2.4b3b1 (the login, logout and session endpoints); next 2.4b3b2 (the password change) after the owner's "go"
 
 ## Exact state (16 Dec 2026)
 
@@ -456,11 +456,13 @@
       - **Not run, not affected:** the forward suite (it uses no migration, and neither the platform example nor
         the schema changed) and the fuzz smoke (no parser changed). The UI seed uses the owner's container name
         locally; CI's UI job runs it.
-  - **2.4b3 (owner's "proceed", 16 Dec 2026), in two sub-parts,** each pushed and stopped for the owner's "go":
-    2.4b3a migration 19 and the session store, with no HTTP; 2.4b3b the login, logout and password endpoints, the
-    cookie, the limits in config, and the store's wiring into `isp-api`. 2.4b4 (CSRF, throttling, lockout) stays as
-    planned.
-  - **2.4b3a (this part):** migration 19 and the session store. Details in ADR 0031, "Built so far", and
+  - **2.4b3 (owner's "proceed", 16 Dec 2026), in three sub-parts,** each pushed and stopped for the owner's "go":
+    2.4b3a migration 19 and the session store, with no HTTP; 2.4b3b1 the login, logout and session endpoints, the
+    cookie, the limits in config, and the store's wiring into `isp-api`; 2.4b3b2 the password change. 2.4b3b was
+    split in two at its start (the owner's second "proceed", 16 Dec 2026), being more than one part. 2.4b4 (CSRF,
+    throttling, lockout) stays as planned.
+  - **2.4b3a (`f0cb6f3`; CI run 49820495660: every job green, gate and not-gate):** migration 19 and the session
+    store. Details in ADR 0031, "Built so far", and
     `docs/schema/catalog-v1.md` ("Accounts: `isp_auth`").
     - **Migration 19 (`0019_auth_sessions.sql`):** `isp_auth.sessions`, keeping only a token's SHA-256, with checks
       on the state, the expiry (idle never past absolute, absolute at most 24 hours) and the end with its reason.
@@ -513,9 +515,71 @@
       - **Not run, not affected:** the forward suite (it uses no migration, and neither the platform example nor
         the schema changed) and the fuzz smoke (no parser changed). The UI seed uses the owner's container name
         locally; CI's UI job runs it.
-    - **For 2.4b3b:** `Check` answers a session in any state the table allows, so the endpoints must allow
-      everything only to `active`, and only the password change and logout to `password_change`; a
-      `pending_second_factor` row (none is made before MFA) must get nothing.
+    - **For 2.4b3b (done in 2.4b3b1, `Require`):** `Check` answers a session in any state the table allows, so the
+      endpoints must allow everything only to `active`, and only the password change and logout to
+      `password_change`; a `pending_second_factor` row (none is made before MFA) must get nothing.
+  - **2.4b3b1 (this part):** the login, logout and session endpoints. Details in ADR 0031, "Built so far",
+    `openapi.yaml` and `docs/runbooks/accounts.md`, section 6.
+    - **`internal/auth`:** `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/session`, and
+      `Require` for every later endpoint. The route table is now assembled in `cmd/isp-api` (`apiRoutes`), where
+      the OpenAPI test moved; `server.ReadBody`, `WriteError` and `WriteJSON` serve other packages.
+    - **Login:** a password, or a one-time token in the password field, used up in the session's transaction
+      (`accounts.UseToken`); a stronger hash written at the login (`accounts.Rehash`); every failure 401
+      `login_failed` with one message and one hash (moved forward from 2.4b4); the browser's earlier session ended
+      as `replaced` (`sessions.Start` now takes it, and the login's own change, in its transaction).
+    - **Cookie:** `__Host-isp_session; Path=/; HttpOnly; Secure; SameSite=Strict`, cleared at logout and for any
+      session that is over or never was.
+    - **Config:** `api.session_idle_minutes`, `api.session_absolute_hours`, `api.sessions_per_user`,
+      `api.sessions_max` in the example, the schema, `isp-api`'s checks and the validator (three new broken configs,
+      82 in all).
+    - **In `isp-api`:** the store and the handler with their series on `/metrics`, and the removal of old rows
+      every 10 minutes. The start computes one hash (the one unknown accounts are checked against).
+    - **To check in 2.10a:** nginx must set `X-Real-IP` to `$remote_addr`; the client address in the journal and
+      the session row comes from it.
+    - **Tests without PostgreSQL (`make check`):** the cookie's exact flags; one cookie of the name or none; the
+      client address (nginx's header, two headers, a zone, garbage); 12 bodies that are not one username and one
+      password in a UTF-8 form, refused before the database; `Require` and logout without a session; the routes;
+      the metrics text; 7 config refusals and three broken configs in the validator; the OpenAPI match (now in
+      `cmd/isp-api`); the binary without PostgreSQL answers a login 503 `unavailable`.
+    - **Tests against PostgreSQL (`make test-integration` and CI's catalog job), 11 new:**
+      - **9 in `internal/auth`, through a real server:** a password login with its cookie, row (client address
+        from `X-Real-IP`), answer, logout and journal lines; 11 failed logins with one answer and one hash each
+        (none for a password over 512 bytes) and no typed value in the journal; a one-time token once, then
+        `password_change` only, another account's and an expired token refused; eight logins with one token at
+        once make one session; a must-change password and an older hash replaced; no fixation (a failed login ends
+        nothing, a login ends the browser's session as `replaced`, a made-up token never becomes one); the two
+        limits; an expired session, a disabled account's and a `pending_second_factor` one; a login without
+        `SELECT` on the credentials answers 503 with the failure's class only. Each test ends by checking that no
+        password or token is in any log line or in `/metrics`.
+      - **`internal/sessions`:** a login ends the browser's session before counting the account's, so it ends no
+        other; a failed change ends nothing.
+      - **`internal/accounts`:** `FindLogin`, `TokenOwner`, `UseToken` (also two transactions at once: the second
+        waits and finds the token used) and `Rehash`.
+      - **The binary:** a bootstrap token logs in to `isp-api run` on the example config, the session answers and
+        logs out, with the series on `/metrics` and the journal lines in order.
+    - **Deliberate breaks: 20, all caught** after one test was added and three breaks rebuilt:
+      - in the login: no hash for an unknown account, a token giving a full session, must-change ignored, the
+        token not used up, the browser's session kept, no rehash, an unknown account's own answer, the typed
+        username or the secret in a journal line, `X-Real-IP` ignored, JSON taken as a form;
+      - in the cookie and `Require`: no `HttpOnly`, `SameSite=Lax`, `password_change` on a full route, another
+        state served, an over session's cookie kept; logout ending nothing;
+      - in the store, the accounts and the config: `Start` leaving the browser's session, a used token used again,
+        a cap below the per-user limit accepted;
+      - **what they showed:** "a used token used again" passed at first, because the token check before the
+        transaction already refuses a used token and the eight logins at once never met inside it; a direct test
+        with two open transactions now catches it. Three breaks did not compile and were rebuilt; a form sent as
+        `text/plain` was added so the content-type check is tested on its own.
+    - **Local tests before the push (16 Dec 2026),** with the static binaries rebuilt (the schema changed):
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 97 of 97 (63 Rust, and `isp-api`'s 34, 11 of them new);
+      - the forward suite, 20 of 20 (13 minutes; it runs the example config, `api` section included, through the
+        binaries);
+      - the leak scan: no hits.
+      - **Not run, not affected:** the pipeline gate, the crash and outage scenarios and the deploy test (no Rust
+        code or migration changed, and those suites leave out the `api` section, the only part of the schema that
+        changed); `make test-rpm` (it reads no schema rule); the fuzz smoke (no parser changed). The UI seed uses
+        the owner's container name locally; CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
