@@ -109,7 +109,7 @@ func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	_, text = get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
 	for _, want := range []string{"\nisp_api_logins_total{result=\"ok\"} 2\n", "\nisp_api_logouts_total 1\n",
 		"\nisp_api_password_changes_total{result=\"ok\"} 1\n", "\nisp_api_sessions_started_total 3\n",
-		"\nisp_api_session_checks_total{result=\"ended\"} 2\n", "\nisp_api_csrf_failures_total{reason=\"token\"} 1\n"} {
+		"\nisp_api_session_checks_total{result=\"ended\"} 2\n", "\nisp_api_csrf_failures_total{reason=\"token\"} 1\n", "\nisp_api_login_locks_total 0\n"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
 		}

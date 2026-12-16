@@ -73,7 +73,7 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
 
-## 6. Logins, sessions, password changes and CSRF (parts 2.4b3b1 to 2.4b4a)
+## 6. Logins, sessions, password changes, CSRF and the throttle (parts 2.4b3b1 to 2.4b4b)
 
 - **A login** sends a username and a password; a one-time token from this command goes in the password field and
   works once. A session after a token, or after a password that must be changed, allows only setting a new
@@ -99,6 +99,17 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
     check stopped it; look for where the user was sent from.
   - **`token`:** a page loaded before the session changed (a login elsewhere or a password change); reloading it
     fixes it.
+- **The throttle** (part 2.4b4b): failed passwords are counted per username and per client address over 15
+  minutes, a wrong current password at a change too. From the 5th, each attempt waits (1 s, doubling, up to 60 s
+  for an address); a username's 10th locks it for 15 minutes. A waiting attempt is answered 429
+  `too_many_attempts` with `Retry-After`, and nothing is checked. Unknown usernames count the same way.
+  - **Someone is locked out:** a `login locked` line names the account and the client. Wait 15 minutes; or give
+    them a one-time token (`isp-api bootstrap-admin --recover` for the admin), which still logs in while the
+    account is locked; or restart `isp-api`, which clears every lock and wait.
+  - **Everyone waits:** nginx does not pass `X-Real-IP` (part 2.10a), so every login seems to come from one
+    address.
+  - **Many `login locked` lines, or `isp_api_login_locks_total` rising:** someone is guessing passwords. The
+    `login failed` lines give the client of each failure.
 - **The journal** (`journalctl -u isp-api`), JSON lines without passwords, tokens or typed usernames:
 
 | Message | Level | Fields |
@@ -110,6 +121,7 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `password changed` | info | `user_id`, `forced` (true after a token or a password that must be changed), `client` |
 | `password change refused` | warn for `wrong_current_password`, info for `rule` (then `rule`: `too_short`, `too_long`, `not_text`, `contains_username`, `too_common`) | `reason`, `user_id`, `client` |
 | `password change: the account database cannot be used` | error | `reason`, as for a login |
+| `login locked` | warn | `user_id` when the username names an account, `minutes` (15), `client` of the failure that locked it |
 | `csrf check failed` | warn | `reason` (`fetch_site`, `origin`, `token`), `user_id` when the request had a session (only for `token`: the other two are refused before the session is read), `client` |
 | `logout: the account database cannot be used`, `session check: the account database cannot be used` | error | `reason`, as for a login (`session check` is any request with a session) |
 | `login: the account database cannot be used` | error | `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5) |

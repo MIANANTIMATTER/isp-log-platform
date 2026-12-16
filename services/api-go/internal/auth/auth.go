@@ -12,7 +12,8 @@
 // the browser sent, if any. A password change ends every session of the account and gives a new one.
 //
 // Every request that may change state must come from this platform's own pages (csrf.go, part 2.4b4a): login,
-// logout and every route through Require.
+// logout and every route through Require. Every password check, a login's or a chosen password change's, goes
+// through the throttle (throttle.go, part 2.4b4b).
 //
 // Journal lines name the account by its id, never by what was typed: a failed login's line has no username,
 // because people type passwords into that field. No line, error or metric holds a password or a token.
@@ -81,6 +82,7 @@ const (
 	oneUsernamePasswd = "the form must have one username and one password"
 	passwordForm      = "the form must have one new_password, and one current_password for an active session"
 	wrongCurrent      = "the current password is not right"
+	tooManyAttempts   = "too many failed attempts: try again later"
 )
 
 // The results of a password change, for /metrics.
@@ -88,11 +90,12 @@ const (
 	changeOK = iota
 	changeWrongPassword
 	changeRejected
+	changeThrottled
 	changeError
 	numChangeResults
 )
 
-var changeResults = [numChangeResults]string{"ok", "wrong_password", "rejected", "error"}
+var changeResults = [numChangeResults]string{"ok", "wrong_password", "rejected", "throttled", "error"}
 
 // rules names each rule of a new password for the journal.
 var rules = map[error]string{
@@ -104,12 +107,13 @@ var rules = map[error]string{
 const (
 	loginOK = iota
 	loginFailedResult
+	loginThrottled
 	loginFull
 	loginError
 	numLoginResults
 )
 
-var loginResults = [numLoginResults]string{"ok", "failed", "full", "error"}
+var loginResults = [numLoginResults]string{"ok", "failed", "throttled", "full", "error"}
 
 // Handler serves the endpoints.
 type Handler struct {
@@ -124,6 +128,8 @@ type Handler struct {
 	logouts atomic.Uint64
 	changes [numChangeResults]atomic.Uint64
 	csrf    [numCSRFReasons]atomic.Uint64
+	// throttle counts failed password checks (decision 5).
+	throttle *throttle
 }
 
 // New returns a Handler. It computes one hash, the dummy one.
@@ -137,7 +143,8 @@ func New(ctx context.Context, db accounts.Querier, store *sessions.Store, hasher
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{db: db, store: store, hasher: hasher, logger: logger, dummy: dummy}, nil
+	return &Handler{db: db, store: store, hasher: hasher, logger: logger, dummy: dummy, throttle: newThrottle(time.Now)},
+		nil
 }
 
 // Routes are the endpoints, for main's route table. h may be nil when only the table is needed.
@@ -184,28 +191,39 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, client := r.Context(), clientAddress(r)
+	// Before the account is read or a hash computed: a username or address with too many recent failures waits.
+	at, wait := h.throttle.admit(username, client, token.Valid(secret))
+	if at == nil {
+		h.tooMany(w, r, wait, &h.logins[loginThrottled])
+		return
+	}
 	acct, err := accounts.FindLogin(ctx, h.db, username)
 	known := err == nil
 	if err != nil && !errors.Is(err, accounts.ErrNoSuchUser) {
+		at.abandoned()
 		h.unavailable(w, r, "login", err)
 		return
 	}
-	// One hash, whatever the account.
-	stored := h.dummy
-	if known && acct.PasswordHash != "" {
-		stored = acct.PasswordHash
-	}
-	match, rehash, err := h.hasher.Verify(ctx, secret, stored)
-	switch {
-	case errors.Is(err, password.ErrTooLong):
-		match = false // longer than any password, so not hashed
-	case errors.Is(err, password.ErrStoredHash):
-		h.logger.Error("an account's stored password hash is not valid", "request_id", server.RequestID(r),
-			"user_id", acct.UserID)
-		match = false
-	case err != nil:
-		h.unavailable(w, r, "login", err)
-		return
+	// One hash, whatever the account; none when the username waits and only a token may be checked.
+	match, rehash := false, false
+	if !at.tokenOnly {
+		stored := h.dummy
+		if known && acct.PasswordHash != "" {
+			stored = acct.PasswordHash
+		}
+		match, rehash, err = h.hasher.Verify(ctx, secret, stored)
+		switch {
+		case errors.Is(err, password.ErrTooLong):
+			match = false // longer than any password, so not hashed
+		case errors.Is(err, password.ErrStoredHash):
+			h.logger.Error("an account's stored password hash is not valid", "request_id", server.RequestID(r),
+				"user_id", acct.UserID)
+			match = false
+		case err != nil:
+			at.abandoned()
+			h.unavailable(w, r, "login", err)
+			return
+		}
 	}
 	passwordOK := known && acct.PasswordHash != "" && match
 	// A secret in a token's form is looked up whatever the account, so the lookup's time tells nothing either.
@@ -213,6 +231,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if !passwordOK && token.Valid(secret) {
 		owner, err := accounts.TokenOwner(ctx, h.db, token.Sum(secret))
 		if err != nil {
+			at.abandoned()
 			h.unavailable(w, r, "login", err)
 			return
 		}
@@ -223,12 +242,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var also func(pgx.Tx) error
 	switch {
 	case !known:
-		h.failed(r, "unknown_account", "", client)
-		h.refuse(w, r)
+		h.loginFailed(w, r, at, "unknown_account", "", client)
 		return
 	case !acct.Active:
-		h.failed(r, "not_active", acct.UserID, client)
-		h.refuse(w, r)
+		h.loginFailed(w, r, at, "not_active", acct.UserID, client)
 		return
 	case passwordOK:
 		with, state = "password", sessions.Active
@@ -246,30 +263,30 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		sum := token.Sum(secret)
 		also = func(tx pgx.Tx) error { return accounts.UseToken(ctx, tx, acct.UserID, sum) }
 	default:
-		h.failed(r, "wrong_password", acct.UserID, client)
-		h.refuse(w, r)
+		h.loginFailed(w, r, at, "wrong_password", acct.UserID, client)
 		return
 	}
 	sess, err := h.store.Start(ctx, acct.UserID, state, client, cookieToken(r), also)
 	switch {
 	case errors.Is(err, accounts.ErrTokenNotValid): // used by another login meanwhile
-		h.failed(r, "wrong_password", acct.UserID, client)
-		h.refuse(w, r)
+		h.loginFailed(w, r, at, "wrong_password", acct.UserID, client)
 		return
 	case errors.Is(err, sessions.ErrNotActive): // disabled meanwhile
-		h.failed(r, "not_active", acct.UserID, client)
-		h.refuse(w, r)
+		h.loginFailed(w, r, at, "not_active", acct.UserID, client)
 		return
 	case errors.Is(err, sessions.ErrFull):
+		at.abandoned()
 		h.logins[loginFull].Add(1)
 		h.logger.Warn("login refused: the platform has as many sessions as it allows", "request_id",
 			server.RequestID(r), "user_id", acct.UserID, "client", addressText(client))
 		server.WriteError(w, r, "sessions_full", sessionsFull)
 		return
 	case err != nil:
+		at.abandoned()
 		h.unavailable(w, r, "login", err)
 		return
 	}
+	at.succeeded()
 	h.logins[loginOK].Add(1)
 	h.logger.Info("login", "request_id", server.RequestID(r), "user_id", acct.UserID, "with", with,
 		"state", string(state), "client", addressText(client))
@@ -290,6 +307,34 @@ func (h *Handler) failed(r *http.Request, why, userID string, client netip.Addr)
 // refuse is every failed login's one answer.
 func (h *Handler) refuse(w http.ResponseWriter, r *http.Request) {
 	server.WriteError(w, r, "login_failed", loginFailed)
+}
+
+// loginFailed counts, logs and answers a failed login (401 login_failed), keeping its failure in the throttle.
+func (h *Handler) loginFailed(w http.ResponseWriter, r *http.Request, at *attempt, why, userID string, client netip.Addr) {
+	h.failed(r, why, userID, client)
+	h.throttleFailure(r, at, userID, client)
+	h.refuse(w, r)
+}
+
+// throttleFailure keeps a failed password check's failure, and when it locked the username says so in the journal.
+func (h *Handler) throttleFailure(r *http.Request, at *attempt, userID string, client netip.Addr) {
+	if !at.failed() {
+		return
+	}
+	attrs := []any{"request_id", server.RequestID(r)}
+	if userID != "" {
+		attrs = append(attrs, "user_id", userID)
+	}
+	h.logger.Warn("login locked", append(attrs, "minutes", int(lockFor/time.Minute), "client", addressText(client))...)
+}
+
+// tooMany answers a password check the throttle refused: 429 too_many_attempts, with the wait in Retry-After, in
+// whole seconds. It has no journal line of its own (the request's line has the status): a refused attempt costs
+// nothing, so its lines could come faster than anyone reads them.
+func (h *Handler) tooMany(w http.ResponseWriter, r *http.Request, wait time.Duration, count *atomic.Uint64) {
+	count.Add(1)
+	w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+	server.WriteError(w, r, "too_many_attempts", tooManyAttempts)
 }
 
 func (h *Handler) unavailable(w http.ResponseWriter, r *http.Request, what string, err error) {
@@ -363,8 +408,15 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 	}
 	ctx, client := r.Context(), clientAddress(r)
 	if s.State == sessions.Active {
+		// The current password is a password check like a login's, so a session cannot guess it faster.
+		at, wait := h.throttle.admit(s.Username, client, false)
+		if at == nil {
+			h.tooMany(w, r, wait, &h.changes[changeThrottled])
+			return
+		}
 		acct, err := accounts.FindLogin(ctx, h.db, s.Username)
 		if err != nil && !errors.Is(err, accounts.ErrNoSuchUser) {
+			at.abandoned()
 			h.unavailable(w, r, "password change", err)
 			return
 		}
@@ -378,6 +430,7 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 		case errors.Is(err, password.ErrTooLong), errors.Is(err, password.ErrStoredHash):
 			match = false
 		case err != nil:
+			at.abandoned()
 			h.unavailable(w, r, "password change", err)
 			return
 		}
@@ -385,9 +438,11 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 			h.changes[changeWrongPassword].Add(1)
 			h.logger.Warn("password change refused", "request_id", server.RequestID(r), "reason", "wrong_current_password",
 				"user_id", s.UserID, "client", addressText(client))
+			h.throttleFailure(r, at, s.UserID, client)
 			server.WriteError(w, r, "wrong_password", wrongCurrent)
 			return
 		}
+		at.succeeded()
 	}
 	if err := password.Check(newPassword, s.Username); err != nil {
 		h.changes[changeRejected].Add(1)
@@ -469,8 +524,8 @@ func (h *Handler) Require(access Access, next func(http.ResponseWriter, *http.Re
 	}
 }
 
-// WriteMetrics writes the logins', logouts', password changes' and CSRF failures' series; every label value comes
-// from a fixed list.
+// WriteMetrics writes the logins', logouts', password changes', CSRF failures' and the throttle's series; every
+// label value comes from a fixed list.
 func (h *Handler) WriteMetrics(w io.Writer) {
 	for i, result := range loginResults {
 		_, _ = io.WriteString(w, `isp_api_logins_total{result="`+result+`"} `+strconv.FormatUint(h.logins[i].Load(), 10)+"\n")
@@ -482,6 +537,11 @@ func (h *Handler) WriteMetrics(w io.Writer) {
 	for i, reason := range csrfReasons {
 		_, _ = io.WriteString(w, `isp_api_csrf_failures_total{reason="`+reason+`"} `+strconv.FormatUint(h.csrf[i].Load(), 10)+"\n")
 	}
+	users, addrs, locks, evicted := h.throttle.counts()
+	_, _ = io.WriteString(w, `isp_api_login_throttle_keys{kind="username"} `+strconv.Itoa(users)+"\n"+
+		`isp_api_login_throttle_keys{kind="address"} `+strconv.Itoa(addrs)+"\n"+
+		"isp_api_login_throttle_evictions_total "+strconv.FormatUint(evicted, 10)+"\n"+
+		"isp_api_login_locks_total "+strconv.FormatUint(locks, 10)+"\n")
 }
 
 // readForm reads a form body: refused with 400 unless it is application/x-www-form-urlencoded (UTF-8) and can be

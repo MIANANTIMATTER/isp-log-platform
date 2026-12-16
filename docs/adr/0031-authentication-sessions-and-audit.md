@@ -178,6 +178,40 @@
       platform's own plain form posts (the Fetch standard; HTMX requests keep their origin), which the check above
       refuses. Before the UI posts a plain form (an export's download, for instance), either `Referrer-Policy:
       same-origin` (proposed: still no `Referer` to other sites) or every change through HTMX. For the owner.
+  - **2.4b4b (16 Dec 2026), decision 5** (`services/api-go/internal/auth/throttle.go`):
+    - **Read as:** the backoff per username and per client address; the lock per username only, because
+      colleagues behind one NAT share an address, and the early unlock by an admin is an account's. The wait after
+      the 5th failure in 15 minutes is 1 s, doubling after each further one: 1, 2, 4, 8 and 16 s for a username,
+      whose 10th failure locks it for 15 minutes; up to 60 s for an address, from its 11th.
+    - **Where:** every password check, a login's and a chosen password change's current password, so a stolen
+      session cannot guess the password faster than a login can. A refused attempt is answered at once, 429
+      `too_many_attempts` with `Retry-After` in whole seconds, before the account is read and without a hash,
+      and is not counted. An unknown username is counted the same way, so the answers tell nothing.
+    - **Counted when let in:** an attempt counts as a failure from the moment it is let in, and is taken back if
+      it succeeds or ends without an answer about the secret (the account database could not be used, or
+      `sessions_full`), so attempts at once cannot pass the limit. A success clears its username, never its
+      address, or one account's login would clear the guesses at another.
+    - **Recovery:** while a username waits or is locked, a secret in a one-time token's form is still checked, as
+      a token only (no hash), so `isp-api bootstrap-admin --recover` opens a locked account. The early unlock by
+      an admin (audited) comes with the admin endpoints and the audit (2.5); until then a restart of `isp-api`
+      clears every lock.
+    - **In memory:** the table keeps an HMAC of each username under a key made at start, never the username,
+      because people type passwords into that field; an IPv6 client counts by its /64, which one host can hold
+      whole. A restart clears it. Every failure costs a hash, so it grows no faster than
+      `api.password_hashes_at_once` hashes; beyond 100,000 keys of a kind a random one is forgotten, and counted.
+      The numbers are this decision's, constants rather than config.
+    - **Seen:** the journal's `login locked` (warn; the account's id when the username names one; the client),
+      `isp_api_logins_total{result="throttled"}`, `isp_api_password_changes_total{result="throttled"}`,
+      `isp_api_login_locks_total`, `isp_api_login_throttle_keys{kind}` and
+      `isp_api_login_throttle_evictions_total`. A refused attempt has no line of its own: it costs nothing, so
+      such lines could come faster than anyone reads them; its request's line has the status.
+    - **The spec's tests for 2.4b** (`services/api-go/internal/auth` unless named): wrong password
+      (`TestIntegrationEveryFailedLoginHasOneAnswer`); throttle (`TestIntegrationTheThrottle`,
+      `TestIntegrationAChosenChangeIsThrottled`, `throttle_test.go`); session fixation
+      (`TestIntegrationALoginNeverKeepsTheBrowsersSession`); expired session (`TestIntegrationSessionsThatAreOver`);
+      CSRF failure (`TestIntegrationCSRF`, `csrf_test.go`); cookie flags (`TestTheCookieHasItsFlags`, and the
+      binary's `TestIntegrationTheBinaryIsReadyWithTheCatalog`); password never logged (checked at the end of every
+      integration test here, and in the binary's).
 
 ## Context
 

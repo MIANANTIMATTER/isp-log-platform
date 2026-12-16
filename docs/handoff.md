@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4b4a (CSRF); next 2.4b4b (throttling and lockout) after the owner's "go"
+# Handoff: Phase 2, part 2.4b4b (throttling and lockout); next 2.4c (roles and tenant enforcement) after the owner's "go"
 
 ## Exact state (16 Dec 2026)
 
@@ -620,7 +620,7 @@
   - **2.4b4 (owner's "proceed", 16 Dec 2026), in two sub-parts,** split at its start, each pushed and stopped for
     the owner's "go": 2.4b4a CSRF; 2.4b4b throttling and lockout (in memory, keyed by an HMAC of the username with
     a key made at start, so no migration), with a check that every test the prompt asks of 2.4b is there.
-  - **2.4b4a (this part):** CSRF (ADR 0031 decision 9). Details in ADR 0031, "Built so far", `openapi.yaml` and
+  - **2.4b4a (`5510969`; CI run 49862153769: every job green, gate and not-gate):** CSRF (ADR 0031 decision 9). Details in ADR 0031, "Built so far", `openapi.yaml` and
     `docs/runbooks/accounts.md`, section 6.
     - **`internal/auth/csrf.go`:** every request that may change state, the login included, needs
       `Sec-Fetch-Site: same-origin` and `Origin` equal to `https://` and its `Host`, each exactly once, checked
@@ -669,6 +669,56 @@
       - `make govulncheck`: no vulnerability;
       - `make test-integration`: 100 of 100 (63 Rust, and `isp-api`'s 37: 1 new, and every other one now sending
         the browser's headers and the session's token);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no config, schema, migration or Rust code changed, so the static binaries are
+        the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. Nothing in the UI calls the API yet; the UI
+        seed uses the owner's container name locally, and CI's UI job runs it.
+  - **2.4b4b (this part):** throttling and lockout (ADR 0031 decision 5); with it 2.4b is complete. Details in ADR
+    0031, "Built so far", `openapi.yaml` and `docs/runbooks/accounts.md`, section 6.
+    - **Read as:** the backoff per username and per client address, the 15-minute lock per username only (an
+      address is shared behind a NAT, and the decision's early unlock is an account's). From the 5th failure in
+      15 minutes each attempt waits 1 s, doubling: up to 16 s for a username before its 10th failure locks it,
+      up to 60 s for an address.
+    - **`internal/auth/throttle.go`:** every password check goes through it, a login's and a chosen change's
+      current password. A refused attempt is 429 `too_many_attempts` with `Retry-After`, before the account is
+      read, without a hash, unknown usernames alike. An attempt counts when let in and is taken back if it
+      succeeds or ends without an answer (database, `sessions_full`); a success clears its username, never its
+      address. While a username waits, a secret in a token's form is still checked, as a token only.
+    - **In memory:** HMACs of usernames under a key made at start; an IPv6 client by its /64; at most 100,000 keys
+      of a kind, a random one forgotten beyond. A restart clears every lock: the interim early unlock until the
+      admin endpoints and the audit (2.5) bring the decision's audited one.
+    - **New:** the error code `too_many_attempts` (429), the result `throttled` in `isp_api_logins_total` and
+      `isp_api_password_changes_total`, `isp_api_login_locks_total`, `isp_api_login_throttle_keys{kind}`,
+      `isp_api_login_throttle_evictions_total`, and the journal warning `login locked`.
+    - **The spec's tests for 2.4b** are all there; ADR 0031 names each one's test.
+    - **Tests:**
+      - **unit, on a clock of their own:** a username waiting 1 to 16 s then locked for 15 minutes from any
+        address; an address waiting up to 60 s and never locked; the window's edge; a success clearing its
+        username only; 50 attempts at once letting 5 in; an abandoned attempt taken back with its lock; a token
+        going on while its username waits, not while its address does; the keys; a full table and the sweep;
+        `Retry-After` rounded up.
+      - **against PostgreSQL:** the waits and the lock through the API, with no hash for a refused attempt and
+        `login locked` naming the account; the bootstrap token logging in while locked, with no hash, clearing
+        the username and not the address; an unknown username answered the same; a session's wrong current
+        passwords making the change and the logins wait; a login refused at the cap or without the database
+        counting nothing.
+      - **Changed for the throttle:** each case of `EveryFailedLoginHasOneAnswer` starts in a new window, and
+        `LoginsAtOnceWithOneToken` allows the logins beyond the first 5 to wait.
+    - **Deliberate breaks: 30, all caught** (one rebuilt so it compiled):
+      - no backoff, from the 6th failure, without doubling or without the 60 s cap; no lock, a lock of one
+        minute, addresses locked too; the window never ending or a tick longer; failures not counted;
+      - a success clearing the address or keeping the username; an abandoned attempt kept, or keeping its lock;
+        a token never going on, or going on while its address waits;
+      - one key for every username; an IPv6 address by itself; a full table never forgetting; no sweep; the lock
+        not reported;
+      - the login or the password change not throttled; a hash while only a token may be checked; a login's or
+        a change's success not reported; a failed login taken back; a login refused at the cap or without the
+        database counted; `Retry-After` rounded down.
+    - **Local tests before the push (16 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 102 of 102 (63 Rust, and `isp-api`'s 39, 2 of them new and four changed);
       - the leak scan: no hits.
       - **Not run, not affected:** no config, schema, migration or Rust code changed, so the static binaries are
         the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,

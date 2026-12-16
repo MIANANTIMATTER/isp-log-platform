@@ -75,6 +75,25 @@ type env struct {
 	secrets []string
 	// tokens holds each cookie's CSRF token, from its session's answer.
 	tokens map[string]string
+	// clock is the throttle's, moved by later.
+	clock *testClock
+}
+
+// later moves the throttle's clock forward.
+func (e *env) later(d time.Duration) { e.clock.add(d) }
+
+// held is how many failures the throttle holds for a username, and for the browser's address.
+func (e *env) held(username string) (user, addr int) {
+	th := e.h.throttle
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if u := th.users[th.userKey(username)]; u != nil {
+		user = u.n
+	}
+	if a := th.addrs[addrKey(netip.MustParseAddr(browser))]; a != nil {
+		addr = a.n
+	}
+	return user, addr
 }
 
 func (e *env) secret(s ...string) {
@@ -104,6 +123,8 @@ func serve(t *testing.T, limits sessions.Limits) *env {
 	if e.h, err = New(context.Background(), c.Pool(), store, e.hasher, logger); err != nil {
 		t.Fatal(err)
 	}
+	e.clock = &testClock{t: time.Now()}
+	e.h.throttle = newThrottle(e.clock.now)
 	full := e.h.Require(Full, func(w http.ResponseWriter, _ *http.Request, s sessions.Session) {
 		server.WriteJSON(w, 200, view(s))
 	})
@@ -406,6 +427,7 @@ func TestIntegrationEveryFailedLoginHasOneAnswer(t *testing.T) {
 	}
 	var first string
 	for i, c := range cases {
+		e.later(throttleWindow) // each case in a new window of the throttle, which has its own test
 		before := e.hashes()
 		a := e.login(t, c.username, c.secret, "")
 		if a.status != 401 || a.code() != "login_failed" || a.header.Get("Set-Cookie") != "" {
@@ -516,18 +538,23 @@ func TestIntegrationLoginsAtOnceWithOneToken(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	ok := 0
+	// The throttle lets at least 5 at once in (part 2.4b4b); the others wait, or fail when the token is used up.
+	ok, waited := 0, 0
 	for _, s := range statuses {
-		if s == 200 {
+		switch s {
+		case 200:
 			ok++
-		} else if s != 401 {
+		case 401:
+		case 429:
+			waited++
+		default:
 			t.Errorf("status %d", s)
 		}
 	}
 	var n int
 	e.db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &n)
-	if ok != 1 || n != 1 {
-		t.Errorf("%d logins succeeded, %d sessions: %v", ok, n, statuses)
+	if ok != 1 || n != 1 || waited > len(statuses)-backoffAfter {
+		t.Errorf("%d logins succeeded, %d waited, %d sessions: %v", ok, waited, n, statuses)
 	}
 }
 
@@ -620,6 +647,9 @@ func TestIntegrationTheSessionLimits(t *testing.T) {
 	if full.status != 503 || full.code() != "sessions_full" || full.header.Get("Set-Cookie") != "" {
 		t.Errorf("past the cap: %d %s", full.status, full.body)
 	}
+	if user, addr := e.held("fictional.user.2"); user != 0 || addr != 0 {
+		t.Errorf("a login refused at the cap counts as a failure: %d, %d", user, addr)
+	}
 	lines := e.lines(t, "login refused: the platform has as many sessions as it allows")
 	if len(lines) != 1 || lines[0]["level"] != "WARN" || lines[0]["user_id"] == one {
 		t.Errorf("journal %v", lines)
@@ -671,6 +701,9 @@ func TestIntegrationWithoutTheAccountTables(t *testing.T) {
 	a := e.login(t, "fictional.user.1", goodPassword, "")
 	if a.status != 503 || a.code() != "unavailable" {
 		t.Errorf("%d %s", a.status, a.body)
+	}
+	if user, addr := e.held("fictional.user.1"); user != 0 || addr != 0 {
+		t.Errorf("a login the database could not answer counts as a failure: %d, %d", user, addr)
 	}
 	lines := e.lines(t, "login: the account database cannot be used")
 	if len(lines) != 1 || lines[0]["reason"] != "missing_privileges" || len(lines[0]) != 4 {
@@ -975,6 +1008,146 @@ func TestIntegrationCSRF(t *testing.T) {
 		`isp_api_logins_total{result="ok"} 2`, `isp_api_logins_total{result="failed"} 0`,
 		`isp_api_password_changes_total{result="ok"} 1`, `isp_api_password_changes_total{result="wrong_password"} 0`,
 		`isp_api_logouts_total 1`} {
+		if !strings.Contains(m, want+"\n") {
+			t.Errorf("/metrics has no %s", want)
+		}
+	}
+}
+
+// loginFrom logs in as login does, from another client address.
+func (e *env) loginFrom(t *testing.T, client, username, secret string) answer {
+	t.Helper()
+	header := e.ownPage()
+	header.Set("X-Real-IP", client)
+	return e.send(t, "POST", LoginPath, "", url.Values{"username": {username}, "password": {secret}}, header)
+}
+
+// count is a number from /metrics or e.hashes, as an int.
+func count(t *testing.T, s string) int {
+	t.Helper()
+	var n int
+	if _, err := fmt.Sscan(s, &n); err != nil {
+		t.Fatalf("not a number: %q", s)
+	}
+	return n
+}
+
+// TestIntegrationTheThrottle (decision 5): after 5 failures a username waits 1, 2, 4, 8 and 16 s, and its 10th
+// failure locks it for 15 minutes, from any address, each refusal answered at once with 429 too_many_attempts and
+// Retry-After, without a hash; a one-time token still logs in while its username is locked, and clears it, not the
+// address; an unknown username is counted the same way.
+func TestIntegrationTheThrottle(t *testing.T) {
+	e := serve(t, sessions.Default)
+	tok, err := accounts.Bootstrap(context.Background(), e.pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.secret(tok.Text)
+	failed := func(name string, a answer) {
+		t.Helper()
+		if a.status != 401 || a.code() != "login_failed" {
+			t.Errorf("%s: %d %s", name, a.status, a.body)
+		}
+	}
+	waited := func(name string, a answer, retry string) {
+		t.Helper()
+		if a.status != 429 || a.code() != "too_many_attempts" || a.header.Get("Retry-After") != retry ||
+			len(a.header.Values("Set-Cookie")) != 0 {
+			t.Errorf("%s: %d Retry-After %q %s", name, a.status, a.header.Get("Retry-After"), a.body)
+		}
+	}
+	for i := range 5 {
+		failed(fmt.Sprintf("failure %d", i+1), e.login(t, "fictional.admin", otherPassword, ""))
+	}
+	hashes := count(t, e.hashes())
+	waited("after 5 failures", e.login(t, "fictional.admin", otherPassword, ""), "1")
+	for i, seconds := range []time.Duration{1, 2, 4, 8, 16} {
+		e.later(seconds*time.Second - time.Millisecond)
+		waited(fmt.Sprintf("a moment before the wait after failure %d ends", 5+i),
+			e.login(t, "fictional.admin", otherPassword, ""), "1")
+		e.later(time.Millisecond)
+		failed(fmt.Sprintf("failure %d", 6+i), e.login(t, "fictional.admin", otherPassword, ""))
+	}
+	waited("locked", e.login(t, "fictional.admin", otherPassword, ""), "900")
+	waited("locked, from another address", e.loginFrom(t, "198.51.100.8", "fictional.admin", otherPassword), "900")
+	if n := count(t, e.hashes()); n != hashes+5 {
+		t.Errorf("%d hashes after the 5th failure, want 5", n-hashes)
+	}
+	lines := e.lines(t, "login locked")
+	if len(lines) != 1 || lines[0]["user_id"] != tok.UserID || lines[0]["client"] != browser ||
+		lines[0]["minutes"] != float64(15) || lines[0]["level"] != "WARN" {
+		t.Errorf("journal %v", lines)
+	}
+
+	// The token logs in while its username is locked, with no hash; that clears the username, not the address,
+	// which still waits 32 s after its 10th failure.
+	hashes = count(t, e.hashes())
+	in := e.loginFrom(t, "198.51.100.8", "fictional.admin", tok.Text)
+	if v := in.session(t); v.State != "password_change" || count(t, e.hashes()) != hashes {
+		t.Errorf("the token's login: %v, %s hashes", v, e.hashes())
+	}
+	failed("after the token's login", e.loginFrom(t, "198.51.100.8", "fictional.admin", otherPassword))
+	waited("the first address", e.login(t, "fictional.nobody", otherPassword, ""), "32")
+
+	// An unknown username: the same answers.
+	e.later(lockFor)
+	for i := range 5 {
+		failed(fmt.Sprintf("an unknown username, failure %d", i+1),
+			e.loginFrom(t, fmt.Sprintf("198.51.100.%d", 10+i), "fictional.nobody", otherPassword))
+	}
+	waited("an unknown username", e.loginFrom(t, "198.51.100.20", "fictional.nobody", otherPassword), "1")
+
+	if n := len(e.lines(t, "login failed")); n != 16 {
+		t.Errorf("%d login failed lines, want 16", n)
+	}
+	m := e.metrics()
+	for _, want := range []string{`isp_api_logins_total{result="ok"} 1`, `isp_api_logins_total{result="failed"} 16`,
+		`isp_api_logins_total{result="throttled"} 10`, "isp_api_login_locks_total 1",
+		"isp_api_login_throttle_evictions_total 0"} {
+		if !strings.Contains(m, want+"\n") {
+			t.Errorf("/metrics has no %s", want)
+		}
+	}
+	for _, s := range []string{"fictional.nobody", "fictional.admin"} {
+		if strings.Contains(e.logs.String(), s) {
+			t.Errorf("the journal holds %q", s)
+		}
+	}
+}
+
+// TestIntegrationAChosenChangeIsThrottled: a session's wrong current passwords count for its username, so a stolen
+// session cannot guess the password faster than a login; the username's logins wait with it.
+func TestIntegrationAChosenChangeIsThrottled(t *testing.T) {
+	e := serve(t, sessions.Default)
+	id := e.account(t, "fictional.user.1", goodPassword, false, true)
+	cookie := e.login(t, "fictional.user.1", goodPassword, "").cookie(t)
+	var hash, after string
+	e.db.Scan("SELECT password_hash FROM isp_auth.credentials WHERE user_id = $1", []any{id}, &hash)
+	wrong := url.Values{"current_password": {otherPassword}, "new_password": {newPassword}}
+	for i := range 5 {
+		if a := e.change(t, cookie, wrong); a.status != 403 || a.code() != "wrong_password" {
+			t.Errorf("wrong current password %d: %d %s", i+1, a.status, a.body)
+		}
+	}
+	right := url.Values{"current_password": {goodPassword}, "new_password": {newPassword}}
+	for name, a := range map[string]answer{"the change": e.change(t, cookie, right),
+		"a login": e.login(t, "fictional.user.1", goodPassword, "")} {
+		if a.status != 429 || a.code() != "too_many_attempts" || a.header.Get("Retry-After") != "1" {
+			t.Errorf("%s after 5 wrong current passwords: %d %s", name, a.status, a.body)
+		}
+	}
+	e.db.Scan("SELECT password_hash FROM isp_auth.credentials WHERE user_id = $1", []any{id}, &after)
+	if after != hash {
+		t.Error("a refused change changed the password")
+	}
+	e.later(time.Second)
+	if a := e.change(t, cookie, right); a.status != 200 {
+		t.Errorf("the change after the wait: %d %s", a.status, a.body)
+	}
+	m := e.metrics()
+	for _, want := range []string{`isp_api_password_changes_total{result="wrong_password"} 5`,
+		`isp_api_password_changes_total{result="throttled"} 1`, `isp_api_password_changes_total{result="ok"} 1`,
+		`isp_api_logins_total{result="throttled"} 1`} {
 		if !strings.Contains(m, want+"\n") {
 			t.Errorf("/metrics has no %s", want)
 		}

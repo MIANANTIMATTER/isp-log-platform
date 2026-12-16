@@ -1,5 +1,5 @@
 # isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1, the password change from
-# 2.4b3b2, CSRF from 2.4b4a). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
+# 2.4b3b2, CSRF from 2.4b4a, the throttle from 2.4b4b). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
 # added to the server without being described here, or described here without being served, and when an error
 # code is missing from components.schemas.Error.
 openapi: 3.1.0
@@ -54,7 +54,11 @@ paths:
         A one-time token is used up by the login, also when two logins send it at once. A login beyond
         `api.sessions_per_user` ends the account's oldest session; one beyond `api.sessions_max` is refused with
         503 `sessions_full`. A login not from the platform's own pages is 403 `csrf_failed`, before the account
-        is read. Throttling and lockout come in part 2.4b4b.
+        is read. The throttle (part 2.4b4b, ADR 0031 decision 5) counts failures per username and per client
+        address over 15 minutes: after the 5th, each attempt waits 1 s, doubling up to 60 s, and a username's 10th
+        locks it for 15 minutes. A refused attempt is 429 `too_many_attempts` with `Retry-After`, answered before
+        the account is read, unknown usernames alike; while its username is locked, a one-time token still logs
+        in.
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -79,6 +83,7 @@ paths:
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "413": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/TooManyAttempts"}
         "503": {$ref: "#/components/responses/Error"}
   /api/v1/auth/logout:
     post:
@@ -111,7 +116,8 @@ paths:
         is 403 `wrong_password` and changes nothing. Afterwards every session of the account has ended, as has
         every one-time token not yet used, and the answer and the cookie are a new, active session. A session that
         ended meanwhile, for instance by a change from another browser, is answered 401 `session_expired` and
-        changes nothing. The new session has a new CSRF token, in the answer.
+        changes nothing. The new session has a new CSRF token, in the answer. A wrong current password counts as a
+        failed login for the account's username (429 `too_many_attempts` as at a login).
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -138,6 +144,7 @@ paths:
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "413": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/TooManyAttempts"}
         "503": {$ref: "#/components/responses/Error"}
   /api/v1/auth/session:
     get:
@@ -287,12 +294,21 @@ components:
                 (api.sessions_max), unavailable 503 (the account database cannot be used); wrong_password 403 (the
                 current password at a change), password_rejected 400 (a new password the rules refuse);
                 csrf_failed 403 (a request that may change state did not come from the platform's own pages, or
-                did not send its session's CSRF token).
+                did not send its session's CSRF token); too_many_attempts 429 (too many failed passwords for the
+                username or from the address; Retry-After).
               enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal, login_failed,
                 unauthenticated, session_expired, password_change_required, sessions_full, unavailable,
-                wrong_password, password_rejected, csrf_failed]
+                wrong_password, password_rejected, csrf_failed, too_many_attempts]
             message: {type: string}
   responses:
+    TooManyAttempts:
+      description: Too many failed passwords for the username or from the address; nothing was checked.
+      headers:
+        X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
+        Retry-After:
+          description: Whole seconds until an attempt may be made (up to 60 while waiting, up to 900 while locked).
+          schema: {type: integer, minimum: 1, maximum: 900}
+      content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}
     Error:
       description: An error, in the one format.
       headers: {X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}}

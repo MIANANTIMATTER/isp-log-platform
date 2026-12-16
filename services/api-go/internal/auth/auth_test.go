@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -54,7 +55,8 @@ func offlineLogged(t *testing.T) (*Handler, *bytes.Buffer) {
 		t.Fatal(err)
 	}
 	journal := &bytes.Buffer{}
-	return &Handler{db: unusedDB{t}, store: store, logger: slog.New(slog.NewJSONHandler(journal, nil))}, journal
+	return &Handler{db: unusedDB{t}, store: store, logger: slog.New(slog.NewJSONHandler(journal, nil)),
+		throttle: newThrottle(time.Now)}, journal
 }
 
 // fromHere marks a request as a browser marks one from this platform's own pages.
@@ -249,10 +251,10 @@ func TestTheRoutes(t *testing.T) {
 	}
 }
 
-// TestTheSeriesAreAFixedList: the logins', logouts', password changes' and CSRF failures' series, whatever happened;
-// and a journal name for every rule of a new password.
+// TestTheSeriesAreAFixedList: the logins', logouts', password changes', CSRF failures' and the throttle's series,
+// whatever happened; and a journal name for every rule of a new password.
 func TestTheSeriesAreAFixedList(t *testing.T) {
-	h := &Handler{}
+	h := &Handler{throttle: newThrottle(time.Now)}
 	h.logins[loginOK].Add(2)
 	h.logins[loginFailedResult].Add(3)
 	h.logouts.Add(1)
@@ -262,16 +264,22 @@ func TestTheSeriesAreAFixedList(t *testing.T) {
 	h.WriteMetrics(&b)
 	want := `isp_api_logins_total{result="ok"} 2
 isp_api_logins_total{result="failed"} 3
+isp_api_logins_total{result="throttled"} 0
 isp_api_logins_total{result="full"} 0
 isp_api_logins_total{result="error"} 0
 isp_api_logouts_total 1
 isp_api_password_changes_total{result="ok"} 0
 isp_api_password_changes_total{result="wrong_password"} 0
 isp_api_password_changes_total{result="rejected"} 4
+isp_api_password_changes_total{result="throttled"} 0
 isp_api_password_changes_total{result="error"} 0
 isp_api_csrf_failures_total{reason="fetch_site"} 0
 isp_api_csrf_failures_total{reason="origin"} 0
 isp_api_csrf_failures_total{reason="token"} 5
+isp_api_login_throttle_keys{kind="username"} 0
+isp_api_login_throttle_keys{kind="address"} 0
+isp_api_login_throttle_evictions_total 0
+isp_api_login_locks_total 0
 `
 	if b.String() != want {
 		t.Errorf("metrics:\n%s", b.String())
