@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/password"
+	"isp-log-platform/services/api-go/internal/sessions"
 	"isp-log-platform/services/api-go/internal/testpg"
 )
 
@@ -50,25 +52,6 @@ func counts(t *testing.T, db *testpg.DB) string {
 		(SELECT count(*) FROM isp_auth.one_time_tokens WHERE ended_at IS NULL)`, nil,
 		&users, &roles, &credentials, &tokens, &live)
 	return fmt.Sprintf("users %d, roles %d, credentials %d, tokens %d, live %d", users, roles, credentials, tokens, live)
-}
-
-// kept says whether text is in any row of any table of the database.
-func kept(t *testing.T, db *testpg.DB, text string) bool {
-	t.Helper()
-	err := db.Try(fmt.Sprintf(`DO $$
-		DECLARE t record; n bigint;
-		BEGIN
-			FOR t IN SELECT table_schema, table_name FROM information_schema.tables
-			         WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') LOOP
-				EXECUTE format('SELECT count(*) FROM %%I.%%I AS x WHERE strpos(row_to_json(x)::text, %%L) > 0',
-					t.table_schema, t.table_name, '%s') INTO n;
-				IF n > 0 THEN RAISE EXCEPTION 'found in %%.%%', t.table_schema, t.table_name; END IF;
-			END LOOP;
-		END $$`, text))
-	if err != nil && !strings.Contains(err.Error(), "found in ") {
-		t.Fatalf("the search failed: %v", err)
-	}
-	return err != nil
 }
 
 // tokens are an account's tokens, oldest first: purpose and whether each has ended.
@@ -116,10 +99,10 @@ func TestIntegrationBootstrapMakesTheFirstAdmin(t *testing.T) {
 	if got := counts(t, db); got != "users 1, roles 1, credentials 1, tokens 1, live 1" {
 		t.Errorf("rows: %s", got)
 	}
-	if !kept(t, db, "fictional.admin") {
+	if !db.Holds("fictional.admin") {
 		t.Fatal("the search finds nothing, so it proves nothing")
 	}
-	if kept(t, db, tok.Text) {
+	if db.Holds(tok.Text) {
 		t.Error("the token itself is in the database")
 	}
 }
@@ -211,14 +194,27 @@ func TestIntegrationFourBootstrapsAtOnceMakeOneAdmin(t *testing.T) {
 	}
 }
 
-// TestIntegrationRecoverGivesALostAdminAWayBack: active again, the password cleared, every earlier token ended,
-// and one new token; a second recovery ends the first one's token.
+// TestIntegrationRecoverGivesALostAdminAWayBack: active again, the password cleared, every earlier token and
+// session ended, and one new token; a second recovery ends the first one's token.
 func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 	db, pool := open(t)
 	ctx := context.Background()
 	first, err := Bootstrap(ctx, pool, "fictional.admin")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The admin had two sessions open.
+	store, err := sessions.New(pool, sessions.Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open []sessions.Session
+	for range 2 {
+		sess, err := store.Start(ctx, first.UserID, sessions.Active, netip.MustParseAddr("192.0.2.10"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, sess)
 	}
 	// The admin set a password a day ago, then lost it, and the account was disabled.
 	db.Exec(`UPDATE isp_auth.credentials SET password_hash = '`+storedHash+`', must_change_password = false,
@@ -243,6 +239,17 @@ func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 	if got := tokens(t, db, first.UserID); got != "bootstrap ended, recover live" {
 		t.Errorf("tokens after one recovery: %s", got)
 	}
+	var recovered int
+	db.Scan(`SELECT count(*) FROM isp_auth.sessions WHERE user_id = $1 AND end_reason = 'recovered'`,
+		[]any{first.UserID}, &recovered)
+	if recovered != 2 {
+		t.Errorf("%d sessions ended by the recovery", recovered)
+	}
+	for _, sess := range open {
+		if _, err := store.Check(ctx, sess.Token); !errors.Is(err, sessions.ErrEnded) {
+			t.Errorf("a session from before the recovery: %v", err)
+		}
+	}
 	third, err := Recover(ctx, pool, "fictional.admin")
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +264,7 @@ func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 		t.Error("the live token is not the last one printed")
 	}
 	for _, tok := range []Token{first, second, third} {
-		if kept(t, db, tok.Text) {
+		if db.Holds(tok.Text) {
 			t.Error("a token itself is in the database")
 		}
 	}

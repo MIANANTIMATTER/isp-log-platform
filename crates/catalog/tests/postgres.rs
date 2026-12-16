@@ -236,7 +236,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 18));
+    assert_eq!((again.applied, again.version), (0, 19));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -308,7 +308,7 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (18, 18));
+    assert_eq!((report.applied, report.version), (19, 19));
     let (first, second) = calls.expect("migrated");
     assert_eq!(first.expect("the first admin").len(), 36, "a user id");
     let error = second.expect_err("a second admin");
@@ -859,8 +859,8 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 #[test]
 #[ignore = "needs PostgreSQL: make test-integration"]
 fn the_api_roles_hold_exactly_their_privileges() {
-    // Parts 2.4a2a and 2.4b2 (ADR 0031, decision 11): migrations 17 and 18. Any later grant to these roles must
-    // change this test.
+    // Parts 2.4a2a, 2.4b2 and 2.4b3a (ADR 0031, decision 11): migrations 17 to 19. Any later grant to these roles
+    // must change this test.
     let db = TestDb::new("apigrants");
     assert_eq!(
         privileges(&db, "api_reader"),
@@ -904,6 +904,14 @@ fn the_api_roles_hold_exactly_their_privileges() {
             "isp_auth.one_time_tokens:SELECT",
             "isp_auth.one_time_tokens.ended_at:UPDATE",
             "isp_auth.bootstrap_admin():EXECUTE",
+            // Migration 19: sessions, deleted when old; only their use, idle expiry and end change.
+            "isp_auth.sessions:DELETE",
+            "isp_auth.sessions:INSERT",
+            "isp_auth.sessions:SELECT",
+            "isp_auth.sessions.end_reason:UPDATE",
+            "isp_auth.sessions.ended_at:UPDATE",
+            "isp_auth.sessions.idle_expires_at:UPDATE",
+            "isp_auth.sessions.last_seen_at:UPDATE",
         ])
     );
 }
@@ -958,6 +966,7 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         ("isp_catalog.user_roles", false),
         ("isp_auth.credentials", false),
         ("isp_auth.one_time_tokens", false),
+        ("isp_auth.sessions", false),
         ("isp_monitor.alert_events", true),
         ("isp_monitor.open_alerts", true),
         ("isp_monitor.series", false),
@@ -991,8 +1000,8 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
              SELECT user_id, 'platform_admin' FROM isp_catalog.users",
         "DELETE FROM isp_catalog.user_roles",
         "INSERT INTO isp_catalog.roles (role_name, description) VALUES ('owner', 'x')",
-        // Credentials and tokens beyond the columns the accounts change; none is deleted, and the function is
-        // only called.
+        // Credentials, tokens and sessions beyond the columns the accounts change; no credential or token is
+        // deleted, and the function is only called.
         "UPDATE isp_auth.credentials SET totp_secret = NULL",
         "UPDATE isp_auth.credentials SET user_id = gen_random_uuid()",
         "DELETE FROM isp_auth.credentials",
@@ -1001,6 +1010,10 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "UPDATE isp_auth.one_time_tokens SET token_sha256 = sha256('x')",
         "DELETE FROM isp_auth.one_time_tokens",
         "ALTER FUNCTION isp_auth.bootstrap_admin(text, bytea) SECURITY INVOKER",
+        "UPDATE isp_auth.sessions SET state = 'active'",
+        "UPDATE isp_auth.sessions SET absolute_expires_at = now()",
+        "UPDATE isp_auth.sessions SET user_id = gen_random_uuid()",
+        "TRUNCATE isp_auth.sessions",
         // Segment rows, quarantine contents, checkpoints, the old audit table and the migrations.
         "SELECT * FROM isp_catalog.segments",
         "SELECT * FROM isp_catalog.segment_ip_ranges",
@@ -1043,6 +1056,7 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "INSERT INTO isp_catalog.users (username) VALUES ('ex-reader')",
         "SELECT * FROM isp_auth.credentials",
         "SELECT * FROM isp_auth.one_time_tokens",
+        "SELECT * FROM isp_auth.sessions",
         "SELECT isp_auth.bootstrap_admin('ex-reader', sha256('x'))",
     ] {
         denied(&mut reader, sql);
@@ -1546,7 +1560,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=18 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=19 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

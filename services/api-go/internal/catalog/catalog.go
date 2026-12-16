@@ -40,11 +40,15 @@ const (
 )
 
 // checkSQL needs both of isp_api's group roles: api_reader for the searchable view and the monitor's alerts, and
-// api_identity for users. LIMIT 0 reads no row, but every table's privileges are checked before it runs.
+// api_identity for users and the logins' tables of isp_auth (migrations 18 and 19). LIMIT 0 reads no row, but every
+// table's privileges are checked before it runs.
 const checkSQL = `SELECT
 	(SELECT count(*) FROM (SELECT 1 FROM isp_catalog.searchable_segments LIMIT 0) AS reader)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_monitor.open_alerts LIMIT 0) AS monitor)
-	+ (SELECT count(*) FROM (SELECT 1 FROM isp_catalog.users LIMIT 0) AS identity)`
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_catalog.users LIMIT 0) AS identity)
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.credentials LIMIT 0) AS credentials)
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.one_time_tokens LIMIT 0) AS tokens)
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.sessions LIMIT 0) AS sessions)`
 
 // Reason is what the last check found.
 type Reason int32
@@ -69,7 +73,7 @@ var reasons = [numReasons]struct{ label, text string }{
 	Unreachable:       {"unreachable", "PostgreSQL does not answer"},
 	LoginRefused:      {"login_refused", "the login was refused"},
 	MissingPrivileges: {"missing_privileges", "the login lacks a privilege of api_reader or api_identity"},
-	SchemaNotReady:    {"schema_not_ready", "the database, schema or tables are missing (migration 17 is needed)"},
+	SchemaNotReady:    {"schema_not_ready", "the database, schema or tables are missing (migration 19 is needed)"},
 	TimedOut:          {"timeout", "no answer within the check's 2 s"},
 	PasswordFile:      {"password_file", "the password file cannot be read"},
 	Failed:            {"failed", "the check failed"},

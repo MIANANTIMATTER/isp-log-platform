@@ -44,7 +44,7 @@ var failures = map[catalog.Reason]string{
 	catalog.Unreachable:       "PostgreSQL does not answer",
 	catalog.LoginRefused:      "the login was refused",
 	catalog.MissingPrivileges: "the login lacks a privilege of api_identity",
-	catalog.SchemaNotReady:    "the database, schema or function is missing (migration 18 is needed)",
+	catalog.SchemaNotReady:    "the database, schema or function is missing (migration 19 is needed)",
 	catalog.TimedOut:          "no answer in time",
 	catalog.PasswordFile:      "the password file cannot be read",
 }

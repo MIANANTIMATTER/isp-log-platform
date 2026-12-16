@@ -71,6 +71,11 @@ func TestIntegrationEachFailureHasItsReason(t *testing.T) {
 	// The alert pages read isp_monitor: a database where api_reader cannot is not ready either.
 	noMonitor := testpg.New(t, true)
 	noMonitor.Exec("REVOKE USAGE ON SCHEMA isp_monitor FROM api_reader")
+	// The logins need isp_auth: without migration 19's table, or without the schema's grant, it is not ready.
+	noSessions := testpg.New(t, true)
+	noSessions.Exec("DROP TABLE isp_auth.sessions")
+	noAuth := testpg.New(t, true)
+	noAuth.Exec("REVOKE USAGE ON SCHEMA isp_auth FROM api_identity")
 	readerOnly := db.Login("it_go_api_reader_only", "api_reader")
 	identityOnly := db.Login("it_go_api_identity_only", "api_identity")
 	both := db.Login("it_go_api_both_wrong", "api_reader", "api_identity")
@@ -82,6 +87,8 @@ func TestIntegrationEachFailureHasItsReason(t *testing.T) {
 		{"api_reader only", "it_go_api_reader_only", readerOnly, db.Name, MissingPrivileges},
 		{"api_identity only", "it_go_api_identity_only", identityOnly, db.Name, MissingPrivileges},
 		{"api_reader without isp_monitor", "it_go_api_both_wrong", both, noMonitor.Name, MissingPrivileges},
+		{"api_identity without isp_auth", "it_go_api_both_wrong", both, noAuth.Name, MissingPrivileges},
+		{"a catalog without migration 19", "it_go_api_both_wrong", both, noSessions.Name, SchemaNotReady},
 		{"a wrong password", "it_go_api_both_wrong", wrong, db.Name, LoginRefused},
 		{"no such login", "it_go_api_nobody", wrong, db.Name, LoginRefused},
 		{"a database without the migrations", "it_go_api_both_wrong", both, empty.Name, SchemaNotReady},

@@ -378,8 +378,8 @@ loopback, because TLS is not built yet.
 - **When `ApiDown` fires:** `curl -s http://127.0.0.1:9650/ready` gives the reason, or nothing if the process is
   not running; `journalctl -u isp-api` has its log. Ingestion and search go on meanwhile.
 - **The catalog check (part 2.4a2b):** every 2 s, at most 2 s each, `isp-api` logs in as `api.user` with
-  `api.password_file` and reads no row from the searchable view, the open alerts and `users`, which needs both of
-  its roles (migration 17). The password file is read again for every new connection, so after fixing a cause
+  `api.password_file` and reads no row from the searchable view, the open alerts, `users` and the logins' tables
+  of `isp_auth` (credentials, one-time tokens and sessions), which needs both of its roles (migrations 17 to 19). The password file is read again for every new connection, so after fixing a cause
   the next check recovers without a restart. A log line `catalog unavailable` with `reason` and `sqlstate` (and
   `detail` for the password file) is written when the state changes, and `catalog available` when it recovers.
 
@@ -387,8 +387,8 @@ loopback, because TLS is not built yet.
 |---|---|---|
 | `unreachable` | PostgreSQL does not answer | `systemctl status postgresql`; `catalog.host` and `catalog.port`; also PostgreSQL out of connections, starting or stopping |
 | `login_refused` | the login was refused | The password in `api.password_file` against the login's, whether the login exists, `pg_hba.conf`; PostgreSQL's own log says which |
-| `missing_privileges` | the login lacks a privilege of api_reader or api_identity | `\du` on the login: it needs both roles. If it has them, a grant of migration 17 was changed (`docs/schema/catalog-v1.md`, "What `isp-api` can see") |
-| `schema_not_ready` | the database, schema or tables are missing (migration 17 is needed) | `catalog.database`, and `isp-catalog migrate` run as the migration role |
+| `missing_privileges` | the login lacks a privilege of api_reader or api_identity | `\du` on the login: it needs both roles. If it has them, a grant of migrations 17 to 19 was changed (`docs/schema/catalog-v1.md`, "What `isp-api` can see") |
+| `schema_not_ready` | the database, schema or tables are missing (migration 19 is needed) | `catalog.database`, and `isp-catalog migrate` run as the migration role |
 | `timeout` | no answer within the check's 2 s | Load and locks on PostgreSQL (`pg_stat_activity`) |
 | `password_file` | the password file cannot be read | The log line's `detail` names the rule: a regular file, no access for other users, 1 to 1024 bytes |
 | `failed` | the check failed | The log line's `sqlstate` |

@@ -67,7 +67,7 @@ paths:
                   - "catalog unavailable: PostgreSQL does not answer\n"
                   - "catalog unavailable: the login was refused\n"
                   - "catalog unavailable: the login lacks a privilege of api_reader or api_identity\n"
-                  - "catalog unavailable: the database, schema or tables are missing (migration 17 is needed)\n"
+                  - "catalog unavailable: the database, schema or tables are missing (migration 19 is needed)\n"
                   - "catalog unavailable: no answer within the check's 2 s\n"
                   - "catalog unavailable: the password file cannot be read\n"
                   - "catalog unavailable: the check failed\n"

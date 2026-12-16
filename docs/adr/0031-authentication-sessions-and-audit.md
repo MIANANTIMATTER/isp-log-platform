@@ -63,13 +63,46 @@
       - **When it refuses:** while any active `platform_admin` exists.
       - **Two runs at once** take turns on an advisory lock, so only one admin is made.
     - **`--recover`** is for an existing `platform_admin`: the account is made active, its password cleared, its
-      earlier tokens ended, and a new token made. From 2.4b3 it also ends the account's sessions.
+      earlier tokens ended, and a new token made. From 2.4b3a it also ends the account's sessions.
     - **The token** is 32 random bytes (43 characters), printed once on stdout and never logged.
     - **The system log:** every run writes one line to it (facility auth): a notice for a bootstrap, a warning for a
       recovery, an error for a failure.
       - A refusal's line does not name the account.
       - Without the system log, nothing is changed.
     - **Runbook:** `docs/runbooks/accounts.md`.
+  - **2.4b3 (owner's "proceed", 16 Dec 2026)** is built in two parts, each pushed and stopped for the owner's "go":
+    2.4b3a migration 19 and the session store, with no HTTP; 2.4b3b the login, logout and password endpoints, the
+    cookie, the config for the limits, and the store's wiring into `isp-api`.
+  - **2.4b3a (16 Dec 2026), decision 7's sessions** (migration 19, `isp_auth.sessions`;
+    `services/api-go/internal/sessions` and `internal/token`):
+    - **A session row** keeps only its token's SHA-256 (the token, 32 random bytes as 43 characters, is only in the
+      cookie), the account, its state, a 32-byte CSRF secret for 2.4b4, the client address, its start, last use,
+      idle and absolute expiry, and its end with the reason.
+      - **States:** `active`, and `password_change`, which will allow only the password change and logout (after
+        a one-time token, or a password that must be changed). `pending_second_factor` is kept for MFA.
+      - **The table checks** that the idle expiry never passes the absolute one, which is at most 24 hours after the
+        start, and that an end always has a reason.
+    - **`api_identity` here:** reads, adds and deletes rows, and changes only the last use, the idle expiry and the
+      end. A new state is a new session with a new id (`Replace`), so a session's account, state and absolute
+      expiry never change.
+    - **Limits** (defaults; config in 2.4b3b): 30 minutes idle, 8 hours absolute, 3 sessions per user, 30 in all.
+      - **A user's fourth login** ends that user's oldest live session (`limit`).
+      - **The platform's cap** refuses a new login, and never ends another user's session.
+      - **Logins at once** take turns on advisory lock 7464321005, so neither limit is passed.
+    - **Checking a session:**
+      - a malformed token never reaches the database;
+      - an ended or expired session is refused, and so is one whose account is no longer active, which is then
+        ended (`disabled`);
+      - use is written at most every 30 s, and moves the idle expiry forward, never past the absolute one.
+    - **End reasons:** `logout`; `replaced` (given up for a new id); `limit`; `password_changed` (every session of
+      the account, in the password change's transaction); `recovered` (`bootstrap-admin --recover` now ends every
+      session of the account in its own transaction); `disabled`.
+    - **Cleanup** deletes rows that ended or expired more than a given time ago; the period and the loop come with
+      the wiring in 2.4b3b.
+    - **Metrics** (written by the store, served from 2.4b3b): sessions started, refused at the cap, ended by reason,
+      checks by result, rows removed, and the two limits.
+    - **`/ready`** also reads no row of each `isp_auth` table, so a login without those grants, or a catalog without
+      migration 19, has its own reason.
 
 ## Context
 

@@ -181,6 +181,30 @@ func (db *DB) Scan(sql string, args []any, dest ...any) {
 	}
 }
 
+// Holds says whether text is in any row of any table of this database, which it searches as the superuser: a token
+// that only its SHA-256 should represent must never be found.
+func (db *DB) Holds(text string) bool {
+	t := db.t
+	t.Helper()
+	if strings.ContainsAny(text, "'\\") {
+		t.Fatalf("Holds searches for plain text only")
+	}
+	err := db.Try(fmt.Sprintf(`DO $$
+		DECLARE t record; n bigint;
+		BEGIN
+			FOR t IN SELECT table_schema, table_name FROM information_schema.tables
+			         WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') LOOP
+				EXECUTE format('SELECT count(*) FROM %%I.%%I AS x WHERE strpos(row_to_json(x)::text, %%L) > 0',
+					t.table_schema, t.table_name, '%s') INTO n;
+				IF n > 0 THEN RAISE EXCEPTION 'found in %%.%%', t.table_schema, t.table_name; END IF;
+			END LOOP;
+		END $$`, text))
+	if err != nil && !strings.Contains(err.Error(), "found in ") {
+		t.Fatalf("the search failed: %v", err)
+	}
+	return err != nil
+}
+
 // Login makes user a login with a new random password and exactly the given group roles of migration 17 (roles are
 // shared by the whole server, so a role left from an earlier test is taken away first). It returns a 0600 password
 // file in the test's directory.

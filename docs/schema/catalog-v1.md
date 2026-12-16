@@ -88,18 +88,23 @@ come only from `isp-search` (ADR 0030).
 
 ## Accounts: `isp_auth`
 
-Migration 18 (part 2.4b2, ADR 0031 decisions 1, 3, 4 and 6) adds the schema `isp_auth`. Only `api_identity` may use
-it.
+Migration 18 (part 2.4b2, ADR 0031 decisions 1, 3, 4 and 6) adds the schema `isp_auth`, and migration 19 (part
+2.4b3a, decisions 7 and 11) its sessions. Only `api_identity` may use it.
 
 | Table | Holds | Key points |
 |---|---|---|
 | `credentials` | One row per account with a password, or about to set one: an Argon2id PHC string, whether it must be changed, when it was set | The hash is `NULL` until the first password and after a recovery. Its form is checked: Argon2id version 19 only, at most 6 digits of memory, a 22- to 86-character salt and a 43- to 86-character hash. `totp_secret` stays `NULL` until MFA is built |
 | `one_time_tokens` | The SHA-256 of each one-time token, its account, its purpose (`bootstrap`, `recover`, `reset`), when it was made, ends and ended | The token itself is shown once and never stored. A token is good for at most 30 minutes, and `ended_at` is set when it is used or replaced |
+| `sessions` (migration 19) | The SHA-256 of each session's cookie token, its account and state (`active`, `password_change`, `pending_second_factor`), its CSRF secret, the client address, when it started and was last used, its idle and absolute expiry, when and why it ended | The token itself is only in the cookie. The idle expiry never passes the absolute one, which is at most 24 hours after the start. A new state is a new session with a new id, so state, account and absolute expiry never change. End reasons: `logout`, `replaced`, `limit`, `password_changed`, `recovered`, `disabled` |
 
 - **What `api_identity` may do here:**
-  - read and add rows in both tables;
-  - change only a password's columns and `updated_at`, and only a token's `ended_at`;
-  - delete nothing and assign no role. A test lists every privilege it holds.
+  - read and add rows in all three tables;
+  - change only a password's columns and `updated_at`, only a token's `ended_at`, and only a session's last use,
+    idle expiry and end;
+  - delete only sessions (old ones are removed), and assign no role. A test lists every privilege it holds.
+- **Sessions take turns:** every transaction that starts or ends several sessions (a login, a password change, a
+  recovery) first takes advisory lock 7464321005, so the per-user limit and the platform's cap hold when logins
+  come at once (`services/api-go/internal/sessions`).
 - **The first `platform_admin`** comes only from the function `isp_auth.bootstrap_admin`. Only `api_identity` may call
   it, and it runs with its owner's rights.
   - **What it makes:** an active account with the role for every tenant, a credentials row without a password, and a

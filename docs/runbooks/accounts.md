@@ -10,7 +10,7 @@ deploy (2.10) creates the `isp_api` login and its password file.
 
 ## 1. Before you start
 
-- The catalog has migration 18 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`).
+- The catalog has migration 19 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`).
 - The login `api.user` (`isp_api`) exists and is a member of `api_identity`; its password is in `api.password_file`.
 - `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
 
@@ -23,7 +23,7 @@ sudo isp-api bootstrap-admin --config /etc/isp-log-platform/platform.yaml --user
 - **The username** is 1 to 128 characters of `A-Z a-z 0-9 . _ @ -`.
 - **The output** names the account and its id, and shows a one-time token, good for 30 minutes, shown only now.
 - **Give the token to the admin** by a safe channel, never a ticket or a chat. They log in once with it in place of a
-  password and then must set a new password (the login comes in part 2.4b3).
+  password and then must set a new password (the login comes in part 2.4b3b).
 - **Refused** while any active `platform_admin` exists. Further admins are made by an admin, not by this command.
 
 ## 3. A lost admin
@@ -35,8 +35,8 @@ used:
 sudo isp-api bootstrap-admin --recover --config /etc/isp-log-platform/platform.yaml --username <admin-username>
 ```
 
-- **What it does:** the account is made active, its password is cleared, every earlier one-time token ends, and a
-  new token is shown (30 minutes). From part 2.4b3 the account's sessions end as well.
+- **What it does:** the account is made active, its password is cleared, every earlier one-time token and every
+  session of it ends, and a new token is shown (30 minutes).
 - **Only for an account that holds `platform_admin`.** Any other account is refused: an admin resets other users'
   passwords (later parts).
 - **It is meant to be noticed:** a warning in the system log now. From part 2.5 there is also an audit row and an
@@ -69,6 +69,6 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 |---|---|
 | `the login was refused` | The password in `api.password_file` is wrong, or the login does not exist |
 | `the login lacks a privilege of api_identity (SQLSTATE 42501)` | `GRANT api_identity TO isp_api;` as the catalog's owner |
-| `the database, schema or function is missing (migration 18 is needed)` | Run `isp-catalog migrate` |
+| `the database, schema or function is missing (migration 19 is needed)` | Run `isp-catalog migrate` |
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |

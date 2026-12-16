@@ -1,6 +1,6 @@
-# Handoff: Phase 2, part 2.4b2 (migration 18 and the admin bootstrap); next 2.4b3 (sessions, migration 19) after the owner's "go"
+# Handoff: Phase 2, part 2.4b3a (migration 19 and the session store); next 2.4b3b (the login, logout and password endpoints) after the owner's "go"
 
-## Exact state (13 Dec 2026)
+## Exact state (16 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -375,7 +375,8 @@
         earlier run, locally and in CI.
       - **Fixed** in `4cb1f2e`, after `make check`, the whole `make test-integration` and the leak scan. Its CI run,
         49137001877, passed every job, gate and not-gate.
-  - **2.4b2 (this part):** migration 18 and `isp-api bootstrap-admin`. Details in ADR 0031, "Built so far",
+  - **2.4b2 (`d3ab5ee`; CI run 49151061808: every job green, gate and not-gate):** migration 18 and
+    `isp-api bootstrap-admin`. Details in ADR 0031, "Built so far",
     `docs/schema/catalog-v1.md` ("Accounts: `isp_auth`") and the new `docs/runbooks/accounts.md`.
     - **Migration 18 (`0018_auth_credentials.sql`, schema `isp_auth`):** `credentials` and `one_time_tokens`, with
       checks on a hash's form and on a token's length, purpose and 30 minutes. `api_identity` reads and adds rows,
@@ -437,8 +438,8 @@
         failure was noticed, a system-log line not taken ignored, no SQLSTATE in a failure.
       - **The 19th changes nothing:** leaving out `REVOKE ALL ON SCHEMA isp_auth FROM PUBLIC`. PostgreSQL gives
         PUBLIC no right on a schema made by `CREATE SCHEMA`. The statement stays, as in migration 4.
-    - **For 2.4b3:** `/ready`'s check should then also read `isp_auth`, which the login needs, with "migration 19
-      is needed" in its reason.
+    - **For 2.4b3 (done in 2.4b3a):** `/ready`'s check should then also read `isp_auth`, which the login needs,
+      with "migration 19 is needed" in its reason.
     - **Local tests before the push (13 and 14 Dec 2026),** with the static binaries and the RPMs rebuilt
       (`isp-catalog` carries the migrations):
       - `make check`: 430 Rust tests, the Go checks (`go mod verify` included) and the config validator (79 of 79
@@ -455,6 +456,66 @@
       - **Not run, not affected:** the forward suite (it uses no migration, and neither the platform example nor
         the schema changed) and the fuzz smoke (no parser changed). The UI seed uses the owner's container name
         locally; CI's UI job runs it.
+  - **2.4b3 (owner's "proceed", 16 Dec 2026), in two sub-parts,** each pushed and stopped for the owner's "go":
+    2.4b3a migration 19 and the session store, with no HTTP; 2.4b3b the login, logout and password endpoints, the
+    cookie, the limits in config, and the store's wiring into `isp-api`. 2.4b4 (CSRF, throttling, lockout) stays as
+    planned.
+  - **2.4b3a (this part):** migration 19 and the session store. Details in ADR 0031, "Built so far", and
+    `docs/schema/catalog-v1.md` ("Accounts: `isp_auth`").
+    - **Migration 19 (`0019_auth_sessions.sql`):** `isp_auth.sessions`, keeping only a token's SHA-256, with checks
+      on the state, the expiry (idle never past absolute, absolute at most 24 hours) and the end with its reason.
+      `api_identity` reads, adds and deletes rows, and changes only the last use, the idle expiry and the end.
+    - **`internal/token`:** the one-time token's code moved out of `internal/accounts`, now shared with sessions; a
+      token is valid only as exactly 43 unpadded URL-safe Base64 characters (Go's decoder skips line breaks, so
+      they are refused first).
+    - **`internal/sessions`:** `Start`, `Replace` (a new id, with an optional change in the same transaction),
+      `Check`, `End`, `Cleanup` and the metrics. Defaults: idle 30 minutes, absolute 8 hours, 3 per user (the
+      oldest ends), 30 in all (a new one is refused), with advisory lock 7464321005. Not yet used by `isp-api`.
+    - **`bootstrap-admin --recover`** now ends every session of the account (`recovered`) in its transaction, after
+      the same lock.
+    - **`/ready`** also reads no row of each `isp_auth` table; its reasons now say "migration 19 is needed", and so
+      does `bootstrap-admin`'s for a missing function.
+    - **Tests without PostgreSQL (`make check`):** the limits' checks, a malformed token never reaching the
+      database, the exact metrics text, a token's randomness, hash and form (line breaks included).
+    - **Tests against PostgreSQL (`make test-integration` and CI's catalog job):**
+      - **10 session tests:** a session started and checked (an IPv4-mapped address kept as IPv4, no address, the
+        token nowhere in the database); idle and absolute expiry, with use never moving idle past absolute; 3 per
+        user; the platform's cap; 10 users logging in at once under a cap of 5; ending, and a disabled account's
+        session; `Replace` with a failing change rolled back; cleanup of only old rows; 8 statements refused to the
+        login; 16 malformed rows refused by the table;
+      - **accounts:** a recovery ends the account's 2 sessions, and their checks then fail;
+      - **`/ready`:** a login without `isp_auth`'s grants (missing privileges) and a catalog without migration 19
+        (schema not ready);
+      - **the Rust catalog suite:** `api_identity`'s exact privilege list with migration 19's grants; the login is
+        refused 44 statements (40 before), the reader alone 7 (6 before); schema version 19.
+    - **Deliberate breaks: 15, all caught,** after two test gaps they showed were closed:
+      - in the migration: the whole table updatable, no 24-hour ceiling, a reason without an end;
+      - in the store: no advisory lock (caught by the logins at once), the per-user limit one higher, expired
+        sessions counted for it, the cap one higher, use moving idle past absolute, a disabled account keeping its
+        session, `Replace`'s change outside the transaction, cleanup ignoring the time kept;
+      - elsewhere: a recovery keeping sessions, `/ready` not reading `sessions`;
+      - **the two gaps:** expiry not checked passed at first, because the expired sessions in the test had not been
+        used for 30 s and the use's own condition refused them; a session used 10 s ago now catches it. A token
+        form not checked passed, because Go's strict Base64 decoder still skips line breaks; tokens with them are
+        now in the test.
+    - **Local tests before the push (16 Dec 2026),** with the static binaries and the RPMs rebuilt (`isp-catalog`
+      carries the migrations):
+      - `make check`: 430 Rust tests, the Go checks (`go mod verify` included) and the config validator (79 of 79
+        broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 86 of 86 (63 Rust, and `isp-api`'s 23, 10 of them new);
+      - `make test-rpm`, which also rebuilt `target/rpm`;
+      - the pipeline gate, 18 of 18 (23 minutes), and the crash and outage scenarios, 3 of 3 (9 minutes, no
+        discard, nothing unexplained), with migration 19 applied by the new `isp-catalog`;
+      - the deploy test, 18 of 18 (44 minutes): migration 19 applied by the non-superuser migrator, schema
+        version 19;
+      - the leak scan: no hits.
+      - **Not run, not affected:** the forward suite (it uses no migration, and neither the platform example nor
+        the schema changed) and the fuzz smoke (no parser changed). The UI seed uses the owner's container name
+        locally; CI's UI job runs it.
+    - **For 2.4b3b:** `Check` answers a session in any state the table allows, so the endpoints must allow
+      everything only to `active`, and only the password change and logout to `password_change`; a
+      `pending_second_factor` row (none is made before MFA) must get nothing.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

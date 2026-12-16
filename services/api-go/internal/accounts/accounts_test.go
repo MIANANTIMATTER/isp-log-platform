@@ -2,8 +2,6 @@ package accounts
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -41,24 +39,6 @@ func TestBadUsernamesAreRefusedBeforeTheDatabase(t *testing.T) {
 		if err := CheckUsername(name); err != nil {
 			t.Errorf("%q: %v", name, err)
 		}
-	}
-}
-
-func TestATokenIsRandomAndOnlyItsHashIsKept(t *testing.T) {
-	first, sum, err := newToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(first)
-	if err != nil || len(first) != 43 || len(raw) != TokenBytes {
-		t.Fatalf("the token %d characters, %d bytes: %v", len(first), len(raw), err)
-	}
-	if want := sha256.Sum256([]byte(first)); string(sum) != string(want[:]) {
-		t.Error("the kept hash is not the SHA-256 of the token's text")
-	}
-	second, _, _ := newToken()
-	if second == first {
-		t.Error("two tokens are the same")
 	}
 }
 

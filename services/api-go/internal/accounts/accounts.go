@@ -1,25 +1,21 @@
 // Package accounts makes the first platform_admin and recovers a lost one (ADR 0031, decision 3), for
-// isp-api bootstrap-admin. Each gives a one-time token: shown once, good for 30 minutes, and kept in the database
-// only as its SHA-256 (migration 18). Nothing here logs, and no error holds a token.
+// isp-api bootstrap-admin. Each gives a one-time token (internal/token): shown once, good for 30 minutes, and kept
+// in the database only as its SHA-256 (migration 18). Nothing here logs, and no error holds a token.
 package accounts
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-)
 
-// TokenBytes is a token's randomness; its text is these bytes in URL-safe Base64, 43 characters.
-const TokenBytes = 32
+	"isp-log-platform/services/api-go/internal/sessions"
+	"isp-log-platform/services/api-go/internal/token"
+)
 
 // usernames is migration 1's rule for isp_catalog.users.username, checked here first for a clear refusal.
 var usernames = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,128}$`)
@@ -43,17 +39,6 @@ type Token struct {
 // DB is what the functions need: a pool or one connection, logged in as a member of api_identity.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
-}
-
-// newToken makes a token's text and the SHA-256 the database keeps.
-func newToken() (string, []byte, error) {
-	b := make([]byte, TokenBytes)
-	if _, err := io.ReadFull(rand.Reader, b); err != nil {
-		return "", nil, errors.New("no random token could be read")
-	}
-	text := base64.RawURLEncoding.EncodeToString(b)
-	sum := sha256.Sum256([]byte(text))
-	return text, sum[:], nil
 }
 
 // CheckUsername refuses a username that migration 1 would refuse, before anything is changed.
@@ -80,7 +65,7 @@ func Bootstrap(ctx context.Context, db DB, username string) (Token, error) {
 	if err := CheckUsername(username); err != nil {
 		return Token{}, err
 	}
-	text, sum, err := newToken()
+	text, sum, err := token.New()
 	if err != nil {
 		return Token{}, err
 	}
@@ -99,17 +84,22 @@ func Bootstrap(ctx context.Context, db DB, username string) (Token, error) {
 }
 
 // Recover gives a platform_admin who cannot log in a way back: the account is made active, its password is
-// cleared (so the old one no longer works), every earlier token of it ends, and a new one-time token is made.
+// cleared (so the old one no longer works), every earlier token and every session of it ends, and a new one-time
+// token is made.
 func Recover(ctx context.Context, db DB, username string) (Token, error) {
 	if err := CheckUsername(username); err != nil {
 		return Token{}, err
 	}
-	text, sum, err := newToken()
+	text, sum, err := token.New()
 	if err != nil {
 		return Token{}, err
 	}
 	tok := Token{Text: text}
 	err = inTx(ctx, db, func(tx pgx.Tx) error {
+		// It ends sessions, so it takes their lock first, as every such transaction does (internal/sessions).
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(sessions.LockKey)); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, "SELECT user_id::text FROM isp_catalog.users WHERE username = $1 FOR UPDATE",
 			username).Scan(&tok.UserID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -131,7 +121,8 @@ func Recover(ctx context.Context, db DB, username string) (Token, error) {
 				ON CONFLICT (user_id) DO UPDATE SET password_hash = NULL, must_change_password = true,
 					password_changed_at = NULL, updated_at = now()`,
 			"UPDATE isp_auth.one_time_tokens SET ended_at = now() WHERE user_id = $1 AND ended_at IS NULL",
-			// Part 2.4b3 ends the account's sessions here as well.
+			`UPDATE isp_auth.sessions SET ended_at = now(), end_reason = 'recovered'
+				WHERE user_id = $1 AND ended_at IS NULL`,
 		} {
 			if _, err := tx.Exec(ctx, sql, tok.UserID); err != nil {
 				return err

@@ -261,7 +261,7 @@ func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T
 }
 
 // TestIntegrationBootstrapAdminFailures: a login without api_identity, no system log, a system log that takes no
-// line, and a catalog without migration 18.
+// line, and a catalog without migration 19.
 func TestIntegrationBootstrapAdminFailures(t *testing.T) {
 	db := testpg.New(t, true)
 	reader := adminConfig(t, db, "it_go_cmd_admin_reader", "api_reader")
@@ -307,10 +307,10 @@ func TestIntegrationBootstrapAdminFailures(t *testing.T) {
 		{[]string{"--username", "other.admin"}, "3F000"},
 		{[]string{"--username", "fictional.admin", "--recover"}, "42P01"},
 	} {
-		want := "the database, schema or function is missing (migration 18 is needed) (SQLSTATE " + c.state + ")"
+		want := "the database, schema or function is missing (migration 19 is needed) (SQLSTATE " + c.state + ")"
 		if code, out, errs := admin(config, c.args...); code != 1 || out != "" ||
 			errs != "isp-api: the catalog cannot be used: "+want+"\n" {
-			t.Errorf("%v without migration 18: exit %d, stdout %q, stderr %q", c.args, code, out, errs)
+			t.Errorf("%v without migration 19: exit %d, stdout %q, stderr %q", c.args, code, out, errs)
 		}
 	}
 	if len(j.lines) != 2 || !strings.HasPrefix(j.lines[0], "err: bootstrap-admin: failed: the database") ||

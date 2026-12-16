@@ -30,7 +30,7 @@ at deployment and are never in a migration.
 | `catalog_reader` | Read only searchable views, append audit | Read base tables |
 | `search_reader` (migration 16, ADR 0030) | Read only the two searchable views; `isp-search`'s role | Read base tables, read or append audit, write anything |
 | `api_reader` (migration 17, ADR 0031) | Read the searchable views, the inventory and its history, and `isp_monitor`; for `isp-api` | Read segment rows, quarantine, checkpoints or audit, write anything |
-| `api_identity` (migrations 17 and 18, ADR 0031) | Read and create users, change a user's status, read roles and assignments; read and add credentials and one-time tokens, change a password's columns and end a token; call `isp_auth.bootstrap_admin`; for `isp-api` | Rename or delete a user, assign roles, delete or rewrite credentials or tokens, read anything else |
+| `api_identity` (migrations 17 to 19, ADR 0031) | Read and create users, change a user's status, read roles and assignments; read and add credentials and one-time tokens, change a password's columns and end a token; call `isp_auth.bootstrap_admin`; read, add and delete sessions, and change only their use, idle expiry and end; for `isp-api` | Rename or delete a user, assign roles, delete or rewrite credentials or tokens, change a session's account, state or absolute expiry, read anything else |
 | `catalog_admin` | Manage tenants, devices, parsers, users | Delete, read audit |
 | `catalog_auditor` | Read audit and identity | Change anything |
 
