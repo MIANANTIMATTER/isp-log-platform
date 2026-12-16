@@ -1,5 +1,5 @@
 # isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1, the password change from
-# 2.4b3b2). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
+# 2.4b3b2, CSRF from 2.4b4a). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
 # added to the server without being described here, or described here without being served, and when an error
 # code is missing from components.schemas.Error.
 openapi: 3.1.0
@@ -30,6 +30,15 @@ info:
     that must be changed) gets only its own answer, logout and the password change; every other
     endpoint answers it 403 `password_change_required`. A request whose session ended or expired is answered 401
     `session_expired` and the cookie is cleared.
+
+    **CSRF** (ADR 0031 decision 9, part 2.4b4a): every request that may change state, that is every method but
+    GET, HEAD, OPTIONS and TRACE, the login included, must come from the platform's own pages:
+    `Sec-Fetch-Site: same-origin` and `Origin: https://` followed by the request's `Host`, each exactly once.
+    With a session it must also send the session's CSRF token, in `X-CSRF-Token` or, from a plain HTML form, a
+    `csrf_token` field. Every session answer holds the token as `csrf_token`, masked anew each time; every one
+    of them is the session's for its whole life, and a new session (a login, a password change) has a new one.
+    Otherwise the answer is 403 `csrf_failed` and nothing changes. The safe methods change nothing and are not
+    checked.
 servers:
   - url: http://127.0.0.1:9660
     description: api.listen, reached only by nginx
@@ -44,7 +53,11 @@ paths:
         A new session with a new token, never one the browser chose; the session the browser sent, if any, ends.
         A one-time token is used up by the login, also when two logins send it at once. A login beyond
         `api.sessions_per_user` ends the account's oldest session; one beyond `api.sessions_max` is refused with
-        503 `sessions_full`. Throttling and lockout come in part 2.4b4.
+        503 `sessions_full`. A login not from the platform's own pages is 403 `csrf_failed`, before the account
+        is read. Throttling and lockout come in part 2.4b4b.
+      parameters:
+        - {$ref: "#/components/parameters/SecFetchSite"}
+        - {$ref: "#/components/parameters/Origin"}
       requestBody:
         required: true
         content:
@@ -64,18 +77,27 @@ paths:
           content: {application/json: {schema: {$ref: "#/components/schemas/Session"}}}
         "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
         "413": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /api/v1/auth/logout:
     post:
       operationId: logout
       summary: End the cookie's session, if there is one, and clear the cookie. Without a session it does nothing else.
+      description: >-
+        A live session's logout needs its CSRF token, so that no other site can end it; without a live session
+        there is nothing to end, and no token is asked for.
+      parameters:
+        - {$ref: "#/components/parameters/SecFetchSite"}
+        - {$ref: "#/components/parameters/Origin"}
+        - {$ref: "#/components/parameters/X-CSRF-Token"}
       responses:
         "204":
           description: Logged out.
           headers:
             X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
             Set-Cookie: {$ref: "#/components/headers/ClearSessionCookie"}
+        "403": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /api/v1/auth/password:
     post:
@@ -89,7 +111,11 @@ paths:
         is 403 `wrong_password` and changes nothing. Afterwards every session of the account has ended, as has
         every one-time token not yet used, and the answer and the cookie are a new, active session. A session that
         ended meanwhile, for instance by a change from another browser, is answered 401 `session_expired` and
-        changes nothing.
+        changes nothing. The new session has a new CSRF token, in the answer.
+      parameters:
+        - {$ref: "#/components/parameters/SecFetchSite"}
+        - {$ref: "#/components/parameters/Origin"}
+        - {$ref: "#/components/parameters/X-CSRF-Token"}
       requestBody:
         required: true
         content:
@@ -100,6 +126,7 @@ paths:
               properties:
                 new_password: {type: string, description: "Exactly once."}
                 current_password: {type: string, description: "Exactly once, for an active session; not asked for a password_change one."}
+                csrf_token: {type: string, description: "The session's CSRF token, from a plain HTML form; X-CSRF-Token comes first when both are sent."}
       responses:
         "200":
           description: Changed. The answer and the cookie are the new session's.
@@ -187,6 +214,29 @@ paths:
             text/plain:
               schema: {type: string}
 components:
+  parameters:
+    SecFetchSite:
+      name: Sec-Fetch-Site
+      in: header
+      required: true
+      description: Set by the browser; must be `same-origin`, exactly once, or the answer is 403 `csrf_failed`.
+      schema: {const: same-origin}
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: >-
+        Set by the browser; must be `https://` followed by the request's `Host`, exactly once, or the answer is
+        403 `csrf_failed`. nginx passes the browser's `Host` on, with its port (part 2.10a).
+      schema: {type: string}
+    X-CSRF-Token:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: >-
+        The session's CSRF token, a `csrf_token` from any of its answers; needed with a live session, here or as a
+        form's `csrf_token` field, exactly once, or the answer is 403 `csrf_failed`.
+      schema: {type: string, pattern: "^[A-Za-z0-9_-]{86}$"}
   headers:
     X-Request-Id:
       description: The request id, also in every error body and in every log line about the request.
@@ -203,13 +253,19 @@ components:
     Session:
       type: object
       additionalProperties: false
-      required: [user_id, username, state, idle_expires_at, absolute_expires_at]
+      required: [user_id, username, state, idle_expires_at, absolute_expires_at, csrf_token]
       properties:
         user_id: {type: string, format: uuid}
         username: {type: string}
         state: {enum: [active, password_change]}
         idle_expires_at: {type: string, format: date-time, description: "UTC; never after absolute_expires_at."}
         absolute_expires_at: {type: string, format: date-time, description: UTC}
+        csrf_token:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{86}$"
+          description: >-
+            The session's CSRF token, masked anew in every answer; send it with every request that may change
+            state (X-CSRF-Token).
     Error:
       type: object
       additionalProperties: false
@@ -229,10 +285,12 @@ components:
                 login_failed 401 (every failed login), unauthenticated 401 (no session), session_expired 401
                 (the session ended or expired), password_change_required 403, sessions_full 503
                 (api.sessions_max), unavailable 503 (the account database cannot be used); wrong_password 403 (the
-                current password at a change), password_rejected 400 (a new password the rules refuse).
+                current password at a change), password_rejected 400 (a new password the rules refuse);
+                csrf_failed 403 (a request that may change state did not come from the platform's own pages, or
+                did not send its session's CSRF token).
               enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal, login_failed,
                 unauthenticated, session_expired, password_change_required, sessions_full, unavailable,
-                wrong_password, password_rejected]
+                wrong_password, password_rejected, csrf_failed]
             message: {type: string}
   responses:
     Error:

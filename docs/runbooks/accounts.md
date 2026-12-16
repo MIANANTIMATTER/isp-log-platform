@@ -73,7 +73,7 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
 
-## 6. Logins, sessions and password changes (parts 2.4b3b1 and 2.4b3b2)
+## 6. Logins, sessions, password changes and CSRF (parts 2.4b3b1 to 2.4b4a)
 
 - **A login** sends a username and a password; a one-time token from this command goes in the password field and
   works once. A session after a token, or after a password that must be changed, allows only setting a new
@@ -86,6 +86,19 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
   login is refused with `sessions_full`, and nobody's session is ended for it).
 - **Ending every session of an account:** disable it (its sessions end at their next use) or recover it with
   `--recover` (they end at once).
+- **CSRF** (part 2.4b4a): every request that changes something, a login too, must come from the platform's own
+  pages (the browser's `Sec-Fetch-Site: same-origin`, and `Origin` equal to `https://` and the address in the
+  browser), and with a session it must carry the session's CSRF token. Otherwise it is refused, 403
+  `csrf_failed`, and nothing changes. What a run of `csrf check failed` lines means:
+  - **`origin` for everyone, logins included:** nginx does not pass the browser's `Host` on with its port
+    (`proxy_set_header Host $http_host`), or the page sends `Origin: null` because of `Referrer-Policy:
+    no-referrer` on a plain form (ADR 0031, 2.4b4a).
+  - **`fetch_site` for one person:** a browser too old to send `Sec-Fetch-Site` (Safari before 16.4), or a script
+    rather than a browser.
+  - **`fetch_site` or `origin` with a `client` you do not know:** a page elsewhere trying to act for a user. The
+    check stopped it; look for where the user was sent from.
+  - **`token`:** a page loaded before the session changed (a login elsewhere or a password change); reloading it
+    fixes it.
 - **The journal** (`journalctl -u isp-api`), JSON lines without passwords, tokens or typed usernames:
 
 | Message | Level | Fields |
@@ -97,6 +110,8 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `password changed` | info | `user_id`, `forced` (true after a token or a password that must be changed), `client` |
 | `password change refused` | warn for `wrong_current_password`, info for `rule` (then `rule`: `too_short`, `too_long`, `not_text`, `contains_username`, `too_common`) | `reason`, `user_id`, `client` |
 | `password change: the account database cannot be used` | error | `reason`, as for a login |
+| `csrf check failed` | warn | `reason` (`fetch_site`, `origin`, `token`), `user_id` when the request had a session (only for `token`: the other two are refused before the session is read), `client` |
+| `logout: the account database cannot be used`, `session check: the account database cannot be used` | error | `reason`, as for a login (`session check` is any request with a session) |
 | `login: the account database cannot be used` | error | `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5) |
 
 - **`client`** is the browser's address as nginx passes it in `X-Real-IP` (set from part 2.10a), otherwise the

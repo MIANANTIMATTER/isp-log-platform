@@ -11,6 +11,9 @@
 // Domain). A login always makes a new session with a new token, never one the browser chose, and ends the session
 // the browser sent, if any. A password change ends every session of the account and gives a new one.
 //
+// Every request that may change state must come from this platform's own pages (csrf.go, part 2.4b4a): login,
+// logout and every route through Require.
+//
 // Journal lines name the account by its id, never by what was typed: a failed login's line has no username,
 // because people type passwords into that field. No line, error or metric holds a password or a token.
 package auth
@@ -120,6 +123,7 @@ type Handler struct {
 	logins  [numLoginResults]atomic.Uint64
 	logouts atomic.Uint64
 	changes [numChangeResults]atomic.Uint64
+	csrf    [numCSRFReasons]atomic.Uint64
 }
 
 // New returns a Handler. It computes one hash, the dummy one.
@@ -146,21 +150,29 @@ func Routes(h *Handler) []server.Route {
 	}
 }
 
-// sessionView is the session's answer, the same at a login and from SessionPath. It holds no token.
+// sessionView is the session's answer, the same at a login, a password change and from SessionPath. It holds the
+// session's CSRF token, masked anew for each answer, never the session's own token.
 type sessionView struct {
 	UserID            string    `json:"user_id"`
 	Username          string    `json:"username"`
 	State             string    `json:"state"`
 	IdleExpiresAt     time.Time `json:"idle_expires_at"`
 	AbsoluteExpiresAt time.Time `json:"absolute_expires_at"`
+	CSRFToken         string    `json:"csrf_token"`
 }
 
 func view(s sessions.Session) sessionView {
 	return sessionView{UserID: s.UserID, Username: s.Username, State: string(s.State),
-		IdleExpiresAt: s.IdleExpiresAt.UTC(), AbsoluteExpiresAt: s.AbsoluteExpiresAt.UTC()}
+		IdleExpiresAt: s.IdleExpiresAt.UTC(), AbsoluteExpiresAt: s.AbsoluteExpiresAt.UTC(),
+		CSRFToken: maskedToken(s.CSRFSecret)}
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+	// No session yet, so no token: the browser's own headers say where the form came from.
+	if why := crossOrigin(r); why >= 0 {
+		h.csrfFailed(w, r, why, "")
+		return
+	}
 	form, ok := readForm(w, r)
 	if !ok {
 		return
@@ -296,8 +308,28 @@ func (h *Handler) unavailable(w http.ResponseWriter, r *http.Request, what strin
 	server.WriteError(w, r, "unavailable", catalogNotUsable)
 }
 
+// logout ends the cookie's session. A live session must send its CSRF token, so a page elsewhere cannot log the
+// user out; without one there is nothing to end, and only the cookie is cleared.
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	userID, err := h.store.End(r.Context(), cookieToken(r), sessions.Logout)
+	if why := crossOrigin(r); why >= 0 {
+		h.csrfFailed(w, r, why, "")
+		return
+	}
+	text := cookieToken(r)
+	if text != "" {
+		s, err := h.store.Check(r.Context(), text)
+		switch {
+		case err == nil:
+			if !h.sameSession(w, r, s) {
+				return
+			}
+		case errors.Is(err, sessions.ErrNone), errors.Is(err, sessions.ErrEnded), errors.Is(err, sessions.ErrExpired):
+		default:
+			h.unavailable(w, r, "logout", err)
+			return
+		}
+	}
+	userID, err := h.store.End(r.Context(), text, sessions.Logout)
 	if err != nil {
 		h.unavailable(w, r, "logout", err)
 		return
@@ -391,9 +423,16 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 // Require serves next only for a request with a session that access allows. Without one it answers 401
 // unauthenticated; for an ended or expired one 401 session_expired, and the cookie is cleared; for a session that
 // must change its password first, where access is Full, 403 password_change_required. A session in any other state
-// (pending_second_factor, kept for MFA) gets nothing.
+// (pending_second_factor, kept for MFA) gets nothing. A request that may change state must also come from this
+// platform's own pages and send the session's CSRF token, otherwise 403 csrf_failed (csrf.go).
 func (h *Handler) Require(access Access, next func(http.ResponseWriter, *http.Request, sessions.Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if changesState(r.Method) {
+			if why := crossOrigin(r); why >= 0 {
+				h.csrfFailed(w, r, why, "")
+				return
+			}
+		}
 		text := cookieToken(r)
 		if text == "" {
 			server.WriteError(w, r, "unauthenticated", notLoggedIn)
@@ -423,11 +462,15 @@ func (h *Handler) Require(access Access, next func(http.ResponseWriter, *http.Re
 			server.WriteError(w, r, "unauthenticated", notLoggedIn)
 			return
 		}
+		if changesState(r.Method) && !h.sameSession(w, r, s) {
+			return
+		}
 		next(w, r, s)
 	}
 }
 
-// WriteMetrics writes the logins', logouts' and password changes' series; every label value comes from a fixed list.
+// WriteMetrics writes the logins', logouts', password changes' and CSRF failures' series; every label value comes
+// from a fixed list.
 func (h *Handler) WriteMetrics(w io.Writer) {
 	for i, result := range loginResults {
 		_, _ = io.WriteString(w, `isp_api_logins_total{result="`+result+`"} `+strconv.FormatUint(h.logins[i].Load(), 10)+"\n")
@@ -435,6 +478,9 @@ func (h *Handler) WriteMetrics(w io.Writer) {
 	_, _ = io.WriteString(w, "isp_api_logouts_total "+strconv.FormatUint(h.logouts.Load(), 10)+"\n")
 	for i, result := range changeResults {
 		_, _ = io.WriteString(w, `isp_api_password_changes_total{result="`+result+`"} `+strconv.FormatUint(h.changes[i].Load(), 10)+"\n")
+	}
+	for i, reason := range csrfReasons {
+		_, _ = io.WriteString(w, `isp_api_csrf_failures_total{reason="`+reason+`"} `+strconv.FormatUint(h.csrf[i].Load(), 10)+"\n")
 	}
 }
 

@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -40,11 +42,26 @@ func (errRow) Scan(...any) error { return context.Canceled }
 
 func offline(t *testing.T) *Handler {
 	t.Helper()
+	h, _ := offlineLogged(t)
+	return h
+}
+
+// offlineLogged is offline, with the journal it writes.
+func offlineLogged(t *testing.T) (*Handler, *bytes.Buffer) {
+	t.Helper()
 	store, err := sessions.New(unusedDB{t}, sessions.Default)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Handler{db: unusedDB{t}, store: store}
+	journal := &bytes.Buffer{}
+	return &Handler{db: unusedDB{t}, store: store, logger: slog.New(slog.NewJSONHandler(journal, nil))}, journal
+}
+
+// fromHere marks a request as a browser marks one from this platform's own pages.
+func fromHere(r *http.Request) *http.Request {
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header.Set("Origin", "https://"+r.Host)
+	return r
 }
 
 func errorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
@@ -146,7 +163,7 @@ func TestALoginIsOneForm(t *testing.T) {
 		{"empty", formType, ""},
 	}
 	for _, c := range cases {
-		r := httptest.NewRequest("POST", LoginPath, strings.NewReader(c.body))
+		r := fromHere(httptest.NewRequest("POST", LoginPath, strings.NewReader(c.body)))
 		if c.contentType != "" {
 			r.Header.Set("Content-Type", c.contentType)
 		}
@@ -203,13 +220,20 @@ func TestRequireWithoutASession(t *testing.T) {
 	}
 }
 
-// TestLogoutWithoutASession: nothing to end, the cookie cleared, 204, and no database.
+// TestLogoutWithoutASession: no cookie, or one that names no session: nothing to end, so no CSRF token is needed;
+// the cookie cleared, 204, and no database.
 func TestLogoutWithoutASession(t *testing.T) {
 	h := offline(t)
-	rec := httptest.NewRecorder()
-	h.logout(rec, httptest.NewRequest("POST", LogoutPath, nil))
-	if rec.Code != 204 || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") || rec.Body.Len() != 0 {
-		t.Errorf("%d %v %q", rec.Code, rec.Header(), rec.Body)
+	for _, cookie := range []string{"", CookieName + "=not-a-token"} {
+		r := fromHere(httptest.NewRequest("POST", LogoutPath, nil))
+		if cookie != "" {
+			r.Header.Set("Cookie", cookie)
+		}
+		rec := httptest.NewRecorder()
+		h.logout(rec, r)
+		if rec.Code != 204 || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") || rec.Body.Len() != 0 {
+			t.Errorf("%q: %d %v %q", cookie, rec.Code, rec.Header(), rec.Body)
+		}
 	}
 }
 
@@ -225,14 +249,15 @@ func TestTheRoutes(t *testing.T) {
 	}
 }
 
-// TestTheSeriesAreAFixedList: the logins', logouts' and password changes' series, whatever happened; and a journal
-// name for every rule of a new password.
+// TestTheSeriesAreAFixedList: the logins', logouts', password changes' and CSRF failures' series, whatever happened;
+// and a journal name for every rule of a new password.
 func TestTheSeriesAreAFixedList(t *testing.T) {
 	h := &Handler{}
 	h.logins[loginOK].Add(2)
 	h.logins[loginFailedResult].Add(3)
 	h.logouts.Add(1)
 	h.changes[changeRejected].Add(4)
+	h.csrf[csrfToken].Add(5)
 	var b strings.Builder
 	h.WriteMetrics(&b)
 	want := `isp_api_logins_total{result="ok"} 2
@@ -244,6 +269,9 @@ isp_api_password_changes_total{result="ok"} 0
 isp_api_password_changes_total{result="wrong_password"} 0
 isp_api_password_changes_total{result="rejected"} 4
 isp_api_password_changes_total{result="error"} 0
+isp_api_csrf_failures_total{reason="fetch_site"} 0
+isp_api_csrf_failures_total{reason="origin"} 0
+isp_api_csrf_failures_total{reason="token"} 5
 `
 	if b.String() != want {
 		t.Errorf("metrics:\n%s", b.String())

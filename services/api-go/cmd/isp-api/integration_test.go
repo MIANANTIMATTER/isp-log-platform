@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,8 +20,9 @@ import (
 
 // TestIntegrationTheBinaryIsReadyWithTheCatalog runs isp-api on the example config against a migrated database
 // (make test-integration): ready once its login holds both roles; a bootstrap admin's token logs in, sets a new
-// password, which then logs in, and the session answers and logs out (parts 2.4b3b1 and 2.4b3b2); and a clean stop
-// on SIGTERM.
+// password, which then logs in, and the session answers and logs out (parts 2.4b3b1 and 2.4b3b2), each request from
+// the same origin and with the session's CSRF token, and a logout without it refused (2.4b4a); and a clean stop on
+// SIGTERM.
 func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	db := testpg.New(t, true)
 	const login = "it_go_cmd_api"
@@ -52,63 +54,73 @@ func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
-	resp, err := http.PostForm(api+"/api/v1/auth/login", url.Values{"username": {"fictional.admin"}, "password": {tok.Text}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	cookie := resp.Header.Get("Set-Cookie")
-	if resp.StatusCode != 200 || !strings.Contains(string(body), `"state":"password_change"`) ||
-		!strings.HasPrefix(cookie, "__Host-isp_session=") || !strings.HasSuffix(cookie, "; Path=/; HttpOnly; Secure; SameSite=Strict") {
-		t.Fatalf("login: %d %s %q", resp.StatusCode, body, cookie)
-	}
-	const newPassword = "amber kettle drifts past nine owls"
-	step := func(method, path, session string, form url.Values, want int) string {
+	host := fmt.Sprintf("127.0.0.1:%d", apiPort)
+	// answer is what step got back: the cookie and CSRF token of the session it sets, if any, and the body.
+	type answer struct{ setCookie, cookie, csrf, body string }
+	// step sends a request as the platform's own pages do (part 2.4b4a): from the same origin, with the session's
+	// cookie and, when it may change state, its CSRF token.
+	step := func(method, path string, s answer, form url.Values, want int) answer {
 		t.Helper()
 		var body io.Reader
 		if form != nil {
 			body = strings.NewReader(form.Encode())
 		}
-		req, _ := http.NewRequest(method, api+path, body)
+		req, _ := http.NewRequest(method, "http://"+host+path, body)
 		if form != nil {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
-		if session != "" {
-			req.Header.Set("Cookie", session)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://"+host)
+		if s.cookie != "" {
+			req.Header.Set("Cookie", s.cookie)
+		}
+		if s.csrf != "" && method != "GET" {
+			req.Header.Set("X-CSRF-Token", s.csrf)
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
+		data, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != want {
-			t.Errorf("%s %s: %d, want %d", method, path, resp.StatusCode, want)
+			t.Errorf("%s %s: %d, want %d: %s", method, path, resp.StatusCode, want, data)
 		}
-		return strings.SplitN(resp.Header.Get("Set-Cookie"), ";", 2)[0]
+		var v struct {
+			CSRFToken string `json:"csrf_token"`
+		}
+		_ = json.Unmarshal(data, &v)
+		set := resp.Header.Get("Set-Cookie")
+		return answer{setCookie: set, cookie: strings.SplitN(set, ";", 2)[0], csrf: v.CSRFToken, body: string(data)}
 	}
-	first := strings.SplitN(cookie, ";", 2)[0]
+	first := step("POST", "/api/v1/auth/login", answer{}, url.Values{"username": {"fictional.admin"}, "password": {tok.Text}}, 200)
+	if !strings.Contains(first.body, `"state":"password_change"`) || !strings.HasPrefix(first.setCookie, "__Host-isp_session=") ||
+		!strings.HasSuffix(first.setCookie, "; Path=/; HttpOnly; Secure; SameSite=Strict") || len(first.csrf) != 86 {
+		t.Fatalf("login: %s %q", first.body, first.setCookie)
+	}
+	const newPassword = "amber kettle drifts past nine owls"
 	step("GET", "/api/v1/auth/session", first, nil, 200)
 	second := step("POST", "/api/v1/auth/password", first, url.Values{"new_password": {newPassword}}, 200)
 	step("GET", "/api/v1/auth/session", first, nil, 401)
+	step("POST", "/api/v1/auth/logout", answer{cookie: second.cookie}, nil, 403) // without its CSRF token
 	step("POST", "/api/v1/auth/logout", second, nil, 204)
 	step("GET", "/api/v1/auth/session", second, nil, 401)
-	third := step("POST", "/api/v1/auth/login", "", url.Values{"username": {"fictional.admin"}, "password": {newPassword}}, 200)
+	third := step("POST", "/api/v1/auth/login", answer{}, url.Values{"username": {"fictional.admin"}, "password": {newPassword}}, 200)
 	_, text = get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
 	for _, want := range []string{"\nisp_api_logins_total{result=\"ok\"} 2\n", "\nisp_api_logouts_total 1\n",
 		"\nisp_api_password_changes_total{result=\"ok\"} 1\n", "\nisp_api_sessions_started_total 3\n",
-		"\nisp_api_session_checks_total{result=\"ended\"} 2\n"} {
+		"\nisp_api_session_checks_total{result=\"ended\"} 2\n", "\nisp_api_csrf_failures_total{reason=\"token\"} 1\n"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
 		}
 	}
 	if got := s.stop(t); got != "isp-api started, catalog available, login, request, request, password changed, request, "+
-		"request, logout, request, request, login, request, isp-api stopping, isp-api stopped" {
+		"request, csrf check failed, request, logout, request, request, login, request, isp-api stopping, isp-api stopped" {
 		t.Errorf("log lines: %s", got)
 	}
-	for _, secret := range []string{tok.Text, newPassword, first[len("__Host-isp_session="):],
-		second[len("__Host-isp_session="):], third[len("__Host-isp_session="):]} {
+	for _, secret := range []string{tok.Text, newPassword, first.cookie[len("__Host-isp_session="):],
+		second.cookie[len("__Host-isp_session="):], third.cookie[len("__Host-isp_session="):], first.csrf, second.csrf,
+		third.csrf} {
 		if strings.Contains(s.logs.String(), secret) || strings.Contains(text, secret) {
 			t.Error("a token reached the log or /metrics")
 		}

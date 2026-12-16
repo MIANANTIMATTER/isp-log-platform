@@ -27,6 +27,8 @@ var Codes = map[string]int{
 	// Part 2.4b3b2.
 	"wrong_password":    http.StatusForbidden,
 	"password_rejected": http.StatusBadRequest,
+	// Part 2.4b4a.
+	"csrf_failed": http.StatusForbidden,
 }
 
 // errorBody is the one error format: {"request_id": ..., "error": {"code": ..., "message": ...}}, the same shape

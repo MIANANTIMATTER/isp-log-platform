@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4b3b2 (the password change); next 2.4b4 (CSRF, throttling and lockout) after the owner's "go"
+# Handoff: Phase 2, part 2.4b4a (CSRF); next 2.4b4b (throttling and lockout) after the owner's "go"
 
 ## Exact state (16 Dec 2026)
 
@@ -581,7 +581,8 @@
         code or migration changed, and those suites leave out the `api` section, the only part of the schema that
         changed); `make test-rpm` (it reads no schema rule); the fuzz smoke (no parser changed). The UI seed uses
         the owner's container name locally; CI's UI job runs it.
-  - **2.4b3b2 (this part):** the password change. Details in ADR 0031, "Built so far", `openapi.yaml` and
+  - **2.4b3b2 (`f8cdd29`; CI run 49847348178: every job green, gate and not-gate):** the password change.
+    Details in ADR 0031, "Built so far", `openapi.yaml` and
     `docs/runbooks/accounts.md`, section 6.
     - **`POST /api/v1/auth/password`** (`internal/auth`): a `password_change` session sends `new_password` alone;
       an active one also `current_password` (one hash; 403 `wrong_password` changes nothing). The rules of 2.4b1
@@ -616,12 +617,71 @@
         the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI seed uses the owner's container name
         locally; CI's UI job runs it.
+  - **2.4b4 (owner's "proceed", 16 Dec 2026), in two sub-parts,** split at its start, each pushed and stopped for
+    the owner's "go": 2.4b4a CSRF; 2.4b4b throttling and lockout (in memory, keyed by an HMAC of the username with
+    a key made at start, so no migration), with a check that every test the prompt asks of 2.4b is there.
+  - **2.4b4a (this part):** CSRF (ADR 0031 decision 9). Details in ADR 0031, "Built so far", `openapi.yaml` and
+    `docs/runbooks/accounts.md`, section 6.
+    - **`internal/auth/csrf.go`:** every request that may change state, the login included, needs
+      `Sec-Fetch-Site: same-origin` and `Origin` equal to `https://` and its `Host`, each exactly once, checked
+      before the database. With a session it also needs the session's token: the session answer's `csrf_token`
+      (the 32-byte secret of migration 19 under a new random mask each time, 86 characters), in `X-CSRF-Token` or
+      a form's `csrf_token` (the header first; a form read for it is put back for the handler). `Require` checks
+      it for every such route, after the session; logout asks it only of a live session.
+    - **New:** the error code `csrf_failed` (403), `isp_api_csrf_failures_total{reason}` (`fetch_site`,
+      `origin`, `token`) and the journal warning `csrf check failed` (the reason; the account's id for `token`;
+      the client). The runbook's journal table also gained the `logout` and `session check` database lines,
+      there since 2.4b3b1.
+    - **For 2.10a:** the origin is the request's `Host` as nginx passes it, so nginx must use
+      `proxy_set_header Host $http_host` and answer only the platform's own name. Both checks are required, as
+      the ADR says, so a browser without `Sec-Fetch-Site` (Safari before 16.4) cannot log in.
+    - **Open, with ADR 0029:** its `Referrer-Policy: no-referrer` makes browsers send `Origin: null` on the
+      platform's own plain form posts (HTMX requests keep their origin), which the check refuses. Proposed:
+      `Referrer-Policy: same-origin`, which still sends no `Referer` to other sites. Needed before the UI posts a
+      plain form (an export's download, for instance). For the owner.
+    - **Tests:**
+      - **unit (no database):** the token (100 masks all different; every kind of wrong token refused, each of
+        the three length checks needed); where a request came from (20 cases); which methods are checked; where
+        the token is read from (11 cases, the body put back, a broken body answered); every route that may change
+        state refusing a request from elsewhere before the database, with its journal line and metric.
+      - **against PostgreSQL:** logins from elsewhere or without the headers refused, with no hash and no session;
+        a new mask in each answer; a password change refused six ways, the password unchanged and the session
+        going on; the token in a form field; an old session's token refused by the new session; a live session's
+        logout refused without its token, an ended one's not; 16 journal lines and the three series.
+      - **the binary:** every request from the same origin with the session's token, a logout without it refused,
+        and the series on `/metrics`.
+      - The integration helpers send what the platform's own pages send, with the token from each session's
+        answer; `send` sends exactly the headers given.
+    - **Deliberate breaks: 29, all caught**, one only after a test was added:
+      - the mask left out or all zeros; any token of the right form fitting; each of the three length checks
+        removed;
+      - `Sec-Fetch-Site` not checked or allowed twice; `Origin` not compared with `Host`, allowed over HTTP,
+        allowed twice, or matched with no `Host`; GET checked, PUT not;
+      - the header ignored or the first of two taken; a form read without its type, not put back, its token taken
+        from a malformed form or from two fields;
+      - the failure not counted or the account not named; the login's check, logout's origin or token, and
+        `Require`'s origin or token left out; the answer's token from no secret; `csrf_failed` answered 400.
+      - **The one first missed:** the decoded length. A token with one line break leaves a length the decoder
+        refuses anyway; one with two decodes to 63 bytes, which without the check would panic. That case is now
+        tested.
+    - **Local tests before the push (16 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 100 of 100 (63 Rust, and `isp-api`'s 37: 1 new, and every other one now sending
+        the browser's headers and the session's token);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no config, schema, migration or Rust code changed, so the static binaries are
+        the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. Nothing in the UI calls the API yet; the UI
+        seed uses the owner's container name locally, and CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
   pushed. Each job builds its own binaries. Path filters stay a proposal.
 - **Open for the owner:**
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
+  - `Referrer-Policy` (ADR 0029 against ADR 0031 decision 9, found in 2.4b4a): `same-origin` proposed in place of
+    `no-referrer`, so the platform's own plain form posts keep their `Origin`.
   - The dataset's shape is an assumption (D-30, D-34). Real pool sizes, subscriber counts or tenant counts can be
     passed to the generator as parameters.
 - **Still open for the owner:**

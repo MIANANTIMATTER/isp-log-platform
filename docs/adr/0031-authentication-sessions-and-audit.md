@@ -151,6 +151,33 @@
       the answer's (decision 8's new id at a password change).
     - **The journal:** `password changed` (`forced` true after a token or a must-change password) and `password
       change refused` (a wrong current password, or the rule), with the account's id and the client.
+  - **2.4b4 (owner's "proceed", 16 Dec 2026)** is built in two parts, split at its start: 2.4b4a CSRF; 2.4b4b
+    throttling and lockout, with the prompt's remaining tests.
+  - **2.4b4a (16 Dec 2026), decision 9** (`services/api-go/internal/auth/csrf.go`):
+    - **Where a request came from:** every request that may change state (every method but GET, HEAD, OPTIONS and
+      TRACE), the login included, must carry `Sec-Fetch-Site: same-origin` and an `Origin` of `https://` and the
+      request's `Host`, each exactly once. Otherwise it is refused before a session or an account is read. Both are
+      required, as this decision says, so a browser that sends no `Sec-Fetch-Site` (Safari before 16.4, March
+      2023) cannot change anything. nginx must pass the browser's `Host` on with its port (`proxy_set_header Host
+      $http_host`) and answer only the platform's own name (part 2.10a).
+    - **The token:** the session's 32-byte CSRF secret (migration 19) is never sent as it is. Each session answer
+      (`csrf_token`) holds a new random 32-byte mask and the secret XORed with it, 86 URL-safe Base64 characters,
+      so no two answers repeat it. Every one fits the session for its whole life, compared in constant time. A new
+      session, at a login or a password change, has a new secret, so an old session's tokens never fit it.
+    - **Where it is sent:** a request with a session that may change state must send the token once, in
+      `X-CSRF-Token` (HTMX, from an attribute on `<body>`) or, from a plain HTML form, a `csrf_token` field; the
+      header comes first. A form read for the field is put back for the handler, within `api.max_request_bytes`.
+      `Require` checks it for every such route, after the session.
+    - **Logout:** a live session's logout needs its token, so another site cannot end it. With no live session
+      there is nothing to end, and only the cookie is cleared.
+    - **A failure** is 403 `csrf_failed`, and nothing changes. The journal has `csrf check failed` (warn; the
+      reason `fetch_site`, `origin` or `token`; the account's id when the request had a session; the client), and
+      `/metrics` counts `isp_api_csrf_failures_total{reason}`. The audit row comes with the audit in 2.5, and the
+      clear page with the pages that carry the token.
+    - **Open, with ADR 0029:** its `Referrer-Policy: no-referrer` makes a browser send `Origin: null` on the
+      platform's own plain form posts (the Fetch standard; HTMX requests keep their origin), which the check above
+      refuses. Before the UI posts a plain form (an export's download, for instance), either `Referrer-Policy:
+      same-origin` (proposed: still no `Referer` to other sites) or every change through HTMX. For the owner.
 
 ## Context
 

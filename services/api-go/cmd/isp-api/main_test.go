@@ -269,9 +269,14 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 	if status != 404 || !strings.Contains(body, `"code":"not_found"`) {
 		t.Errorf("the API listener: %d %s", status, body)
 	}
-	// A login without the catalog: 503, with the class of the failure in the journal.
-	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/api/v1/auth/login", apiPort),
-		"application/x-www-form-urlencoded", strings.NewReader("username=fictional.user&password="+fictionalPassword))
+	// A login without the catalog, from the platform's own page: 503, with the class of the failure in the journal.
+	host := fmt.Sprintf("127.0.0.1:%d", apiPort)
+	req, _ := http.NewRequest("POST", "http://"+host+"/api/v1/auth/login",
+		strings.NewReader("username=fictional.user&password="+fictionalPassword))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "https://"+host)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

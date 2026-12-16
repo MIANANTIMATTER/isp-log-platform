@@ -66,12 +66,15 @@ type env struct {
 	store  *sessions.Store
 	hasher *password.Hasher
 	h      *Handler
+	host   string // the server's address: the Host of every request
 	url    string
 	logs   *syncBuffer
 	users  atomic.Int64
+	mu     sync.Mutex
 	// secrets must never be in a log line or in /metrics; checked when the test ends.
-	mu      sync.Mutex
 	secrets []string
+	// tokens holds each cookie's CSRF token, from its session's answer.
+	tokens map[string]string
 }
 
 func (e *env) secret(s ...string) {
@@ -95,7 +98,8 @@ func serve(t *testing.T, limits sessions.Limits) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{db: db, pool: c.Pool(), store: store, hasher: password.New(4), logs: &syncBuffer{}}
+	e := &env{db: db, pool: c.Pool(), store: store, hasher: password.New(4), logs: &syncBuffer{},
+		tokens: map[string]string{}}
 	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	if e.h, err = New(context.Background(), c.Pool(), store, e.hasher, logger); err != nil {
 		t.Fatal(err)
@@ -115,7 +119,8 @@ func serve(t *testing.T, limits sessions.Limits) *env {
 		t.Fatal(err)
 	}
 	api, _ := srv.Addrs()
-	e.url = "http://" + api.String()
+	e.host = api.String()
+	e.url = "http://" + e.host
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
@@ -199,7 +204,28 @@ func (a answer) session(t *testing.T) sessionView {
 	return v
 }
 
+// do sends a request as the platform's own pages do: from the same origin and, when it may change state, with the
+// CSRF token of the cookie's session, once an answer has given one.
 func (e *env) do(t *testing.T, method, path, cookie string, form url.Values) answer {
+	t.Helper()
+	header := e.ownPage()
+	e.mu.Lock()
+	text := e.tokens[cookie]
+	e.mu.Unlock()
+	if changesState(method) && cookie != "" && text != "" {
+		header.Set(CSRFHeader, text)
+	}
+	return e.send(t, method, path, cookie, form, header)
+}
+
+// ownPage is what a browser sends with a request from the platform's own pages.
+func (e *env) ownPage() http.Header {
+	return http.Header{"Sec-Fetch-Site": {"same-origin"}, "Origin": {"https://" + e.host}}
+}
+
+// send sends a request with these headers, its cookie, its form's type and the client's address, and nothing more.
+// An answer with a new session keeps its CSRF token for do.
+func (e *env) send(t *testing.T, method, path, cookie string, form url.Values, header http.Header) answer {
 	t.Helper()
 	var body io.Reader
 	if form != nil {
@@ -216,6 +242,9 @@ func (e *env) do(t *testing.T, method, path, cookie string, form url.Values) ans
 		req.Header.Set("Cookie", CookieName+"="+cookie)
 	}
 	req.Header.Set("X-Real-IP", browser)
+	for name, values := range header {
+		req.Header[name] = values
+	}
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +254,21 @@ func (e *env) do(t *testing.T, method, path, cookie string, form url.Values) ans
 	if err != nil {
 		t.Fatal(err)
 	}
-	return answer{status: resp.StatusCode, header: resp.Header, body: data}
+	a := answer{status: resp.StatusCode, header: resp.Header, body: data}
+	if set := a.header.Values("Set-Cookie"); a.status == 200 && len(set) == 1 {
+		value, _ := strings.CutPrefix(set[0], CookieName+"=")
+		value, _, _ = strings.Cut(value, ";")
+		var v struct {
+			CSRFToken string `json:"csrf_token"`
+		}
+		if value != "" && json.Unmarshal(data, &v) == nil && v.CSRFToken != "" {
+			e.secret(v.CSRFToken)
+			e.mu.Lock()
+			e.tokens[value] = v.CSRFToken
+			e.mu.Unlock()
+		}
+	}
+	return a
 }
 
 func (e *env) login(t *testing.T, username, secret, cookie string) answer {
@@ -795,6 +838,145 @@ func TestIntegrationAChosenPasswordChange(t *testing.T) {
 	for _, s := range []string{"fictional.user.1 is long", "password1234567890"} {
 		if strings.Contains(e.logs.String(), s) {
 			t.Errorf("the journal holds %q", s)
+		}
+	}
+}
+
+// TestIntegrationCSRF (decision 9): a request that may change state must come from this platform's own pages, by
+// Sec-Fetch-Site and Origin, a login too; with a session it must also send the session's CSRF token, in
+// X-CSRF-Token or a csrf_token form field. A refusal is 403 csrf_failed and changes nothing; each is a journal line
+// and a metric. A safe method is not checked.
+func TestIntegrationCSRF(t *testing.T) {
+	e := serve(t, sessions.Default)
+	id := e.account(t, "fictional.user.1", goodPassword, false, true)
+	creds := url.Values{"username": {"fictional.user.1"}, "password": {goodPassword}}
+	elsewhere := http.Header{"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://elsewhere.example"}}
+	refused := func(name string, a answer) {
+		t.Helper()
+		if a.status != 403 || a.code() != "csrf_failed" || len(a.header.Values("Set-Cookie")) != 0 {
+			t.Errorf("%s: %d %v %s", name, a.status, a.header, a.body)
+		}
+	}
+	with := func(base http.Header, tokens ...string) http.Header {
+		h := base.Clone()
+		for _, v := range tokens {
+			h.Add(CSRFHeader, v)
+		}
+		return h
+	}
+
+	// A login from elsewhere, or without the browser's headers, is refused before the account is read: no hash, no
+	// session, no login line.
+	hashes := e.hashes()
+	for _, c := range []struct {
+		name   string
+		header http.Header
+	}{
+		{"from another site", elsewhere},
+		{"without the browser's headers", http.Header{}},
+		{"from the same site", http.Header{"Sec-Fetch-Site": {"same-site"}, "Origin": {"https://" + e.host}}},
+		{"from another origin", http.Header{"Sec-Fetch-Site": {"same-origin"}, "Origin": {"https://elsewhere.example"}}},
+		{"over plain HTTP", http.Header{"Sec-Fetch-Site": {"same-origin"}, "Origin": {"http://" + e.host}}},
+		{"without Origin", http.Header{"Sec-Fetch-Site": {"same-origin"}}},
+	} {
+		refused("a login "+c.name, e.send(t, "POST", LoginPath, "", creds, c.header))
+	}
+	var rows int
+	e.db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &rows)
+	if e.hashes() != hashes || rows != 0 || len(e.lines(t, "login")) != 0 || len(e.lines(t, "login failed")) != 0 {
+		t.Errorf("a refused login went on: hashes %s then %s, %d sessions", hashes, e.hashes(), rows)
+	}
+
+	// Each answer masks the session's token anew, and every one is the session's.
+	in := e.login(t, "fictional.user.1", goodPassword, "")
+	cookie := in.cookie(t)
+	first := in.session(t).CSRFToken
+	again := e.do(t, "GET", SessionPath, cookie, nil).session(t).CSRFToken
+	e.secret(again)
+	if len(first) != csrfLength || len(again) != csrfLength || first == again {
+		t.Errorf("tokens %q and %q", first, again)
+	}
+	other := e.login(t, "fictional.user.1", goodPassword, "").session(t).CSRFToken
+	if a := e.send(t, "GET", "/full", cookie, nil, elsewhere); a.status != 200 {
+		t.Errorf("a GET from elsewhere is checked: %d %s", a.status, a.body)
+	}
+
+	// A password change without the session's own token changes nothing, and the session goes on.
+	var hash, after string
+	e.db.Scan("SELECT password_hash FROM isp_auth.credentials WHERE user_id = $1", []any{id}, &hash)
+	change := url.Values{"current_password": {goodPassword}, "new_password": {newPassword}}
+	altered := []byte(again)
+	altered[10] = map[bool]byte{true: 'B', false: 'A'}[altered[10] == 'A']
+	for _, c := range []struct {
+		name   string
+		header http.Header
+	}{
+		{"from another site, with the token", with(elsewhere, again)},
+		{"without a token", e.ownPage()},
+		{"with another session's token", with(e.ownPage(), other)},
+		{"with the token altered", with(e.ownPage(), string(altered))},
+		{"with the token twice", with(e.ownPage(), again, again)},
+		{"with an empty token", with(e.ownPage(), "")},
+	} {
+		refused("a password change "+c.name, e.send(t, "POST", PasswordPath, cookie, change, c.header))
+	}
+	e.db.Scan("SELECT password_hash FROM isp_auth.credentials WHERE user_id = $1", []any{id}, &after)
+	if after != hash {
+		t.Error("a refused change changed the password")
+	}
+	if a := e.do(t, "GET", SessionPath, cookie, nil); a.status != 200 {
+		t.Errorf("the session after the refusals: %d %s", a.status, a.body)
+	}
+
+	// The token in a form field, as a plain HTML form sends it.
+	field := url.Values{"current_password": {goodPassword}, "new_password": {newPassword}, "csrf_token": {first}}
+	changed := e.send(t, "POST", PasswordPath, cookie, field, e.ownPage())
+	fresh := changed.cookie(t)
+	token := changed.session(t).CSRFToken
+
+	// The new session has a new secret, so the old session's token does not fit it; a live session's logout needs
+	// its token, from this platform's own pages.
+	refused("a logout with the old session's token", e.send(t, "POST", LogoutPath, fresh, nil, with(e.ownPage(), first)))
+	refused("a logout without a token", e.send(t, "POST", LogoutPath, fresh, nil, e.ownPage()))
+	refused("a logout from another site", e.send(t, "POST", LogoutPath, fresh, nil, with(elsewhere, token)))
+	if a := e.do(t, "GET", SessionPath, fresh, nil); a.status != 200 {
+		t.Errorf("the session after the refused logouts: %d %s", a.status, a.body)
+	}
+	if out := e.send(t, "POST", LogoutPath, fresh, nil, with(e.ownPage(), token)); out.status != 204 ||
+		!strings.Contains(out.header.Get("Set-Cookie"), "Max-Age=0") {
+		t.Errorf("a logout with the token: %d %v", out.status, out.header)
+	}
+	// Once the session has ended there is nothing to protect: a logout without a token only clears the cookie. It
+	// must still come from this platform's own pages.
+	if out := e.send(t, "POST", LogoutPath, fresh, nil, e.ownPage()); out.status != 204 ||
+		!strings.Contains(out.header.Get("Set-Cookie"), "Max-Age=0") {
+		t.Errorf("a logout of an ended session: %d %v", out.status, out.header)
+	}
+	refused("a logout of an ended session from another site", e.send(t, "POST", LogoutPath, fresh, nil, elsewhere))
+
+	// Each refusal is a journal line, naming the account when it had a session, and a metric.
+	lines := e.lines(t, "csrf check failed")
+	count := map[string]int{}
+	for _, line := range lines {
+		reason, _ := line["reason"].(string)
+		count[reason]++
+		user, named := line["user_id"]
+		if line["level"] != "WARN" || line["client"] != browser || line["request_id"] == "" ||
+			named != (reason == "token") || (named && user != id) {
+			t.Errorf("journal line %v", line)
+		}
+	}
+	if len(lines) != 16 || count["fetch_site"] != 6 || count["origin"] != 3 || count["token"] != 7 {
+		t.Errorf("%d journal lines: %v", len(lines), count)
+	}
+	m := e.metrics()
+	for _, want := range []string{`isp_api_csrf_failures_total{reason="fetch_site"} 6`,
+		`isp_api_csrf_failures_total{reason="origin"} 3`, `isp_api_csrf_failures_total{reason="token"} 7`,
+		`isp_api_logins_total{result="ok"} 2`, `isp_api_logins_total{result="failed"} 0`,
+		`isp_api_password_changes_total{result="ok"} 1`, `isp_api_password_changes_total{result="wrong_password"} 0`,
+		`isp_api_logouts_total 1`} {
+		if !strings.Contains(m, want+"\n") {
+			t.Errorf("/metrics has no %s", want)
 		}
 	}
 }
