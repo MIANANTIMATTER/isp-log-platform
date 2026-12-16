@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4b3b1 (the login, logout and session endpoints); next 2.4b3b2 (the password change) after the owner's "go"
+# Handoff: Phase 2, part 2.4b3b2 (the password change); next 2.4b4 (CSRF, throttling and lockout) after the owner's "go"
 
 ## Exact state (16 Dec 2026)
 
@@ -518,7 +518,8 @@
     - **For 2.4b3b (done in 2.4b3b1, `Require`):** `Check` answers a session in any state the table allows, so the
       endpoints must allow everything only to `active`, and only the password change and logout to
       `password_change`; a `pending_second_factor` row (none is made before MFA) must get nothing.
-  - **2.4b3b1 (this part):** the login, logout and session endpoints. Details in ADR 0031, "Built so far",
+  - **2.4b3b1 (`5d23e1a`; CI run 49838104808: every job green, gate and not-gate):** the login, logout and session
+    endpoints. Details in ADR 0031, "Built so far",
     `openapi.yaml` and `docs/runbooks/accounts.md`, section 6.
     - **`internal/auth`:** `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/session`, and
       `Require` for every later endpoint. The route table is now assembled in `cmd/isp-api` (`apiRoutes`), where
@@ -580,6 +581,41 @@
         code or migration changed, and those suites leave out the `api` section, the only part of the schema that
         changed); `make test-rpm` (it reads no schema rule); the fuzz smoke (no parser changed). The UI seed uses
         the owner's container name locally; CI's UI job runs it.
+  - **2.4b3b2 (this part):** the password change. Details in ADR 0031, "Built so far", `openapi.yaml` and
+    `docs/runbooks/accounts.md`, section 6.
+    - **`POST /api/v1/auth/password`** (`internal/auth`): a `password_change` session sends `new_password` alone;
+      an active one also `current_password` (one hash; 403 `wrong_password` changes nothing). The rules of 2.4b1
+      apply (400 `password_rejected`, naming the rule).
+    - **`sessions.Replace`** now takes the asking session's token and refuses (`ErrEnded`, nothing changed) unless
+      it is a live session of the account, checked after the sessions' lock, so a change from another browser
+      meanwhile is never undone. In its transaction `accounts.SetPassword` stores the hash, clears must-change,
+      sets `password_changed_at` and ends the account's unused tokens; then every session of the account ends as
+      `password_changed` and a new, active one starts, whose cookie is the answer's.
+    - **New:** two error codes (`wrong_password`, `password_rejected`), `isp_api_password_changes_total{result}`,
+      and the journal lines `password changed` and `password change refused`.
+    - **Tests against PostgreSQL:**
+      - **2 in `internal/auth`:** the forced change after a token (a refused short password, then the change: the
+        asking session over, a new active one, the hash, must-change cleared, every token ended, the new password
+        logging in); the chosen change (no current password, a wrong one costing one hash and changing nothing,
+        two rule refusals, then the change: both of the account's sessions over, another account's not, the old
+        password refused, the new one logging in, the metrics and journal lines, nothing typed in the journal);
+      - **`internal/sessions`:** `Replace` refused for another account's session, an ended one, none and a
+        malformed one, changing nothing;
+      - **the binary:** a token login, the forced change, the old session over, logout, and a login with the new
+        password, with the series and the journal lines in order.
+    - **Deliberate breaks: 11, all caught** (one rebuilt so it compiled): the current password not required or
+      not checked; the rules not applied; the account's sessions kept; unused tokens kept; must-change kept; the
+      new session keeping the old state; an ended or another account's session allowed to change; no new cookie;
+      the new password in the journal.
+    - **Local tests before the push (16 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 99 of 99 (63 Rust, and `isp-api`'s 36, 2 of them new and two extended);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no config, schema, migration or Rust code changed, so the static binaries are
+        the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. The UI seed uses the owner's container name
+        locally; CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

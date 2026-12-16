@@ -73,11 +73,14 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
 
-## 6. Logins and sessions (part 2.4b3b1)
+## 6. Logins, sessions and password changes (parts 2.4b3b1 and 2.4b3b2)
 
 - **A login** sends a username and a password; a one-time token from this command goes in the password field and
   works once. A session after a token, or after a password that must be changed, allows only setting a new
   password and logging out.
+- **A password change** (part 2.4b3b2) ends every session of the account and every one-time token not yet used,
+  and gives the browser a new session. A chosen change needs the current password; the forced one after a token
+  does not.
 - **Limits** (`platform.yaml`, `api` section): `session_idle_minutes` (30), `session_absolute_hours` (8),
   `sessions_per_user` (3: a further login ends the account's oldest session) and `sessions_max` (30: a further
   login is refused with `sessions_full`, and nobody's session is ended for it).
@@ -91,6 +94,9 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `login failed` | warn | `reason` (`unknown_account`, `not_active`, `wrong_password`), `user_id` when the username named an account, `client` |
 | `login refused: the platform has as many sessions as it allows` | warn | `user_id`, `client` |
 | `logout` | info | `user_id` |
+| `password changed` | info | `user_id`, `forced` (true after a token or a password that must be changed), `client` |
+| `password change refused` | warn for `wrong_current_password`, info for `rule` (then `rule`: `too_short`, `too_long`, `not_text`, `contains_username`, `too_common`) | `reason`, `user_id`, `client` |
+| `password change: the account database cannot be used` | error | `reason`, as for a login |
 | `login: the account database cannot be used` | error | `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5) |
 
 - **`client`** is the browser's address as nginx passes it in `X-Real-IP` (set from part 2.10a), otherwise the

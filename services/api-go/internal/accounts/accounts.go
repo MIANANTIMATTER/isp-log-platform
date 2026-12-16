@@ -120,6 +120,23 @@ func Rehash(ctx context.Context, tx pgx.Tx, userID, old, stronger string) error 
 	return refusal(err)
 }
 
+// SetPassword stores hash, an Argon2id PHC string of a new password, as the account's password, in tx: the password
+// need not be changed any more, and every one-time token of the account not yet used ends. An account without
+// credentials gets them. The caller checks the new password's rules and, for an active session, the current
+// password first; internal/sessions' Replace, in whose transaction it runs, checks that the session asking is
+// still live.
+func SetPassword(ctx context.Context, tx pgx.Tx, userID, hash string) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO isp_auth.credentials (user_id, password_hash, must_change_password,
+			password_changed_at) VALUES ($1, $2, false, now())
+		ON CONFLICT (user_id) DO UPDATE SET password_hash = excluded.password_hash, must_change_password = false,
+			password_changed_at = now(), updated_at = now()`, userID, hash); err != nil {
+		return refusal(err)
+	}
+	_, err := tx.Exec(ctx, "UPDATE isp_auth.one_time_tokens SET ended_at = now() WHERE user_id = $1 AND ended_at IS NULL",
+		userID)
+	return refusal(err)
+}
+
 // CheckUsername refuses a username that migration 1 would refuse, before anything is changed.
 func CheckUsername(username string) error {
 	if !usernames.MatchString(username) {

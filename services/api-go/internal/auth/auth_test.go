@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"isp-log-platform/services/api-go/internal/password"
 	"isp-log-platform/services/api-go/internal/sessions"
 )
 
@@ -218,18 +219,20 @@ func TestTheRoutes(t *testing.T) {
 	for _, r := range Routes(nil) {
 		got = append(got, r.Method+" "+r.Path)
 	}
-	want := "POST /api/v1/auth/login, POST /api/v1/auth/logout, GET /api/v1/auth/session"
+	want := "POST /api/v1/auth/login, POST /api/v1/auth/logout, GET /api/v1/auth/session, POST /api/v1/auth/password"
 	if strings.Join(got, ", ") != want {
 		t.Errorf("routes %v", got)
 	}
 }
 
-// TestTheSeriesAreAFixedList: the logins' and logouts' series, whatever happened.
+// TestTheSeriesAreAFixedList: the logins', logouts' and password changes' series, whatever happened; and a journal
+// name for every rule of a new password.
 func TestTheSeriesAreAFixedList(t *testing.T) {
 	h := &Handler{}
 	h.logins[loginOK].Add(2)
 	h.logins[loginFailedResult].Add(3)
 	h.logouts.Add(1)
+	h.changes[changeRejected].Add(4)
 	var b strings.Builder
 	h.WriteMetrics(&b)
 	want := `isp_api_logins_total{result="ok"} 2
@@ -237,8 +240,18 @@ isp_api_logins_total{result="failed"} 3
 isp_api_logins_total{result="full"} 0
 isp_api_logins_total{result="error"} 0
 isp_api_logouts_total 1
+isp_api_password_changes_total{result="ok"} 0
+isp_api_password_changes_total{result="wrong_password"} 0
+isp_api_password_changes_total{result="rejected"} 4
+isp_api_password_changes_total{result="error"} 0
 `
 	if b.String() != want {
 		t.Errorf("metrics:\n%s", b.String())
+	}
+	for _, err := range []error{password.ErrTooShort, password.ErrLong, password.ErrNotText, password.ErrIsUsername,
+		password.ErrCommon} {
+		if rules[err] == "" {
+			t.Errorf("no name for %v", err)
+		}
 	}
 }

@@ -419,8 +419,9 @@ loopback, because TLS is not built yet.
 | `isp_api_password_hashes_total`, `isp_api_password_hash_seconds_total` | Hashes computed and the time they took; the second over the first is the time per hash, which ADR 0031 targets at 0.2 to 0.5 s (measured on the pilot, 2.10d). One at the start: the hash an unknown account's login is checked against |
 | `isp_api_logins_total{result}` | Login attempts (part 2.4b3b1): `ok`; `failed` (any wrong username, password or token, or an account not active, all with one answer); `full` (refused at `api.sessions_max`); `error` (the account database could not be used). The journal's `login failed` lines give each failure's reason and account id, never what was typed. A rising `failed` is a guessing run until throttling (2.4b4) |
 | `isp_api_logouts_total` | Logouts that ended a session |
+| `isp_api_password_changes_total{result}` | Password changes (part 2.4b3b2): `ok`; `wrong_password` (the current password was wrong); `rejected` (the new one broke a rule); `error` (the account database could not be used) |
 | `isp_api_sessions_limit{per}` | `user` is `api.sessions_per_user`, `platform` is `api.sessions_max` |
-| `isp_api_sessions_started_total` | Sessions started by logins (and from 2.4b3b2 by password changes) |
+| `isp_api_sessions_started_total` | Sessions started by logins and by password changes |
 | `isp_api_sessions_refused_total{reason="full"}` | Sessions refused at `api.sessions_max`. More than now and then: raise it, or look for one account logging in again and again |
 | `isp_api_sessions_ended_total{reason}` | Sessions this process ended: `logout`, `replaced` (the browser logged in again), `limit` (an account's oldest beyond `api.sessions_per_user`), `password_changed`, `disabled` (seen at the account's next use). Expiry is not counted here; `recovered` is ended by `isp-api bootstrap-admin --recover` |
 | `isp_api_session_checks_total{result}` | Requests that sent a session cookie: `ok`, `none` (no such session, or a malformed cookie), `ended`, `expired` |

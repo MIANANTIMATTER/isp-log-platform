@@ -160,25 +160,40 @@ func (s *Store) Limits() Limits { return s.limits }
 // refused with ErrFull when the platform has Total, and then nothing is changed.
 func (s *Store) Start(ctx context.Context, userID string, state State, client netip.Addr, old string,
 	also func(pgx.Tx) error) (Session, error) {
-	return s.start(ctx, userID, -1, state, client, old, also)
+	return s.start(ctx, userID, -1, state, client, old, "", also)
 }
 
-// Replace ends every session of userID for why, and starts a new one, in one transaction that first runs also
-// (nil for none), such as a password change's update. It is how an account gets a new session id: at a password
-// change, and later at a change of its privileges.
-func (s *Store) Replace(ctx context.Context, userID string, why EndReason, state State, client netip.Addr,
+// Replace is how an account gets a new session id from one of its sessions, such as at a password change: in one
+// transaction it checks that current, the token of the session asking, is still a live session of userID (otherwise
+// ErrEnded, and nothing is changed: another change may have ended it meanwhile), runs also (nil for none), ends
+// every session of the account for why, and starts a new one.
+func (s *Store) Replace(ctx context.Context, current, userID string, why EndReason, state State, client netip.Addr,
 	also func(pgx.Tx) error) (Session, error) {
-	return s.start(ctx, userID, why, state, client, "", also)
+	if !token.Valid(current) {
+		return Session{}, ErrEnded
+	}
+	return s.start(ctx, userID, why, state, client, "", current, also)
 }
 
-// start is Start (why -1, which ends none of the account's sessions) and Replace.
-func (s *Store) start(ctx context.Context, userID string, why EndReason, state State, client netip.Addr, old string,
-	also func(pgx.Tx) error) (Session, error) {
+// start is Start (why -1, which ends none of the account's sessions, and no current session) and Replace.
+func (s *Store) start(ctx context.Context, userID string, why EndReason, state State, client netip.Addr, old,
+	current string, also func(pgx.Tx) error) (Session, error) {
 	var sess Session
 	var replaced, replacedOld, limited int64
 	err := inTx(ctx, s.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(LockKey)); err != nil {
 			return err
+		}
+		if current != "" {
+			var live bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM isp_auth.sessions WHERE session_sha256 = $1
+				AND user_id = $2 AND ended_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now())`,
+				token.Sum(current), userID).Scan(&live); err != nil {
+				return err
+			}
+			if !live {
+				return ErrEnded
+			}
 		}
 		var status string
 		err := tx.QueryRow(ctx, "SELECT username, status FROM isp_catalog.users WHERE user_id = $1", userID).

@@ -1,15 +1,15 @@
-// Package auth is isp-api's login, logout and session endpoints (ADR 0031 decisions 1, 3, 7 and 8; part 2.4b3b1),
-// and Require, which every other endpoint goes through.
+// Package auth is isp-api's login, logout, session and password endpoints (ADR 0031 decisions 1 to 3, 7 and 8;
+// parts 2.4b3b1 and 2.4b3b2), and Require, which every other endpoint goes through.
 //
 // A login sends a username and a password as an HTML form; the password may instead be a one-time token from
 // isp-api bootstrap-admin. A login with a token, or with a password that must be changed, gets a session that
-// allows only its own answer, logout and the password change (part 2.4b3b2). Every login attempt costs one Argon2id
+// allows only its own answer, logout and the password change. Every login attempt costs one Argon2id
 // hash, also for an unknown account or one without a password, and every failure has one answer, so neither the
 // answer nor its time tells whether an account exists. Throttling and lockout come in part 2.4b4.
 //
 // The session's token is only in the cookie __Host-isp_session (Secure, HttpOnly, SameSite=Strict, Path=/, no
 // Domain). A login always makes a new session with a new token, never one the browser chose, and ends the session
-// the browser sent, if any.
+// the browser sent, if any. A password change ends every session of the account and gives a new one.
 //
 // Journal lines name the account by its id, never by what was typed: a failed login's line has no username,
 // because people type passwords into that field. No line, error or metric holds a password or a token.
@@ -45,9 +45,10 @@ const CookieName = "__Host-isp_session"
 
 // The endpoints' paths.
 const (
-	LoginPath   = "/api/v1/auth/login"
-	LogoutPath  = "/api/v1/auth/logout"
-	SessionPath = "/api/v1/auth/session"
+	LoginPath    = "/api/v1/auth/login"
+	LogoutPath   = "/api/v1/auth/logout"
+	SessionPath  = "/api/v1/auth/session"
+	PasswordPath = "/api/v1/auth/password"
 )
 
 // formType is the only body a login takes: what an HTML form and HTMX send.
@@ -75,7 +76,26 @@ const (
 	notAForm          = "the body must be " + formType
 	formNotRead       = "the form cannot be read"
 	oneUsernamePasswd = "the form must have one username and one password"
+	passwordForm      = "the form must have one new_password, and one current_password for an active session"
+	wrongCurrent      = "the current password is not right"
 )
+
+// The results of a password change, for /metrics.
+const (
+	changeOK = iota
+	changeWrongPassword
+	changeRejected
+	changeError
+	numChangeResults
+)
+
+var changeResults = [numChangeResults]string{"ok", "wrong_password", "rejected", "error"}
+
+// rules names each rule of a new password for the journal.
+var rules = map[error]string{
+	password.ErrTooShort: "too_short", password.ErrLong: "too_long", password.ErrNotText: "not_text",
+	password.ErrIsUsername: "contains_username", password.ErrCommon: "too_common",
+}
 
 // The results of a login, for /metrics.
 const (
@@ -99,6 +119,7 @@ type Handler struct {
 	dummy   string
 	logins  [numLoginResults]atomic.Uint64
 	logouts atomic.Uint64
+	changes [numChangeResults]atomic.Uint64
 }
 
 // New returns a Handler. It computes one hash, the dummy one.
@@ -121,6 +142,7 @@ func Routes(h *Handler) []server.Route {
 		{Method: http.MethodPost, Path: LoginPath, Handler: h.login},
 		{Method: http.MethodPost, Path: LogoutPath, Handler: h.logout},
 		{Method: http.MethodGet, Path: SessionPath, Handler: h.Require(Settling, h.session)},
+		{Method: http.MethodPost, Path: PasswordPath, Handler: h.Require(Settling, h.changePassword)},
 	}
 }
 
@@ -259,8 +281,11 @@ func (h *Handler) refuse(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) unavailable(w http.ResponseWriter, r *http.Request, what string, err error) {
-	if what == "login" {
+	switch what {
+	case "login":
 		h.logins[loginError].Add(1)
+	case "password change":
+		h.changes[changeError].Add(1)
 	}
 	if errors.Is(err, context.Canceled) {
 		return // the client went away
@@ -287,6 +312,80 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) session(w http.ResponseWriter, _ *http.Request, s sessions.Session) {
 	server.WriteJSON(w, http.StatusOK, view(s))
+}
+
+// changePassword sets a new password for the session's account: the forced change after a one-time token or a
+// password that must be changed, or a chosen one, which needs the current password. The new password must pass
+// the rules (internal/password). Every session of the account then ends, as do its unused one-time tokens, and
+// the answer is a new session with a new cookie.
+func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessions.Session) {
+	form, ok := readForm(w, r)
+	if !ok {
+		return
+	}
+	newPassword, okNew := single(form, "new_password")
+	current, okCurrent := single(form, "current_password")
+	if !okNew || (s.State == sessions.Active && !okCurrent) {
+		server.WriteError(w, r, "invalid_request", passwordForm)
+		return
+	}
+	ctx, client := r.Context(), clientAddress(r)
+	if s.State == sessions.Active {
+		acct, err := accounts.FindLogin(ctx, h.db, s.Username)
+		if err != nil && !errors.Is(err, accounts.ErrNoSuchUser) {
+			h.unavailable(w, r, "password change", err)
+			return
+		}
+		mine := err == nil && acct.UserID == s.UserID && acct.PasswordHash != ""
+		stored := h.dummy
+		if mine {
+			stored = acct.PasswordHash
+		}
+		match, _, err := h.hasher.Verify(ctx, current, stored)
+		switch {
+		case errors.Is(err, password.ErrTooLong), errors.Is(err, password.ErrStoredHash):
+			match = false
+		case err != nil:
+			h.unavailable(w, r, "password change", err)
+			return
+		}
+		if !mine || !match {
+			h.changes[changeWrongPassword].Add(1)
+			h.logger.Warn("password change refused", "request_id", server.RequestID(r), "reason", "wrong_current_password",
+				"user_id", s.UserID, "client", addressText(client))
+			server.WriteError(w, r, "wrong_password", wrongCurrent)
+			return
+		}
+	}
+	if err := password.Check(newPassword, s.Username); err != nil {
+		h.changes[changeRejected].Add(1)
+		h.logger.Info("password change refused", "request_id", server.RequestID(r), "reason", "rule",
+			"rule", rules[err], "user_id", s.UserID, "client", addressText(client))
+		server.WriteError(w, r, "password_rejected", err.Error())
+		return
+	}
+	hash, err := h.hasher.Hash(ctx, newPassword)
+	if err != nil {
+		h.unavailable(w, r, "password change", err)
+		return
+	}
+	fresh, err := h.store.Replace(ctx, cookieToken(r), s.UserID, sessions.PasswordChanged, sessions.Active, client,
+		func(tx pgx.Tx) error { return accounts.SetPassword(ctx, tx, s.UserID, hash) })
+	switch {
+	case errors.Is(err, sessions.ErrEnded), errors.Is(err, sessions.ErrNotActive):
+		// Ended, or its account disabled, since Require read it.
+		clearCookie(w)
+		server.WriteError(w, r, "session_expired", sessionOver)
+		return
+	case err != nil:
+		h.unavailable(w, r, "password change", err)
+		return
+	}
+	h.changes[changeOK].Add(1)
+	h.logger.Info("password changed", "request_id", server.RequestID(r), "user_id", s.UserID,
+		"forced", s.State == sessions.PasswordChange, "client", addressText(client))
+	setCookie(w, fresh.Token)
+	server.WriteJSON(w, http.StatusOK, view(fresh))
 }
 
 // Require serves next only for a request with a session that access allows. Without one it answers 401
@@ -328,12 +427,15 @@ func (h *Handler) Require(access Access, next func(http.ResponseWriter, *http.Re
 	}
 }
 
-// WriteMetrics writes the logins' and logouts' series; every label value comes from a fixed list.
+// WriteMetrics writes the logins', logouts' and password changes' series; every label value comes from a fixed list.
 func (h *Handler) WriteMetrics(w io.Writer) {
 	for i, result := range loginResults {
 		_, _ = io.WriteString(w, `isp_api_logins_total{result="`+result+`"} `+strconv.FormatUint(h.logins[i].Load(), 10)+"\n")
 	}
 	_, _ = io.WriteString(w, "isp_api_logouts_total "+strconv.FormatUint(h.logouts.Load(), 10)+"\n")
+	for i, result := range changeResults {
+		_, _ = io.WriteString(w, `isp_api_password_changes_total{result="`+result+`"} `+strconv.FormatUint(h.changes[i].Load(), 10)+"\n")
+	}
 }
 
 // readForm reads a form body: refused with 400 unless it is application/x-www-form-urlencoded (UTF-8) and can be

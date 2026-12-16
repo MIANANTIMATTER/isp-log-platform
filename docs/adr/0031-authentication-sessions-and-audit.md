@@ -138,6 +138,19 @@
       warning when the cap refuses a login. Never a password, a token or a typed username.
     - **Old rows:** sessions that ended or expired more than 24 hours ago are removed every 10 minutes; logins and
       logouts are kept by the audit (2.5), not by these rows.
+  - **2.4b3b2 (16 Dec 2026), decisions 2, 3 and 8's password change** (`POST /api/v1/auth/password`):
+    - **Who may:** a `password_change` session (after a one-time token, or a password that must be changed) with
+      the new password alone; an active session only with the current password too (403 `wrong_password`, one
+      hash, nothing changed). Not asked again after a token: the token already proved who is asking.
+    - **The new password** must pass decision 2's rules (400 `password_rejected`, whose message names the rule;
+      the journal names it too, never the password). It is not compared with the old one.
+    - **In one transaction, after the sessions' lock:** the session asking must still be live (otherwise 401
+      `session_expired` and nothing changes, so a change from another browser meanwhile is never undone); the
+      password is stored and no longer must change; every one-time token of the account not yet used ends;
+      every session of the account ends as `password_changed`; and a new, active session starts, whose cookie is
+      the answer's (decision 8's new id at a password change).
+    - **The journal:** `password changed` (`forced` true after a token or a must-change password) and `password
+      change refused` (a wrong current password, or the rule), with the account's id and the client.
 
 ## Context
 

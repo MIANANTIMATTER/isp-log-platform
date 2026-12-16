@@ -637,3 +637,164 @@ func TestIntegrationWithoutTheAccountTables(t *testing.T) {
 		t.Errorf("metrics %s", e.metrics())
 	}
 }
+
+// newPassword passes the rules for a new password (internal/password).
+const newPassword = "amber kettle drifts past nine owls"
+
+func (e *env) change(t *testing.T, cookie string, form url.Values) answer {
+	t.Helper()
+	return e.do(t, "POST", PasswordPath, cookie, form)
+}
+
+// TestIntegrationTheForcedPasswordChange: after a one-time token, the new password alone is enough; it must pass
+// the rules; then the session is a new, active one, every unused token of the account has ended, and the new
+// password logs in.
+func TestIntegrationTheForcedPasswordChange(t *testing.T) {
+	e := serve(t, sessions.Default)
+	tok, err := accounts.Bootstrap(context.Background(), e.pool, "fictional.admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.secret(tok.Text, newPassword)
+	// Another token of the account, not yet used: it must end with the change.
+	e.db.Exec(`INSERT INTO isp_auth.one_time_tokens (token_sha256, user_id, purpose, expires_at)
+		VALUES (sha256('fictional other token'), '` + tok.UserID + `', 'reset', now() + interval '10 minutes')`)
+	first := e.login(t, "fictional.admin", tok.Text, "").cookie(t)
+	e.secret(first)
+	if a := e.change(t, first, url.Values{"current_password": {"x"}}); a.status != 400 || a.code() != "invalid_request" {
+		t.Errorf("no new password: %d %s", a.status, a.body)
+	}
+	a := e.change(t, first, url.Values{"new_password": {"too short"}})
+	if a.status != 400 || a.code() != "password_rejected" || !strings.Contains(string(a.body), "at least 15 characters") ||
+		strings.Contains(string(a.body), "too short") || a.header.Get("Set-Cookie") != "" {
+		t.Errorf("a short password: %d %s", a.status, a.body)
+	}
+	if s := e.do(t, "GET", SessionPath, first, nil).session(t); s.State != "password_change" {
+		t.Errorf("after a refused change: %+v", s)
+	}
+	changed := e.change(t, first, url.Values{"new_password": {newPassword}})
+	got := changed.session(t)
+	second := changed.cookie(t)
+	e.secret(second)
+	if second == first || got.State != "active" || got.UserID != tok.UserID {
+		t.Errorf("after the change: %+v", got)
+	}
+	if s := e.do(t, "GET", SessionPath, first, nil); s.status != 401 || s.code() != "session_expired" {
+		t.Errorf("the session that asked: %d %s", s.status, s.body)
+	}
+	if full := e.do(t, "GET", "/full", second, nil); full.status != 200 {
+		t.Errorf("the new session on a full route: %d", full.status)
+	}
+	var stored string
+	var must, changedAt bool
+	var live int
+	e.db.Scan(`SELECT password_hash, must_change_password, password_changed_at IS NOT NULL,
+			(SELECT count(*) FROM isp_auth.one_time_tokens WHERE ended_at IS NULL)
+		FROM isp_auth.credentials WHERE user_id = $1`, []any{tok.UserID}, &stored, &must, &changedAt, &live)
+	if ok, _, err := e.hasher.Verify(context.Background(), newPassword, stored); !ok || err != nil || must || !changedAt || live != 0 {
+		t.Errorf("credentials: match %t %v, must change %t, changed at %t, %d live tokens", ok, err, must, changedAt, live)
+	}
+	if s := e.login(t, "fictional.admin", newPassword, "").session(t); s.State != "active" {
+		t.Errorf("a login with the new password: %+v", s)
+	}
+	lines := e.lines(t, "password changed")
+	if len(lines) != 1 || lines[0]["user_id"] != tok.UserID || lines[0]["forced"] != true || lines[0]["client"] != browser {
+		t.Errorf("journal %v", lines)
+	}
+	refused := e.lines(t, "password change refused")
+	if len(refused) != 1 || refused[0]["rule"] != "too_short" || refused[0]["reason"] != "rule" {
+		t.Errorf("journal %v", refused)
+	}
+	if strings.Contains(e.logs.String(), "too short") {
+		t.Error("the refused password is in the journal")
+	}
+}
+
+// TestIntegrationAChosenPasswordChange: an active session needs the current password; a wrong one changes
+// nothing; afterwards every session of the account has ended, another account's has not, and only the new password
+// logs in.
+func TestIntegrationAChosenPasswordChange(t *testing.T) {
+	e := serve(t, sessions.Default)
+	id := e.account(t, "fictional.user.1", goodPassword, false, true)
+	e.account(t, "fictional.user.2", otherPassword, false, true)
+	e.secret(newPassword)
+	mine := []string{e.login(t, "fictional.user.1", goodPassword, "").cookie(t), e.login(t, "fictional.user.1", goodPassword, "").cookie(t)}
+	theirs := e.login(t, "fictional.user.2", otherPassword, "").cookie(t)
+	e.secret(append(mine, theirs)...)
+	if a := e.change(t, mine[0], url.Values{"new_password": {newPassword}}); a.status != 400 || a.code() != "invalid_request" {
+		t.Errorf("no current password: %d %s", a.status, a.body)
+	}
+	before := e.hashes()
+	wrong := e.change(t, mine[0], url.Values{"current_password": {otherPassword}, "new_password": {newPassword}})
+	if wrong.status != 403 || wrong.code() != "wrong_password" || wrong.header.Get("Set-Cookie") != "" {
+		t.Errorf("a wrong current password: %d %s", wrong.status, wrong.body)
+	}
+	var b, n int
+	fmt.Sscan(before, &b)
+	fmt.Sscan(e.hashes(), &n)
+	if n-b != 1 {
+		t.Errorf("a wrong current password cost %d hashes", n-b)
+	}
+	for _, c := range []struct{ name, password, want string }{
+		{"the username in it", "my fictional.user.1 is long enough", "must not contain the username"},
+		{"too common", "password1234567890", "too common"},
+	} {
+		a := e.change(t, mine[0], url.Values{"current_password": {goodPassword}, "new_password": {c.password}})
+		if a.status != 400 || a.code() != "password_rejected" || !strings.Contains(string(a.body), c.want) {
+			t.Errorf("%s: %d %s", c.name, a.status, a.body)
+		}
+	}
+	for _, c := range mine {
+		if s := e.do(t, "GET", SessionPath, c, nil); s.status != 200 {
+			t.Errorf("a refused change ended a session: %d", s.status)
+		}
+	}
+	changed := e.change(t, mine[0], url.Values{"current_password": {goodPassword}, "new_password": {newPassword}})
+	fresh := changed.cookie(t)
+	e.secret(fresh)
+	if s := changed.session(t); s.State != "active" || s.UserID != id {
+		t.Errorf("after the change: %+v", s)
+	}
+	for i, c := range mine {
+		if s := e.do(t, "GET", SessionPath, c, nil); s.status != 401 || s.code() != "session_expired" {
+			t.Errorf("the account's session %d: %d %s", i, s.status, s.body)
+		}
+	}
+	if s := e.do(t, "GET", SessionPath, theirs, nil); s.status != 200 {
+		t.Errorf("another account's session: %d", s.status)
+	}
+	if s := e.do(t, "GET", SessionPath, fresh, nil); s.status != 200 {
+		t.Errorf("the new session: %d", s.status)
+	}
+	if a := e.login(t, "fictional.user.1", goodPassword, ""); a.status != 401 {
+		t.Errorf("the old password: %d", a.status)
+	}
+	if s := e.login(t, "fictional.user.1", newPassword, "").session(t); s.State != "active" {
+		t.Errorf("the new password: %+v", s)
+	}
+	var ended int
+	e.db.Scan("SELECT count(*) FROM isp_auth.sessions WHERE end_reason = 'password_changed'", nil, &ended)
+	if ended != 2 {
+		t.Errorf("%d sessions ended as password_changed", ended)
+	}
+	for _, want := range []string{`isp_api_password_changes_total{result="ok"} 1`,
+		`isp_api_password_changes_total{result="wrong_password"} 1`, `isp_api_password_changes_total{result="rejected"} 2`,
+		`isp_api_sessions_ended_total{reason="password_changed"} 2`} {
+		if !strings.Contains(e.metrics(), want+"\n") {
+			t.Errorf("/metrics has no %s", want)
+		}
+	}
+	lines := e.lines(t, "password changed")
+	if len(lines) != 1 || lines[0]["forced"] != false {
+		t.Errorf("journal %v", lines)
+	}
+	if refused := e.lines(t, "password change refused"); len(refused) != 3 || refused[0]["reason"] != "wrong_current_password" ||
+		refused[1]["rule"] != "contains_username" || refused[2]["rule"] != "too_common" {
+		t.Errorf("journal %v", refused)
+	}
+	for _, s := range []string{"fictional.user.1 is long", "password1234567890"} {
+		if strings.Contains(e.logs.String(), s) {
+			t.Errorf("the journal holds %q", s)
+		}
+	}
+}

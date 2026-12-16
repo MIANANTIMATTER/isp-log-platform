@@ -396,7 +396,8 @@ func TestIntegrationALoginEndsTheBrowsersSession(t *testing.T) {
 }
 
 // TestIntegrationReplaceGivesANewID: every session of the account ends and one new one starts, in one transaction
-// with the caller's own change; if that fails, nothing changes.
+// with the caller's own change; if that fails, or the asking session is not a live one of the account, nothing
+// changes.
 func TestIntegrationReplaceGivesANewID(t *testing.T) {
 	db, _, store := open(t, Default)
 	ctx := context.Background()
@@ -419,20 +420,42 @@ func TestIntegrationReplaceGivesANewID(t *testing.T) {
 		}
 		return errors.New("fictional: the caller's change failed")
 	}
-	if _, err := store.Replace(ctx, user, PasswordChanged, Active, client, failing); err == nil {
+	if _, err := store.Replace(ctx, old[0].Token, user, PasswordChanged, Active, client, failing); err == nil {
 		t.Fatal("a failed change was committed")
+	}
+	const other = "00000000-0000-4000-8000-000000000099"
+	db.Exec("INSERT INTO isp_catalog.users (user_id, username) VALUES ('" + other + "', 'fictional.user.99')")
+	theirs, err := store.Start(ctx, other, Active, client, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, err := store.Start(ctx, user, Active, client, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.End(ctx, ended.Token, Logout); err != nil {
+		t.Fatal(err)
+	}
+	for name, current := range map[string]string{"another account's session": theirs.Token,
+		"an ended session": ended.Token, "no session": "", "a malformed token": "x"} {
+		if _, err := store.Replace(ctx, current, user, PasswordChanged, Active, client, addCredentials); !errors.Is(err, ErrEnded) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := store.End(ctx, theirs.Token, Logout); err != nil {
+		t.Fatal(err)
 	}
 	var credentials int
 	db.Scan("SELECT count(*) FROM isp_auth.credentials", nil, &credentials)
-	if got := live(t, db); got != "live 2; ended: " || credentials != 0 {
-		t.Errorf("after the failed change: %s, %d credentials", got, credentials)
+	if got := live(t, db); got != "live 2; ended: logout 2" || credentials != 0 {
+		t.Errorf("after the failed changes: %s, %d credentials", got, credentials)
 	}
-	fresh, err := store.Replace(ctx, user, PasswordChanged, Active, client, addCredentials)
+	fresh, err := store.Replace(ctx, old[1].Token, user, PasswordChanged, Active, client, addCredentials)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db.Scan("SELECT count(*) FROM isp_auth.credentials", nil, &credentials)
-	if got := live(t, db); got != "live 1; ended: password_changed 2" || credentials != 1 {
+	if got := live(t, db); got != "live 1; ended: logout 2, password_changed 2" || credentials != 1 {
 		t.Errorf("after the change: %s, %d credentials", got, credentials)
 	}
 	for _, sess := range old {

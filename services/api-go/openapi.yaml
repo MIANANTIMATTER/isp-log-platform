@@ -1,4 +1,5 @@
-# isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
+# isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1, the password change from
+# 2.4b3b2). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
 # added to the server without being described here, or described here without being served, and when an error
 # code is missing from components.schemas.Error.
 openapi: 3.1.0
@@ -9,8 +10,9 @@ info:
   description: |
     Two loopback listeners (ADR 0002, ADR 0031):
 
-    - **api.listen** (`127.0.0.1:9660` in the example config) serves the API to nginx: the login, logout and
-      session endpoints below (part 2.4b3b1); every other path answers 404 `not_found` in the error format below.
+    - **api.listen** (`127.0.0.1:9660` in the example config) serves the API to nginx: the login, logout,
+      session and password endpoints below (parts 2.4b3b1 and 2.4b3b2); every other path answers 404 `not_found`
+      in the error format below.
       No other endpoint is ever served without a session and an authorization check (ADR 0031).
     - **api.metrics_listen** (`127.0.0.1:9650`) serves `/metrics`, `/health` and `/ready` to isp-monitor in plain
       text (docs/runbooks/metrics.md). It is never proxied by nginx.
@@ -25,7 +27,7 @@ info:
     `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`), which holds the session's token; the database keeps
     only its SHA-256. A session ends after `api.session_idle_minutes` without use and `api.session_absolute_hours`
     after its login. A session in state `password_change` (after a login with a one-time token, or with a password
-    that must be changed) gets only its own answer, logout and the password change (part 2.4b3b2); every other
+    that must be changed) gets only its own answer, logout and the password change; every other
     endpoint answers it 403 `password_change_required`. A request whose session ended or expired is answered 401
     `session_expired` and the cookie is cleared.
 servers:
@@ -74,6 +76,41 @@ paths:
           headers:
             X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
             Set-Cookie: {$ref: "#/components/headers/ClearSessionCookie"}
+        "503": {$ref: "#/components/responses/Error"}
+  /api/v1/auth/password:
+    post:
+      operationId: changePassword
+      summary: >-
+        Set a new password for the cookie's account: the forced change of a `password_change` session, or a chosen
+        one, which needs `current_password`.
+      description: >-
+        The new password must have 15 to 128 characters and no control characters, must not contain the username,
+        and must not be guessable (400 `password_rejected`, whose message names the rule). A wrong current password
+        is 403 `wrong_password` and changes nothing. Afterwards every session of the account has ended, as has
+        every one-time token not yet used, and the answer and the cookie are a new, active session. A session that
+        ended meanwhile, for instance by a change from another browser, is answered 401 `session_expired` and
+        changes nothing.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [new_password]
+              properties:
+                new_password: {type: string, description: "Exactly once."}
+                current_password: {type: string, description: "Exactly once, for an active session; not asked for a password_change one."}
+      responses:
+        "200":
+          description: Changed. The answer and the cookie are the new session's.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
+            Set-Cookie: {$ref: "#/components/headers/SetSessionCookie"}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Session"}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
         "503": {$ref: "#/components/responses/Error"}
   /api/v1/auth/session:
     get:
@@ -191,9 +228,11 @@ components:
                 (over api.max_request_bytes), busy 503 (api.max_connections open; Retry-After), internal 500;
                 login_failed 401 (every failed login), unauthenticated 401 (no session), session_expired 401
                 (the session ended or expired), password_change_required 403, sessions_full 503
-                (api.sessions_max), unavailable 503 (the account database cannot be used).
+                (api.sessions_max), unavailable 503 (the account database cannot be used); wrong_password 403 (the
+                current password at a change), password_rejected 400 (a new password the rules refuse).
               enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal, login_failed,
-                unauthenticated, session_expired, password_change_required, sessions_full, unavailable]
+                unauthenticated, session_expired, password_change_required, sessions_full, unavailable,
+                wrong_password, password_rejected]
             message: {type: string}
   responses:
     Error:
