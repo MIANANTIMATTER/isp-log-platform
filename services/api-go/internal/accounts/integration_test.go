@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/password"
+	"isp-log-platform/services/api-go/internal/roles"
 	"isp-log-platform/services/api-go/internal/sessions"
 	"isp-log-platform/services/api-go/internal/testpg"
 	"isp-log-platform/services/api-go/internal/token"
@@ -483,5 +485,43 @@ func TestIntegrationWhatALoginReads(t *testing.T) {
 		if want := map[bool]string{true: newer, false: storedHash}[old == storedHash]; stored != want {
 			t.Errorf("after Rehash from %.40s: %.40s", old, stored)
 		}
+	}
+}
+
+// TestIntegrationAnAccountsRoleAssignments (part 2.4c1): read as api_identity, oldest first, a row without a tenant
+// as one for every tenant; none for an account without a row, an unknown account, or another account's rows; a
+// user id that is not one is refused by the database.
+func TestIntegrationAnAccountsRoleAssignments(t *testing.T) {
+	db, pool := open(t)
+	ctx := context.Background()
+	const (
+		first  = "00000000-0000-4000-8000-000000000001"
+		second = "00000000-0000-4000-8000-000000000002"
+		third  = "00000000-0000-4000-8000-000000000003"
+	)
+	db.Exec(`INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('tenant-a'), ('tenant-b')`,
+		`INSERT INTO isp_catalog.users (user_id, username) VALUES ('`+first+`', 'fictional.user.1'),
+			('`+second+`', 'fictional.user.2'), ('`+third+`', 'fictional.user.3')`,
+		`INSERT INTO isp_catalog.user_roles (user_id, role_name, tenant_id) VALUES
+			('`+first+`', 'viewer', 'tenant-b'), ('`+third+`', 'auditor', NULL), ('`+first+`', 'investigator', 'tenant-a'),
+			('`+first+`', 'platform_admin', NULL), ('`+first+`', 'viewer', 'tenant-a')`)
+	got, err := Assignments(ctx, pool, first)
+	want := []roles.Assignment{{Role: "viewer", Tenant: "tenant-b"}, {Role: "investigator", Tenant: "tenant-a"},
+		{Role: "platform_admin", EveryTenant: true}, {Role: "viewer", Tenant: "tenant-a"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("%+v, %v", got, err)
+	}
+	if got, err := Assignments(ctx, pool, third); err != nil || !slices.Equal(got, []roles.Assignment{{Role: "auditor", EveryTenant: true}}) {
+		t.Errorf("the third: %+v, %v", got, err)
+	}
+	for _, id := range []string{second, "00000000-0000-4000-8000-000000000009"} {
+		if got, err := Assignments(ctx, pool, id); err != nil || len(got) != 0 {
+			t.Errorf("%s: %+v, %v", id, got, err)
+		}
+	}
+	var pgErr *pgconn.PgError
+	if _, err := Assignments(ctx, pool, "not-a-user-id"); !errors.As(err, &pgErr) || pgErr.Code != "22P02" ||
+		strings.Contains(err.Error(), "not-a-user-id") {
+		t.Errorf("a malformed id: %v", err)
 	}
 }

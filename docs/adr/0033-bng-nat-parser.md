@@ -157,7 +157,9 @@ check in `docs/runbooks/deploy.md` decides it.
   after their session started; real sessions can be much longer.
 - **The format beyond one sample.** 42 lines of one device and one firmware: other firmware, port-block messages
   and a busy hour are not seen. Three lines of the sample were cut or split, apparently in the copy.
-- **USERNAME access.** Investigators only (decision 5) is enforced in 2.4c, not yet.
+- **USERNAME access.** Investigators only (decision 5) is in the role table since 2.4c1 (ADR 0031: `subscriber.data`
+  and `raw_lines` are the investigator's only). Each endpoint that could answer with it applies it as it is built
+  (search 2.6, export 2.7, live logs 2.9c, quarantine samples 2.9d).
 
 ## Consequences
 

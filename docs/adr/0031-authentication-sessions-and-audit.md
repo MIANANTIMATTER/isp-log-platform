@@ -212,6 +212,56 @@
       CSRF failure (`TestIntegrationCSRF`, `csrf_test.go`); cookie flags (`TestTheCookieHasItsFlags`, and the
       binary's `TestIntegrationTheBinaryIsReadyWithTheCatalog`); password never logged (checked at the end of every
       integration test here, and in the binary's).
+  - **2.4c (owner's "proceed", 17 Dec 2026)** is built in two parts, split at its start: 2.4c1 the role table and
+    tenant scopes; 2.4c2 the check before every handler and the authorization matrix.
+  - **2.4c1 (17 Dec 2026), decision 10's role table** (`services/api-go/internal/roles`; nothing serves it until
+    2.4c2):
+    - **Sixteen permissions,** each named for what it opens. Eleven are granted for the tenants of an account's
+      assignments; five are for the platform as a whole, and only an assignment for every tenant grants them (E
+      below). Y: granted for the assignment's tenant.
+
+      | Permission | What it opens | viewer | investigator | device_admin | platform_admin | auditor |
+      |---|---|---|---|---|---|---|
+      | `operations.view` | overview, device status, alerts (read) | Y | Y | Y | Y | Y |
+      | `alerts.act` | acknowledge and silence | | | Y | Y | |
+      | `live.view` | live logs, parsed fields | | Y | Y | Y | |
+      | `live.quarantine` | the live quarantine stream | | | Y | Y | |
+      | `search` | subscriber search, saved searches | | Y | | | |
+      | `export` | CSV exports and their download | | Y | | | |
+      | `subscriber.data` | full PPPoE and BNG usernames, NAT mappings | | Y | | | |
+      | `subscriber.masked` | PPPoE usernames masked; no BNG usernames, no NAT mappings | Y | | | | |
+      | `raw_lines` | raw log lines | | Y | | | |
+      | `devices.manage` | routers, thresholds and mutes | | | Y | Y | |
+      | `quarantine.view` | the quarantine summary | | | Y | Y | |
+      | `users.manage` | accounts and role assignments | | | | E | |
+      | `settings.manage` | the platform's settings | | | | E | |
+      | `server.view` | server and system health, the version | | | | E | E |
+      | `audit.view` | the audit log | | | | | E |
+      | `exports.history` | every account's export history | | | | | E |
+    - **Read as, for the owner to overrule:**
+      - **Search, export, full usernames, NAT mappings and raw lines are the investigator's only.** The spec gives
+        `platform_admin` "all of the above", but D-14 and ADRs 0032 and 0033 (decision 5 of each) give usernames
+        and raw lines to investigators only, and a search without them shows nothing. A platform admin who must
+        search needs the investigator role as well. **To decide before 2.6.**
+      - **`device_admin` reads the operations pages:** the spec's row names neither, but it needs device status
+        to manage routers and the alerts to act on them.
+      - **Masked usernames are the viewer's only:** `device_admin`, `platform_admin` and `auditor` see no PPPoE
+        username at all, as decision 5 of ADR 0032 has it for live logs.
+    - **Tenants:** an assignment's tenant scopes it. One without a tenant means every tenant, those added later
+      too, and is taken only for `platform_admin` and `auditor` (this decision's proposal). An account's
+      assignments add up per permission.
+    - **Grants nothing:** a role the table does not have (`unknown_role`), a tenant-less assignment of any other
+      role (`no_tenant`), and a malformed one (`malformed`). Each is answered with its reason for 2.4c2 to log;
+      the account's other assignments still grant theirs. A `platform_admin` or `auditor` for one tenant gets
+      that tenant's permissions, not the platform's.
+    - **Every query:** a scope becomes the condition on a tenant column: `tenant_id = ANY($n)` with the tenants as
+      a query argument, `TRUE` for every tenant (rows without a tenant too), `FALSE` for none. A row without a
+      tenant is seen only with every tenant.
+    - **Read fresh:** `internal/accounts` reads an account's assignments as `api_identity`, oldest first, so 2.4c2
+      can read them at each request and a change counts at once.
+    - **Tests:** the table written out a second time by the permissions' names; assignments that add up; every
+      case that grants nothing; the scope's condition run on PostgreSQL; the catalog's roles equal to the table's;
+      the assignments query.
 
 ## Context
 

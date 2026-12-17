@@ -1,6 +1,6 @@
-# Handoff: Phase 2, part 2.4b4b (throttling and lockout); next 2.4c (roles and tenant enforcement) after the owner's "go"
+# Handoff: Phase 2, part 2.4c1 (the role table and tenant scopes); next 2.4c2 (the check before every handler and the authorization matrix) after the owner's "go"
 
-## Exact state (16 Dec 2026)
+## Exact state (17 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -674,7 +674,8 @@
         the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. Nothing in the UI calls the API yet; the UI
         seed uses the owner's container name locally, and CI's UI job runs it.
-  - **2.4b4b (this part):** throttling and lockout (ADR 0031 decision 5); with it 2.4b is complete. Details in ADR
+  - **2.4b4b (`80c1dba`; CI run 49874994085: every job green, gate and not-gate):** throttling and lockout (ADR 0031
+    decision 5); with it 2.4b is complete. Details in ADR
     0031, "Built so far", `openapi.yaml` and `docs/runbooks/accounts.md`, section 6.
     - **Read as:** the backoff per username and per client address, the 15-minute lock per username only (an
       address is shared behind a NAT, and the decision's early unlock is an account's). From the 5th failure in
@@ -724,12 +725,60 @@
         the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. Nothing in the UI calls the API yet; the UI
         seed uses the owner's container name locally, and CI's UI job runs it.
+- **2.4c (owner's "proceed", 17 Dec 2026), in two sub-parts,** split at its start, each pushed and stopped for the
+  owner's "go": 2.4c1 the role table and tenant scopes, with no HTTP; 2.4c2 every route's permission, the check
+  before the handler and the authorization matrix (prompt's 2.4c; ADR 0031 decision 10).
+  - **2.4c1 (this part):** details in ADR 0031, "Built so far", which has the whole table.
+    - **`internal/roles`:** sixteen permissions; which role grants which; what an account's assignments grant,
+      per permission, as a scope of tenants. An assignment without a tenant means every tenant and is taken only
+      for `platform_admin` and `auditor`; the five platform-wide permissions (users, settings, server health,
+      audit, export history) need it. An unknown role, a tenant-less assignment of another role and a malformed
+      one grant nothing and are answered with their reason. A scope is a query's condition:
+      `tenant_id = ANY($n)`, `TRUE` for every tenant, `FALSE` for none.
+    - **`internal/accounts.Assignments`:** an account's assignments, read as `api_identity`, oldest first.
+    - **Read as, for the owner:** search, export, full usernames, NAT mappings and raw lines are the
+      investigator's only, against the spec's "platform admin: all of the above" (D-14 and ADRs 0032 and 0033
+      give names and raw lines to investigators only); `device_admin` reads the operations pages it needs; masked
+      usernames are the viewer's only.
+    - **Tests:**
+      - **unit:** the table written out a second time by the permissions' names, each role for one tenant and
+        for every tenant; assignments adding up (tenants once and sorted, every tenant taking in the rest, a
+        `platform_admin` for one tenant without the platform's permissions); 16 assignments that grant nothing,
+        each with its reason; the scope (a copy, rows without a tenant); the condition, its argument's number and
+        copy, and a panic for anything but a column's name.
+      - **against PostgreSQL:** the catalog's roles equal to the table's; the condition on rows of three tenants
+        and none, after a query's own argument; the assignments query (order, every tenant, none, another
+        account's rows, a malformed id refused).
+    - **Deliberate breaks: 36, all caught** (one rebuilt so it compiled):
+      - the table: the investigator without search or full names; the viewer searching or seeing full names;
+        `platform_admin` searching or reading the audit; `device_admin` seeing raw lines; the auditor managing
+        users or acting on alerts; the viewer for every tenant; the auditor never; a platform-wide permission for
+        one tenant, or `server.view` not platform-wide; a permission left out of the list;
+      - what grants nothing: an unknown role not reported; both a tenant and every tenant, any tenant text, a
+        64-character tenant; no tenant on any role;
+      - the scopes: tenants not sorted; every tenant not taking in the rest; rows without a tenant seen with
+        every tenant or with some; `Tenants` not a copy; `Can` for any tenant; `Empty` for every tenant;
+      - the condition: every tenant as none and none as every; the wrong placeholder; the argument not a copy;
+        any column, or an unanchored column rule;
+      - the query: every row for every tenant; the roles newest first; another account's rows; the tenant
+        dropped.
+    - **Local tests before the push (17 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 105 of 105 (63 Rust, and `isp-api`'s 42, 3 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no config, schema, migration or Rust code changed, and nothing serves the new
+        package yet, so the static binaries are the same and the forward suite, the pipeline gate, the crash and
+        outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. Nothing in
+        the UI calls the API yet; the UI seed uses the owner's container name locally, and CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
   pushed. Each job builds its own binaries. Path filters stay a proposal.
 - **Open for the owner:**
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
+  - Whether `platform_admin` may search and export (found in 2.4c1): the role table gives subscriber search,
+    export, full usernames, NAT mappings and raw lines to the investigator only. To decide before 2.6.
   - `Referrer-Policy` (ADR 0029 against ADR 0031 decision 9, found in 2.4b4a): `same-origin` proposed in place of
     `no-referrer`, so the platform's own plain form posts keep their `Origin`.
   - The dataset's shape is an assumption (D-30, D-34). Real pool sizes, subscriber counts or tenant counts can be

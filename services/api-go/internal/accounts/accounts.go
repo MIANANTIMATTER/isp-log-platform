@@ -1,8 +1,8 @@
 // Package accounts makes the first platform_admin and recovers a lost one (ADR 0031, decision 3), for
 // isp-api bootstrap-admin. Each gives a one-time token (internal/token): shown once, good for 30 minutes, and kept
 // in the database only as its SHA-256 (migration 18). From part 2.4b3b1 it also reads what a login needs, uses up
-// a token at a login, and stores a stronger hash of a password (internal/auth). Nothing here logs, and no error
-// holds a token or a password.
+// a token at a login, and stores a stronger hash of a password (internal/auth); from part 2.4c1, an account's role
+// assignments (internal/roles decides what they grant). Nothing here logs, and no error holds a token or a password.
 package accounts
 
 import (
@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"isp-log-platform/services/api-go/internal/roles"
 	"isp-log-platform/services/api-go/internal/sessions"
 	"isp-log-platform/services/api-go/internal/token"
 )
@@ -83,6 +84,28 @@ func FindLogin(ctx context.Context, db Querier, username string) (Login, error) 
 		l.PasswordHash = *hash
 	}
 	return l, nil
+}
+
+// Assignments are an account's role assignments (isp_catalog.user_roles), oldest first; a row without a tenant is
+// one for every tenant. An unknown account has none.
+func Assignments(ctx context.Context, db Querier, userID string) ([]roles.Assignment, error) {
+	var names []string
+	var tenants []*string
+	err := db.QueryRow(ctx, `SELECT coalesce(array_agg(role_name ORDER BY assignment_id), '{}'),
+			coalesce(array_agg(tenant_id ORDER BY assignment_id), '{}')
+		FROM isp_catalog.user_roles WHERE user_id = $1`, userID).Scan(&names, &tenants)
+	if err != nil {
+		return nil, refusal(err)
+	}
+	// array_agg keeps NULLs, so both arrays have one element per row.
+	list := make([]roles.Assignment, len(names))
+	for i, name := range names {
+		list[i] = roles.Assignment{Role: name, EveryTenant: tenants[i] == nil}
+		if tenants[i] != nil {
+			list[i].Tenant = *tenants[i]
+		}
+	}
+	return list, nil
 }
 
 // TokenOwner answers the account of the live one-time token whose SHA-256 is sum, or "" when there is none. A
