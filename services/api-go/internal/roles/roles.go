@@ -134,6 +134,9 @@ const (
 	Malformed = "malformed"
 )
 
+// Reasons are every reason an assignment can grant nothing for.
+func Reasons() []string { return []string{UnknownRole, NoTenant, Malformed} }
+
 // Ignored is an assignment that grants nothing, and why.
 type Ignored struct {
 	Assignment Assignment

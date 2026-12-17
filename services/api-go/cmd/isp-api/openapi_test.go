@@ -10,8 +10,9 @@ import (
 	"isp-log-platform/services/api-go/internal/server"
 )
 
-// TestOpenAPIMatchesTheServer: every route main serves and every monitoring path is described, nothing else is,
-// and every error code is listed.
+// TestOpenAPIMatchesTheServer: every route main serves and every monitoring path is described, nothing else is;
+// each API operation's x-isp-permission is its route's, and a monitoring path has none (part 2.4c2); and every
+// error code is listed.
 func TestOpenAPIMatchesTheServer(t *testing.T) {
 	data, err := os.ReadFile("../../openapi.yaml")
 	if err != nil {
@@ -44,20 +45,33 @@ func TestOpenAPIMatchesTheServer(t *testing.T) {
 	}
 	verbs := map[string]bool{"get": true, "head": true, "post": true, "put": true, "patch": true, "delete": true, "options": true}
 	described := map[string]bool{}
+	permissions := map[string]string{}
 	for path, item := range doc.Paths {
 		listener, _ := item["x-isp-listener"].(string)
 		if listener == "" {
 			listener = "api"
 		}
-		for verb := range item {
+		for verb, op := range item {
 			if verbs[verb] {
-				described[listener+" "+strings.ToUpper(verb)+" "+path] = true
+				key := listener + " " + strings.ToUpper(verb) + " " + path
+				described[key] = true
+				operation, _ := op.(map[string]any)
+				permissions[key], _ = operation["x-isp-permission"].(string)
 			}
 		}
 	}
 	served := map[string]bool{}
 	for _, r := range apiRoutes(nil) {
-		served["api "+r.Method+" "+r.Path] = true
+		key := "api " + r.Method + " " + r.Path
+		served[key] = true
+		if permissions[key] != r.Permission {
+			t.Errorf("%s: x-isp-permission %q, the route's %q", key, permissions[key], r.Permission)
+		}
+	}
+	for _, p := range server.MonitoringPaths {
+		if got := permissions["monitoring GET "+p]; got != "" {
+			t.Errorf("monitoring GET %s: x-isp-permission %q", p, got)
+		}
 	}
 	for _, p := range server.MonitoringPaths {
 		served["monitoring GET "+p] = true

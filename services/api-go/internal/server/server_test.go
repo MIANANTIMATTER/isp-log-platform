@@ -206,7 +206,7 @@ func TestRequestIDsAreKeptWhenValidAndReplacedOtherwise(t *testing.T) {
 
 func TestMethodNotAllowedNamesTheAllowedMethods(t *testing.T) {
 	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }
-	r := start(t, testSettings(), []Route{{"GET", "/t", ok}, {"DELETE", "/t", ok}})
+	r := start(t, testSettings(), []Route{{"GET", "/t", "test", ok}, {"DELETE", "/t", "test", ok}})
 	resp, body := do(t, "POST", r.api+"/t", nil, nil)
 	decodeError(t, resp, body, 405, "method_not_allowed")
 	if allow := resp.Header.Get("Allow"); allow != "GET, DELETE" {
@@ -218,7 +218,7 @@ func TestMethodNotAllowedNamesTheAllowedMethods(t *testing.T) {
 }
 
 func TestAnEmptyAnswerIsCountedAs200(t *testing.T) {
-	r := start(t, testSettings(), []Route{{"GET", "/empty", func(http.ResponseWriter, *http.Request) {}}})
+	r := start(t, testSettings(), []Route{{"GET", "/empty", "test", func(http.ResponseWriter, *http.Request) {}}})
 	if resp, _ := do(t, "GET", r.api+"/empty", nil, nil); resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -234,10 +234,11 @@ func TestNewRefusesABadRouteTable(t *testing.T) {
 	ok := func(http.ResponseWriter, *http.Request) {}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	for name, routes := range map[string][]Route{
-		"listed twice":   {{"GET", "/a", ok}, {"GET", "/a", ok}},
-		"unknown method": {{"BREW", "/a", ok}},
-		"relative path":  {{"GET", "a", ok}},
-		"no handler":     {{"GET", "/a", nil}},
+		"listed twice":   {{"GET", "/a", "test", ok}, {"GET", "/a", "test", ok}},
+		"unknown method": {{"BREW", "/a", "test", ok}},
+		"relative path":  {{"GET", "a", "test", ok}},
+		"no handler":     {{"GET", "/a", "test", nil}},
+		"no permission":  {{"GET", "/a", "", ok}},
 	} {
 		if _, err := New(testSettings(), logger, BuildInfo{}, routes); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -253,7 +254,7 @@ func TestBodiesAreBounded(t *testing.T) {
 			fmt.Fprintf(w, "%d", len(body))
 		}
 	}
-	r := start(t, testSettings(), []Route{{"POST", "/echo", echo}})
+	r := start(t, testSettings(), []Route{{"POST", "/echo", "test", echo}})
 	s = r.srv
 	resp, body := do(t, "POST", r.api+"/echo", strings.NewReader(strings.Repeat("x", 1024)), nil)
 	if resp.StatusCode != 200 || string(body) != "1024" {
@@ -279,7 +280,7 @@ func TestAPanicIsAnInternalErrorAndLogsNoValue(t *testing.T) {
 	boom := func(http.ResponseWriter, *http.Request) {
 		panic(fmt.Sprintf("lookup of %s for %s failed", secretIP, secretUser))
 	}
-	r := start(t, testSettings(), []Route{{"GET", "/boom", boom}})
+	r := start(t, testSettings(), []Route{{"GET", "/boom", "test", boom}})
 	resp, body := do(t, "GET", r.api+"/boom", nil, nil)
 	e := decodeError(t, resp, body, 500, "internal")
 	if r.srv.Metrics().Panics.Load() != 1 {
@@ -561,7 +562,7 @@ func TestShutdownLetsInFlightRequestsFinish(t *testing.T) {
 		<-release
 		w.WriteHeader(204)
 	}
-	r := start(t, testSettings(), []Route{{"GET", "/slow", slow}})
+	r := start(t, testSettings(), []Route{{"GET", "/slow", "test", slow}})
 	result := make(chan int, 1)
 	go func() {
 		resp, err := client().Get(r.api + "/slow")
@@ -612,7 +613,7 @@ func TestShutdownClosesWhatIsStillRunningAtTheLimit(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	hang := func(http.ResponseWriter, *http.Request) { <-release }
-	r := start(t, settings, []Route{{"GET", "/hang", hang}})
+	r := start(t, settings, []Route{{"GET", "/hang", "test", hang}})
 	failed := make(chan error, 1)
 	go func() {
 		resp, err := client().Get(r.api + "/hang")

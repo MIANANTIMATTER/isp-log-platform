@@ -262,6 +262,33 @@
     - **Tests:** the table written out a second time by the permissions' names; assignments that add up; every
       case that grants nothing; the scope's condition run on PostgreSQL; the catalog's roles equal to the table's;
       the assignments query.
+  - **2.4c2 (17 Dec 2026), decision 10's check and matrix** (`services/api-go/internal/auth/allow.go`,
+    `cmd/isp-api/matrix_test.go`):
+    - **Every route declares its permission:** `Public` (`public`: the login and logout), `AnySession`
+      (`session`: any live session, also one that must change its password; the session's answer and the password
+      change) or `Allow` with a permission of the role table. `server.New` refuses a route without one, and
+      `openapi.yaml` gives each operation's as `x-isp-permission`, held to the routes by its test.
+    - **`Allow`:** after the session, its state and the CSRF checks, it reads the account's assignments (a change
+      counts at the next request), and lets the request through only when they grant the permission for at least
+      one tenant. The handler gets the session, the account's rights and the permission's tenants, never none, for
+      its queries' conditions and the fields that need another permission. Otherwise 403 `forbidden`, which names
+      neither the permission nor a tenant, and the handler is not reached; assignments that cannot be read are 503
+      `unavailable`, and nothing is let through.
+    - **Seen:** the journal's `request forbidden` (warn; the account's id, the permission) and `role assignment
+      ignored` (warn; the account's id, the role, the reason, at every request that reads it);
+      `isp_api_forbidden_total{permission}` and `isp_api_role_assignments_ignored_total{reason}`. The audit rows
+      come with the audit (2.5).
+    - **The matrix:** every endpoint, the permission it declares, and whether each of eight callers may use it: no
+      session, a session that must change its password (of a `platform_admin`), an account without a role, and
+      each role alone (`viewer`, `investigator` and `device_admin` for one tenant; `platform_admin` and `auditor`
+      for every tenant). A unit test fails when a route has no row, a row no route, or a row another permission;
+      against PostgreSQL every cell is sent through the server `main` builds, each with a new session, and a
+      refusal is told by its code. The same check is shown to find a cell that allows a role the permission
+      refuses, and a route that declares a permission it never checks. Today's four endpoints are its first rows;
+      each later part adds its own.
+    - **Tested also:** each caller's tenants as the handler gets them, with a platform-wide permission only for an
+      assignment for every tenant; the session, its state and the CSRF checks before the assignments; a role given
+      and taken within one session; 503 without the assignments' table; every journal line and series.
 
 ## Context
 

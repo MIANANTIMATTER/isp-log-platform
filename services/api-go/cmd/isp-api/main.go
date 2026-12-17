@@ -15,7 +15,9 @@
 // password file needs, and prints the token once (bootstrap.go, docs/runbooks/accounts.md).
 //
 // From part 2.4b3b1, run serves the login, logout and session endpoints (internal/auth) with sessions in the
-// catalog (internal/sessions), and removes old session rows every 10 minutes.
+// catalog (internal/sessions), and removes old session rows every 10 minutes. From part 2.4c2 every route declares
+// who may use it (internal/auth's Public, AnySession and Allow, with internal/roles), and the authorization matrix
+// (matrix_test.go) checks every route against every kind of caller.
 package main
 
 import (
@@ -47,7 +49,8 @@ const (
 	cleanupKeep  = 24 * time.Hour
 )
 
-// apiRoutes is the production route table; openapi.yaml must describe exactly these (TestOpenAPIMatchesTheServer).
+// apiRoutes is the production route table; openapi.yaml must describe exactly these (TestOpenAPIMatchesTheServer),
+// and the authorization matrix must have a row for each (TestEveryEndpointHasAMatrixRow).
 func apiRoutes(a *auth.Handler) []server.Route { return auth.Routes(a) }
 
 // Version is isp-api's release; packaging (part 2.10a) sets it with -ldflags "-X main.Version=...".

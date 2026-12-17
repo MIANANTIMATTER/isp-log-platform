@@ -1,7 +1,8 @@
 # isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1, the password change from
-# 2.4b3b2, CSRF from 2.4b4a, the throttle from 2.4b4b). TestOpenAPIMatchesTheServer fails when a route or monitoring path is
-# added to the server without being described here, or described here without being served, and when an error
-# code is missing from components.schemas.Error.
+# 2.4b3b2, CSRF from 2.4b4a, the throttle from 2.4b4b, permissions from 2.4c2). TestOpenAPIMatchesTheServer fails
+# when a route or monitoring path is added to the server without being described here, or described here without
+# being served, when an operation's x-isp-permission is not its route's, and when an error code is missing from
+# components.schemas.Error.
 openapi: 3.1.0
 info:
   title: isp-api
@@ -13,7 +14,8 @@ info:
     - **api.listen** (`127.0.0.1:9660` in the example config) serves the API to nginx: the login, logout,
       session and password endpoints below (parts 2.4b3b1 and 2.4b3b2); every other path answers 404 `not_found`
       in the error format below.
-      No other endpoint is ever served without a session and an authorization check (ADR 0031).
+      No other endpoint is ever served without a session and an authorization check (ADR 0031): each operation's
+      `x-isp-permission` is who may use it.
     - **api.metrics_listen** (`127.0.0.1:9650`) serves `/metrics`, `/health` and `/ready` to isp-monitor in plain
       text (docs/runbooks/metrics.md). It is never proxied by nginx.
 
@@ -39,6 +41,15 @@ info:
     of them is the session's for its whole life, and a new session (a login, a password change) has a new one.
     Otherwise the answer is 403 `csrf_failed` and nothing changes. The safe methods change nothing and are not
     checked.
+
+    **Authorization** (ADR 0031 decision 10, parts 2.4c1 and 2.4c2): every operation declares who may use it, as
+    `x-isp-permission`. `public` needs no session; `session` needs a live session of any account, also one that
+    must change its password; any other value is a permission of the role table (ADR 0031, "Built so far"), and
+    needs an active session whose account's role assignments grant it for at least one tenant. Those assignments
+    are read at every request, so a change counts at once. Without the permission the answer is 403 `forbidden`,
+    which names neither the permission nor a tenant; the endpoint's answers then hold only the tenants the
+    permission is granted for. The authorization matrix test (`services/api-go/cmd/isp-api`) checks every
+    operation against every kind of caller.
 servers:
   - url: http://127.0.0.1:9660
     description: api.listen, reached only by nginx
@@ -46,6 +57,7 @@ paths:
   /api/v1/auth/login:
     post:
       operationId: login
+      x-isp-permission: public
       summary: >-
         Log in with a username and a password, or a one-time token from `isp-api bootstrap-admin` in place of the
         password. Every failure has one answer, 401 `login_failed`, and costs the same one hash.
@@ -88,6 +100,7 @@ paths:
   /api/v1/auth/logout:
     post:
       operationId: logout
+      x-isp-permission: public
       summary: End the cookie's session, if there is one, and clear the cookie. Without a session it does nothing else.
       description: >-
         A live session's logout needs its CSRF token, so that no other site can end it; without a live session
@@ -107,6 +120,7 @@ paths:
   /api/v1/auth/password:
     post:
       operationId: changePassword
+      x-isp-permission: session
       summary: >-
         Set a new password for the cookie's account: the forced change of a `password_change` session, or a chosen
         one, which needs `current_password`.
@@ -149,6 +163,7 @@ paths:
   /api/v1/auth/session:
     get:
       operationId: session
+      x-isp-permission: session
       summary: >-
         The cookie's session, in state `active` or `password_change`. A use more than 30 s after the last one
         moves its idle expiry forward, never past the absolute one.
@@ -295,10 +310,11 @@ components:
                 current password at a change), password_rejected 400 (a new password the rules refuse);
                 csrf_failed 403 (a request that may change state did not come from the platform's own pages, or
                 did not send its session's CSRF token); too_many_attempts 429 (too many failed passwords for the
-                username or from the address; Retry-After).
+                username or from the address; Retry-After); forbidden 403 (the account's roles do not grant the
+                operation's x-isp-permission).
               enum: [invalid_request, not_found, method_not_allowed, request_too_large, busy, internal, login_failed,
                 unauthenticated, session_expired, password_change_required, sessions_full, unavailable,
-                wrong_password, password_rejected, csrf_failed, too_many_attempts]
+                wrong_password, password_rejected, csrf_failed, too_many_attempts, forbidden]
             message: {type: string}
   responses:
     TooManyAttempts:

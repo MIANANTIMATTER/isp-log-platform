@@ -1,4 +1,4 @@
-# Handoff: Phase 2, part 2.4c1 (the role table and tenant scopes); next 2.4c2 (the check before every handler and the authorization matrix) after the owner's "go"
+# Handoff: Phase 2, part 2.4c2 (the check before every handler and the authorization matrix); next 2.5 (audit) after the owner's "go"
 
 ## Exact state (17 Dec 2026)
 
@@ -728,7 +728,8 @@
 - **2.4c (owner's "proceed", 17 Dec 2026), in two sub-parts,** split at its start, each pushed and stopped for the
   owner's "go": 2.4c1 the role table and tenant scopes, with no HTTP; 2.4c2 every route's permission, the check
   before the handler and the authorization matrix (prompt's 2.4c; ADR 0031 decision 10).
-  - **2.4c1 (this part):** details in ADR 0031, "Built so far", which has the whole table.
+  - **2.4c1 (`cdee9a8`; CI run 50067955473: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", which has the whole table.
     - **`internal/roles`:** sixteen permissions; which role grants which; what an account's assignments grant,
       per permission, as a scope of tenants. An assignment without a tenant means every tenant and is taken only
       for `platform_admin` and `auditor`; the five platform-wide permissions (users, settings, server health,
@@ -771,6 +772,50 @@
         package yet, so the static binaries are the same and the forward suite, the pipeline gate, the crash and
         outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. Nothing in
         the UI calls the API yet; the UI seed uses the owner's container name locally, and CI's UI job runs it.
+  - **2.4c2 (this part):** with it 2.4c is complete. Details in ADR 0031, "Built so far", `openapi.yaml` and
+    `docs/runbooks/accounts.md`, section 7.
+    - **Every route declares its permission:** `Public` (the login and logout), `AnySession` (the session's answer
+      and the password change, also for a session that must change its password) or `Allow` with a permission of
+      the role table; `server.New` refuses a route without one, and `openapi.yaml` gives each as
+      `x-isp-permission`. `Require` is now the package's own `require`.
+    - **`internal/auth/allow.go`:** after the session, its state and the CSRF checks, `Allow` reads the account's
+      assignments at every request and lets it through only for a permission granted for at least one tenant,
+      giving the handler the session, the rights and those tenants; otherwise 403 `forbidden`, and 503
+      `unavailable` when the assignments cannot be read.
+    - **New:** the error code `forbidden` (403); `isp_api_forbidden_total{permission}` and
+      `isp_api_role_assignments_ignored_total{reason}`; the journal warnings `request forbidden` and `role
+      assignment ignored`; `roles.Reasons`.
+    - **The matrix (`cmd/isp-api/matrix_test.go`):** every endpoint × eight callers (no session, a password to
+      change, no role, and each role alone). Its rows are held to the routes in `make check`; against PostgreSQL
+      every cell goes through the server `main` builds, each with a new session. The same check is shown to find a
+      wrong cell and a route that never checks. Four rows now, one per endpoint; each later part adds its own.
+    - **Tests:**
+      - **unit:** a route without a permission refused; each route's permission; `Allow` taking only the role
+        table's permissions; the matrix's rows against the routes, and the gaps it finds (a route without a row,
+        a row without a route or with another permission, two rows, a malformed row); the series.
+      - **against PostgreSQL:** eight accounts on four `Allow` routes (one for every tenant only): the tenants the
+        handler gets, 403 and the handler not reached otherwise, every journal line and series; the session, its
+        state and both CSRF checks before the assignments; a role given and taken within one session; 503 without
+        the assignments' table; the matrix.
+    - **Deliberate breaks: 24, all caught:**
+      - `Allow`: without the role check; letting a password change through; taking any permission; checking
+        another permission; the handler not given the tenants; the assignments read once per account; a database
+        error refused as forbidden; an ignored assignment or a refusal not logged or not counted; a refusal with
+        another code;
+      - the routes: `Public` declaring a session; `AnySession` refusing a password change, or without a session; a
+        route without a permission served; `forbidden` as 401; a reason left out of the series;
+      - the matrix: its gaps missing an endpoint without a row or another permission; its check counting every
+        answer as allowed, or not knowing `forbidden`; a wrong cell; and `openapi.yaml` giving the password change
+        as public.
+    - **Local tests before the push (17 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 107 of 107 (63 Rust, and `isp-api`'s 44, 2 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no config, schema, migration or Rust code changed, so the static binaries are
+        the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. Nothing in the UI calls the API yet; the UI
+        seed uses the owner's container name locally, and CI's UI job runs it.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

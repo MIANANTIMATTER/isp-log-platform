@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"isp-log-platform/services/api-go/internal/password"
+	"isp-log-platform/services/api-go/internal/roles"
 	"isp-log-platform/services/api-go/internal/sessions"
 )
 
@@ -195,7 +196,7 @@ func formRequest(contentType, body string) *http.Request {
 func TestRequireWithoutASession(t *testing.T) {
 	h := offline(t)
 	served := false
-	handler := h.Require(Settling, func(http.ResponseWriter, *http.Request, sessions.Session) { served = true })
+	handler := h.require(true, func(http.ResponseWriter, *http.Request, sessions.Session) { served = true })
 	for _, c := range []struct {
 		cookie  string
 		cleared bool
@@ -239,15 +240,39 @@ func TestLogoutWithoutASession(t *testing.T) {
 	}
 }
 
-// TestTheRoutes: the table can be built without a handler (for the OpenAPI test), and each route's method.
+// TestTheRoutes: the table can be built without a handler (for the OpenAPI test), with each route's method and
+// permission.
 func TestTheRoutes(t *testing.T) {
 	var got []string
 	for _, r := range Routes(nil) {
-		got = append(got, r.Method+" "+r.Path)
+		got = append(got, r.Method+" "+r.Path+" "+r.Permission)
 	}
-	want := "POST /api/v1/auth/login, POST /api/v1/auth/logout, GET /api/v1/auth/session, POST /api/v1/auth/password"
+	want := "POST /api/v1/auth/login public, POST /api/v1/auth/logout public, GET /api/v1/auth/session session, " +
+		"POST /api/v1/auth/password session"
 	if strings.Join(got, ", ") != want {
 		t.Errorf("routes %v", got)
+	}
+}
+
+// TestAllowTakesOnlyAPermission: Allow declares its permission, and anything not in the role table, the
+// permissions no role grants included, panics when the route is made.
+func TestAllowTakesOnlyAPermission(t *testing.T) {
+	h := offline(t)
+	next := func(http.ResponseWriter, *http.Request, Caller) {}
+	for _, p := range roles.Permissions() {
+		if r := h.Allow(p, "GET", "/x", next); r.Permission != string(p) || r.Method != "GET" || r.Path != "/x" {
+			t.Errorf("%s: %+v", p, r)
+		}
+	}
+	for _, p := range []roles.Permission{"", PermissionPublic, PermissionSession, "Search", "search ", "audit"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%q: no panic", p)
+				}
+			}()
+			h.Allow(p, "GET", "/x", next)
+		}()
 	}
 }
 
@@ -260,6 +285,9 @@ func TestTheSeriesAreAFixedList(t *testing.T) {
 	h.logouts.Add(1)
 	h.changes[changeRejected].Add(4)
 	h.csrf[csrfToken].Add(5)
+	add(&h.authz.forbidden, "search")
+	add(&h.authz.forbidden, "search")
+	add(&h.authz.ignored, "no_tenant")
 	var b strings.Builder
 	h.WriteMetrics(&b)
 	want := `isp_api_logins_total{result="ok"} 2
@@ -280,6 +308,25 @@ isp_api_login_throttle_keys{kind="username"} 0
 isp_api_login_throttle_keys{kind="address"} 0
 isp_api_login_throttle_evictions_total 0
 isp_api_login_locks_total 0
+isp_api_forbidden_total{permission="operations.view"} 0
+isp_api_forbidden_total{permission="alerts.act"} 0
+isp_api_forbidden_total{permission="live.view"} 0
+isp_api_forbidden_total{permission="live.quarantine"} 0
+isp_api_forbidden_total{permission="search"} 2
+isp_api_forbidden_total{permission="export"} 0
+isp_api_forbidden_total{permission="subscriber.data"} 0
+isp_api_forbidden_total{permission="subscriber.masked"} 0
+isp_api_forbidden_total{permission="raw_lines"} 0
+isp_api_forbidden_total{permission="devices.manage"} 0
+isp_api_forbidden_total{permission="quarantine.view"} 0
+isp_api_forbidden_total{permission="users.manage"} 0
+isp_api_forbidden_total{permission="settings.manage"} 0
+isp_api_forbidden_total{permission="server.view"} 0
+isp_api_forbidden_total{permission="audit.view"} 0
+isp_api_forbidden_total{permission="exports.history"} 0
+isp_api_role_assignments_ignored_total{reason="unknown_role"} 0
+isp_api_role_assignments_ignored_total{reason="no_tenant"} 1
+isp_api_role_assignments_ignored_total{reason="malformed"} 0
 `
 	if b.String() != want {
 		t.Errorf("metrics:\n%s", b.String())

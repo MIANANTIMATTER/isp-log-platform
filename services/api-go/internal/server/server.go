@@ -26,10 +26,15 @@ import (
 // Route is one entry of the API's route table. Only exact paths are matched; the table, the metrics labels and the
 // OpenAPI description all use Path as the route's name. The production table is assembled in main from the
 // packages that own the endpoints (internal/auth from part 2.4b3b1), and the OpenAPI description must match it.
+//
+// Permission is who may use the route (ADR 0031 decision 10, part 2.4c2), as internal/auth's Public, AnySession and
+// Allow declare it: New refuses a route without one, and the authorization matrix (cmd/isp-api) checks that every
+// route keeps to it.
 type Route struct {
-	Method  string
-	Path    string
-	Handler http.HandlerFunc
+	Method     string
+	Path       string
+	Permission string
+	Handler    http.HandlerFunc
 }
 
 // MonitoringPaths are the monitoring listener's paths, answered to GET and HEAD.
@@ -91,6 +96,9 @@ func New(settings config.Settings, logger *slog.Logger, build BuildInfo, routes 
 	for _, r := range routes {
 		if !strings.HasPrefix(r.Path, "/") || r.Handler == nil || methodLabel(r.Method) == "other" {
 			return nil, fmt.Errorf("route %q %q is not valid", r.Method, r.Path)
+		}
+		if r.Permission == "" {
+			return nil, fmt.Errorf("route %s %s declares no permission", r.Method, r.Path)
 		}
 		if s.routes[r.Path] == nil {
 			s.routes[r.Path] = map[string]http.HandlerFunc{}

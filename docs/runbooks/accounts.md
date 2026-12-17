@@ -1,6 +1,7 @@
 # Runbook: the first admin and a lost admin
 
-**Purpose:** create the platform's first `platform_admin`, and give an admin who cannot log in a way back.
+**Purpose:** create the platform's first `platform_admin`, and give an admin who cannot log in a way back. Also
+what the journal says about logins, sessions and roles (sections 6 and 7).
 
 **Who:** root on the server that runs `isp-api`. **Safety:** there is no default account or password. A one-time
 token is shown once and never logged, and every run writes one line to the system log.
@@ -128,5 +129,34 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 
 - **`client`** is the browser's address as nginx passes it in `X-Real-IP` (set from part 2.10a), otherwise the
   connection's.
-- **Many `login failed` lines** for one account or address are a guessing run. Throttling and lockout come in
-  part 2.4b4; until then, disable the account or block the address in nginx.
+- **Many `login failed` lines** for one account or address are a guessing run. The throttle slows it (above); to
+  stop it, disable the account or block the address in nginx.
+
+## 7. Roles and what each may use (parts 2.4c1 and 2.4c2)
+
+- **Every endpoint declares who may use it** (`openapi.yaml`, `x-isp-permission`): no one (`public`, the login and
+  logout), any session (`session`, its own answer and the password change), or a permission of the role table in
+  ADR 0031, "Built so far": an active session whose account's roles grant it. Otherwise the answer is 403
+  `forbidden`. The roles are read at every request, so a role given or taken counts at once.
+- **Tenants:** a role is assigned for one tenant, and gives its permissions for that tenant's data only. Only
+  `platform_admin` and `auditor` may be assigned without a tenant, which means every tenant, those added later
+  too; users and roles, settings, server health, the audit log and the export history need that.
+- **Giving a role:** until the users and roles page (part 2.9d), the first admin's role (section 2) is the only
+  assignment, and there is no supported way to make another: a row added by hand would not be audited.
+- **`request forbidden`** names the account and the permission it lacked. The platform's pages (from part 2.8)
+  show only what a role may use, so a line comes from a page left open while a role was taken away, or from
+  requests not made by the pages: a script, or someone trying addresses.
+- **`role assignment ignored`** names the account, the role and why it gave nothing, at every request that reads
+  it:
+  - **`no_tenant`:** a `viewer`, `investigator` or `device_admin` assigned without a tenant. Assign it for each
+    tenant instead.
+  - **`unknown_role`:** a role in `isp_catalog.roles` that `isp-api`'s role table does not have, added by hand.
+    Remove the assignment.
+  - **`malformed`:** the catalog's own checks prevent it. Report it with the line.
+- **The journal:**
+
+| Message | Level | Fields |
+|---|---|---|
+| `request forbidden` | warn | `user_id`, `permission` |
+| `role assignment ignored` | warn | `user_id`, `role`, `reason` (`no_tenant`, `unknown_role`, `malformed`) |
+| `authorization: the account database cannot be used` | error | `reason`, as for a login; the request is answered 503 `unavailable` and nothing is let through |

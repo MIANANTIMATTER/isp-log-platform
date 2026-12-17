@@ -29,6 +29,7 @@ import (
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/password"
+	"isp-log-platform/services/api-go/internal/roles"
 	"isp-log-platform/services/api-go/internal/server"
 	"isp-log-platform/services/api-go/internal/sessions"
 	"isp-log-platform/services/api-go/internal/testpg"
@@ -77,6 +78,8 @@ type env struct {
 	tokens map[string]string
 	// clock is the throttle's, moved by later.
 	clock *testClock
+	// reached counts the requests Allow's test routes let through.
+	reached atomic.Int64
 }
 
 // later moves the throttle's clock forward.
@@ -102,7 +105,8 @@ func (e *env) secret(s ...string) {
 	e.secrets = append(e.secrets, s...)
 }
 
-// serve starts isp-api's server with the auth endpoints, and a route only an active session may use.
+// serve starts isp-api's server with the auth endpoints, and a route any active session may use, whatever its
+// roles (require alone, for the sessions' tests).
 func serve(t *testing.T, limits sessions.Limits) *env {
 	t.Helper()
 	db := testpg.New(t, true)
@@ -125,14 +129,25 @@ func serve(t *testing.T, limits sessions.Limits) *env {
 	}
 	e.clock = &testClock{t: time.Now()}
 	e.h.throttle = newThrottle(e.clock.now)
-	full := e.h.Require(Full, func(w http.ResponseWriter, _ *http.Request, s sessions.Session) {
+	full := e.h.require(false, func(w http.ResponseWriter, _ *http.Request, s sessions.Session) {
 		server.WriteJSON(w, 200, view(s))
 	})
+	// Allow's test routes answer the scope they were given, and the scope of full usernames.
+	allowed := func(w http.ResponseWriter, _ *http.Request, c Caller) {
+		e.reached.Add(1)
+		server.WriteJSON(w, 200, map[string]string{"user_id": c.Session.UserID, "scope": c.Scope.String(),
+			"names": c.Rights.Scope(roles.SubscriberData).String()})
+	}
 	loop := netip.MustParseAddrPort("127.0.0.1:0")
 	srv, err := server.New(config.Settings{Listen: loop, MetricsListen: loop, MaxConnections: 32,
 		MaxRequestBytes: 65536, MaxHeaderBytes: 8192, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second, LogLevel: "debug"},
-		logger, server.BuildInfo{}, append(Routes(e.h), server.Route{Method: "GET", Path: "/full", Handler: full}))
+		logger, server.BuildInfo{}, append(Routes(e.h),
+			server.Route{Method: "GET", Path: "/full", Permission: "test", Handler: full},
+			e.h.Allow(roles.ViewOperations, "GET", "/ops", allowed),
+			e.h.Allow(roles.ManageDevices, "POST", "/devices", allowed),
+			e.h.Allow(roles.ManageUsers, "GET", "/users", allowed),
+			e.h.Allow(roles.ViewAudit, "GET", "/audit", allowed)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1152,4 +1167,176 @@ func TestIntegrationAChosenChangeIsThrottled(t *testing.T) {
 			t.Errorf("/metrics has no %s", want)
 		}
 	}
+}
+
+// assign gives an account a role for a tenant, or for every tenant when tenant is "", as the superuser: api_identity
+// cannot.
+func (e *env) assign(t *testing.T, userID, role, tenant string) {
+	t.Helper()
+	value := "NULL"
+	if tenant != "" {
+		value = "'" + tenant + "'"
+	}
+	e.db.Exec(fmt.Sprintf("INSERT INTO isp_catalog.user_roles (user_id, role_name, tenant_id) VALUES ('%s', '%s', %s)",
+		userID, role, value))
+}
+
+// sessionOf starts a session of the account in this state without a login (no hash), and keeps its CSRF token
+// from its answer for do.
+func (e *env) sessionOf(t *testing.T, userID string, state sessions.State) string {
+	t.Helper()
+	s, err := e.store.Start(context.Background(), userID, state, netip.MustParseAddr(browser), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := e.do(t, "GET", SessionPath, s.Token, nil).session(t)
+	e.secret(s.Token, v.CSRFToken)
+	e.mu.Lock()
+	e.tokens[s.Token] = v.CSRFToken
+	e.mu.Unlock()
+	return s.Token
+}
+
+// TestIntegrationAllow (part 2.4c2): each account gets the tenants its assignments grant the route's permission
+// for, a platform-wide permission only from an assignment for every tenant, and 403 forbidden otherwise, the handler
+// never reached; an assignment that grants nothing is logged with its reason; a session, its state and the CSRF
+// checks come first; a change of roles counts at the next request; assignments that cannot be read give 503.
+func TestIntegrationAllow(t *testing.T) {
+	e := serve(t, sessions.Default)
+	e.db.Exec(`INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('tenant-a'), ('tenant-b')`,
+		`INSERT INTO isp_catalog.roles (role_name, description) VALUES ('noc', 'fictional: not in the role table')`)
+	ids := map[string]string{}
+	for _, name := range []string{"viewer", "investigator", "device", "platform", "local", "auditor", "none", "wrong"} {
+		ids[name] = e.account(t, "fictional."+name, "", true, true)
+	}
+	e.assign(t, ids["viewer"], "viewer", "tenant-b")
+	e.assign(t, ids["viewer"], "viewer", "tenant-a")
+	e.assign(t, ids["investigator"], "investigator", "tenant-a")
+	e.assign(t, ids["device"], "device_admin", "tenant-b")
+	e.assign(t, ids["platform"], "platform_admin", "")
+	e.assign(t, ids["local"], "platform_admin", "tenant-a")
+	e.assign(t, ids["auditor"], "auditor", "")
+	e.assign(t, ids["wrong"], "viewer", "")
+	e.assign(t, ids["wrong"], "noc", "tenant-a")
+	cookies := map[string]string{}
+	for name, id := range ids {
+		cookies[name] = e.sessionOf(t, id, sessions.Active)
+	}
+	// Each answer: the scope given to the handler, or "-" for 403 forbidden.
+	for _, c := range []struct{ name, ops, devices, users, audit, names string }{
+		{"viewer", "tenant-a,tenant-b", "-", "-", "-", "none"},
+		{"investigator", "tenant-a", "-", "-", "-", "tenant-a"},
+		{"device", "tenant-b", "tenant-b", "-", "-", "none"},
+		{"platform", "every", "every", "every", "-", "none"},
+		{"local", "tenant-a", "tenant-a", "-", "-", "none"},
+		{"auditor", "every", "-", "-", "every", "none"},
+		{"none", "-", "-", "-", "-", ""},
+		{"wrong", "-", "-", "-", "-", ""},
+	} {
+		for _, route := range []struct{ method, path, want string }{
+			{"GET", "/ops", c.ops}, {"POST", "/devices", c.devices}, {"GET", "/users", c.users}, {"GET", "/audit", c.audit},
+		} {
+			before := e.reached.Load()
+			a := e.do(t, route.method, route.path, cookies[c.name], url.Values{})
+			if route.want == "-" {
+				if a.status != 403 || a.code() != "forbidden" || e.reached.Load() != before ||
+					!strings.Contains(string(a.body), `"message":"your role does not allow this"`) {
+					t.Errorf("%s, %s %s: %d %s", c.name, route.method, route.path, a.status, a.body)
+				}
+				continue
+			}
+			var got map[string]string
+			if err := json.Unmarshal(a.body, &got); a.status != 200 || err != nil || got["scope"] != route.want ||
+				got["names"] != c.names || got["user_id"] != ids[c.name] {
+				t.Errorf("%s, %s %s: %d %s, want scope %s", c.name, route.method, route.path, a.status, a.body, route.want)
+			}
+		}
+	}
+	if m := e.metrics(); count(t, metric(m, `isp_api_forbidden_total{permission="operations.view"}`)) != 2 ||
+		count(t, metric(m, `isp_api_forbidden_total{permission="devices.manage"}`)) != 5 ||
+		count(t, metric(m, `isp_api_forbidden_total{permission="users.manage"}`)) != 7 ||
+		count(t, metric(m, `isp_api_forbidden_total{permission="audit.view"}`)) != 7 ||
+		count(t, metric(m, `isp_api_role_assignments_ignored_total{reason="no_tenant"}`)) != 4 ||
+		count(t, metric(m, `isp_api_role_assignments_ignored_total{reason="unknown_role"}`)) != 4 {
+		t.Errorf("metrics:\n%s", m)
+	}
+	forbidden := e.lines(t, "request forbidden")
+	if len(forbidden) != 21 || forbidden[0]["level"] != "WARN" || forbidden[0]["permission"] != "devices.manage" ||
+		forbidden[0]["user_id"] != ids["viewer"] || forbidden[0]["request_id"] == "" || len(forbidden[0]) != 5 {
+		t.Errorf("%d lines, the first %v", len(forbidden), forbidden[0])
+	}
+	ignored := e.lines(t, "role assignment ignored")
+	if len(ignored) != 8 || ignored[0]["level"] != "WARN" || ignored[0]["user_id"] != ids["wrong"] ||
+		ignored[0]["role"] != "viewer" || ignored[0]["reason"] != "no_tenant" || ignored[1]["role"] != "noc" ||
+		ignored[1]["reason"] != "unknown_role" || ignored[0]["request_id"] == "" || len(ignored[0]) != 6 {
+		t.Errorf("%d lines: %v", len(ignored), ignored)
+	}
+
+	// The session and the CSRF checks come first: no assignment is read, and nothing is counted as forbidden.
+	before := authzSeries(e.metrics())
+	elsewhere := http.Header{"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://elsewhere.example"}}
+	changing := e.sessionOf(t, ids["viewer"], sessions.PasswordChange)
+	for _, c := range []struct {
+		name, method, path, cookie string
+		header                     http.Header
+		status                     int
+		code                       string
+	}{
+		{"no session", "GET", "/ops", "", e.ownPage(), 401, "unauthenticated"},
+		{"a password to change", "GET", "/ops", changing, e.ownPage(), 403, "password_change_required"},
+		{"from elsewhere", "POST", "/devices", cookies["none"], elsewhere, 403, "csrf_failed"},
+		{"without the token", "POST", "/devices", cookies["none"], e.ownPage(), 403, "csrf_failed"},
+	} {
+		if a := e.send(t, c.method, c.path, c.cookie, url.Values{}, c.header); a.status != c.status || a.code() != c.code {
+			t.Errorf("%s: %d %s", c.name, a.status, a.body)
+		}
+	}
+	if after := authzSeries(e.metrics()); after != before {
+		t.Errorf("counted:\n%s", after)
+	}
+
+	// A change of roles counts at the next request of the same session.
+	e.assign(t, ids["none"], "viewer", "tenant-b")
+	if a := e.do(t, "GET", "/ops", cookies["none"], nil); a.status != 200 ||
+		!strings.Contains(string(a.body), `"scope":"tenant-b"`) {
+		t.Errorf("after a role was given: %d %s", a.status, a.body)
+	}
+	e.db.Exec("DELETE FROM isp_catalog.user_roles WHERE user_id = '" + ids["none"] + "'")
+	if a := e.do(t, "GET", "/ops", cookies["none"], nil); a.status != 403 || a.code() != "forbidden" {
+		t.Errorf("after the role was taken: %d %s", a.status, a.body)
+	}
+
+	// Assignments that cannot be read: 503, a journal line with the failure's class only, and nothing let through.
+	e.db.Exec("REVOKE SELECT ON isp_catalog.user_roles FROM api_identity")
+	reached := e.reached.Load()
+	if a := e.do(t, "GET", "/ops", cookies["platform"], nil); a.status != 503 || a.code() != "unavailable" ||
+		e.reached.Load() != reached {
+		t.Errorf("without user_roles: %d %s", a.status, a.body)
+	}
+	if l := e.lines(t, "authorization: the account database cannot be used"); len(l) != 1 || l[0]["level"] != "ERROR" ||
+		l[0]["reason"] != "missing_privileges" || len(l[0]) != 4 {
+		t.Errorf("lines %v", l)
+	}
+}
+
+// metric is the value of one series in /metrics' text, or "" when there is none.
+func metric(text, series string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if v, ok := strings.CutPrefix(line, series+" "); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// authzSeries are Allow's series in /metrics' text.
+func authzSeries(text string) string {
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "isp_api_forbidden_total") ||
+			strings.HasPrefix(line, "isp_api_role_assignments_ignored_total") {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
 }

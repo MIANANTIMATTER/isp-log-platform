@@ -1,19 +1,20 @@
 // Package auth is isp-api's login, logout, session and password endpoints (ADR 0031 decisions 1 to 3, 7 and 8;
-// parts 2.4b3b1 and 2.4b3b2), and Require, which every other endpoint goes through.
+// parts 2.4b3b1 and 2.4b3b2), and Allow, which every other endpoint goes through (allow.go, part 2.4c2): it lets a
+// request through only when its account's roles grant the endpoint's permission (internal/roles).
 //
 // A login sends a username and a password as an HTML form; the password may instead be a one-time token from
 // isp-api bootstrap-admin. A login with a token, or with a password that must be changed, gets a session that
 // allows only its own answer, logout and the password change. Every login attempt costs one Argon2id
 // hash, also for an unknown account or one without a password, and every failure has one answer, so neither the
-// answer nor its time tells whether an account exists. Throttling and lockout come in part 2.4b4.
+// answer nor its time tells whether an account exists.
 //
 // The session's token is only in the cookie __Host-isp_session (Secure, HttpOnly, SameSite=Strict, Path=/, no
 // Domain). A login always makes a new session with a new token, never one the browser chose, and ends the session
 // the browser sent, if any. A password change ends every session of the account and gives a new one.
 //
 // Every request that may change state must come from this platform's own pages (csrf.go, part 2.4b4a): login,
-// logout and every route through Require. Every password check, a login's or a chosen password change's, goes
-// through the throttle (throttle.go, part 2.4b4b).
+// logout and every route through AnySession or Allow. Every password check, a login's or a chosen password
+// change's, goes through the throttle (throttle.go, part 2.4b4b).
 //
 // Journal lines name the account by its id, never by what was typed: a failed login's line has no username,
 // because people type passwords into that field. No line, error or metric holds a password or a token.
@@ -57,17 +58,6 @@ const (
 
 // formType is the only body a login takes: what an HTML form and HTMX send.
 const formType = "application/x-www-form-urlencoded"
-
-// Access is what a session must be for an endpoint.
-type Access int
-
-const (
-	// Full is an active session.
-	Full Access = iota
-	// Settling also allows a session that must change its password first: for the session's own answer, logout
-	// and the password change only.
-	Settling
-)
 
 // The fixed answers of a failed login or a refused session. None repeats a value from the request.
 const (
@@ -130,6 +120,7 @@ type Handler struct {
 	csrf    [numCSRFReasons]atomic.Uint64
 	// throttle counts failed password checks (decision 5).
 	throttle *throttle
+	authz    authz
 }
 
 // New returns a Handler. It computes one hash, the dummy one.
@@ -150,10 +141,10 @@ func New(ctx context.Context, db accounts.Querier, store *sessions.Store, hasher
 // Routes are the endpoints, for main's route table. h may be nil when only the table is needed.
 func Routes(h *Handler) []server.Route {
 	return []server.Route{
-		{Method: http.MethodPost, Path: LoginPath, Handler: h.login},
-		{Method: http.MethodPost, Path: LogoutPath, Handler: h.logout},
-		{Method: http.MethodGet, Path: SessionPath, Handler: h.Require(Settling, h.session)},
-		{Method: http.MethodPost, Path: PasswordPath, Handler: h.Require(Settling, h.changePassword)},
+		h.Public(http.MethodPost, LoginPath, h.login),
+		h.Public(http.MethodPost, LogoutPath, h.logout),
+		h.AnySession(http.MethodGet, SessionPath, h.session),
+		h.AnySession(http.MethodPost, PasswordPath, h.changePassword),
 	}
 }
 
@@ -460,7 +451,7 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 		func(tx pgx.Tx) error { return accounts.SetPassword(ctx, tx, s.UserID, hash) })
 	switch {
 	case errors.Is(err, sessions.ErrEnded), errors.Is(err, sessions.ErrNotActive):
-		// Ended, or its account disabled, since Require read it.
+		// Ended, or its account disabled, since require read it.
 		clearCookie(w)
 		server.WriteError(w, r, "session_expired", sessionOver)
 		return
@@ -475,12 +466,13 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 	server.WriteJSON(w, http.StatusOK, view(fresh))
 }
 
-// Require serves next only for a request with a session that access allows. Without one it answers 401
-// unauthenticated; for an ended or expired one 401 session_expired, and the cookie is cleared; for a session that
-// must change its password first, where access is Full, 403 password_change_required. A session in any other state
-// (pending_second_factor, kept for MFA) gets nothing. A request that may change state must also come from this
-// platform's own pages and send the session's CSRF token, otherwise 403 csrf_failed (csrf.go).
-func (h *Handler) Require(access Access, next func(http.ResponseWriter, *http.Request, sessions.Session)) http.HandlerFunc {
+// require serves next only for a request with an active session or, when settling, also one that must change its
+// password first. Without a session it answers 401 unauthenticated; for an ended or expired one 401
+// session_expired, and the cookie is cleared; for a session that must change its password first, unless settling,
+// 403 password_change_required. A session in any other state (pending_second_factor, kept for MFA) gets nothing. A
+// request that may change state must also come from this platform's own pages and send the session's CSRF token,
+// otherwise 403 csrf_failed (csrf.go).
+func (h *Handler) require(settling bool, next func(http.ResponseWriter, *http.Request, sessions.Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if changesState(r.Method) {
 			if why := crossOrigin(r); why >= 0 {
@@ -509,7 +501,7 @@ func (h *Handler) Require(access Access, next func(http.ResponseWriter, *http.Re
 		}
 		switch {
 		case s.State == sessions.Active:
-		case s.State == sessions.PasswordChange && access == Settling:
+		case s.State == sessions.PasswordChange && settling:
 		case s.State == sessions.PasswordChange:
 			server.WriteError(w, r, "password_change_required", mustChange)
 			return
@@ -542,6 +534,7 @@ func (h *Handler) WriteMetrics(w io.Writer) {
 		`isp_api_login_throttle_keys{kind="address"} `+strconv.Itoa(addrs)+"\n"+
 		"isp_api_login_throttle_evictions_total "+strconv.FormatUint(evicted, 10)+"\n"+
 		"isp_api_login_locks_total "+strconv.FormatUint(locks, 10)+"\n")
+	h.authz.writeMetrics(w)
 }
 
 // readForm reads a form body: refused with 400 unless it is application/x-www-form-urlencoded (UTF-8) and can be
