@@ -11,7 +11,8 @@ deploy (2.10) creates the `isp_api` login and its password file.
 
 ## 1. Before you start
 
-- The catalog has migration 19 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`).
+- The catalog has migration 20 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`): every login,
+  logout and password change writes an audit row (`docs/runbooks/audit.md`). `bootstrap-admin` itself needs 19.
 - The login `api.user` (`isp_api`) exists and is a member of `api_identity`; its password is in `api.password_file`.
 - `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
 
@@ -74,7 +75,7 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
 
-## 6. Logins, sessions, password changes, CSRF and the throttle (parts 2.4b3b1 to 2.4b4b)
+## 6. Logins, sessions, password changes, CSRF and the throttle (parts 2.4b3b1 to 2.4b4b, audit 2.5b1)
 
 - **A login** sends a username and a password; a one-time token from this command goes in the password field and
   works once. A session after a token, or after a password that must be changed, allows only setting a new
@@ -111,6 +112,11 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
     address.
   - **Many `login locked` lines, or `isp_api_login_locks_total` rising:** someone is guessing passwords. The
     `login failed` lines give the client of each failure.
+- **The audit** (part 2.5b1): every login, failed login, logout that ended a session and password change, a
+  refused one too, is a row of `isp_audit.events`, written with the action (`docs/runbooks/audit.md`, section 7).
+  If its row cannot be written, nothing is done and the answer is 503 `unavailable`; a failed password still counts
+  in the throttle. A failed login's row keeps the username that was tried, which only an auditor reads; the journal
+  never has it.
 - **The journal** (`journalctl -u isp-api`), JSON lines without passwords, tokens or typed usernames:
 
 | Message | Level | Fields |

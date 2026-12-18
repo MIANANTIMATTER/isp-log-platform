@@ -27,14 +27,17 @@ at deployment and are never in a migration.
 | Group role | Can | Cannot |
 |---|---|---|
 | `catalog_writer` | Register segments, change segment status | Delete or rewrite a segment, read audit |
-| `catalog_reader` | Read only searchable views, append audit | Read base tables |
+| `catalog_reader` | Read only searchable views; until migration 20, append to `search_audit` | Read base tables |
 | `search_reader` (migration 16, ADR 0030) | Read only the two searchable views; `isp-search`'s role | Read base tables, read or append audit, write anything |
 | `api_reader` (migration 17, ADR 0031) | Read the searchable views, the inventory and its history, and `isp_monitor`; for `isp-api` | Read segment rows, quarantine, checkpoints or audit, write anything |
-| `api_identity` (migrations 17 to 19, ADR 0031) | Read and create users, change a user's status, read roles and assignments; read and add credentials and one-time tokens, change a password's columns and end a token; call `isp_auth.bootstrap_admin`; read, add and delete sessions, and change only their use, idle expiry and end; for `isp-api` | Rename or delete a user, assign roles, delete or rewrite credentials or tokens, change a session's account, state or absolute expiry, read anything else |
+| `api_identity` (migrations 17 to 20, ADR 0031) | Read and create users, change a user's status, read roles and assignments; read and add credentials and one-time tokens, change a password's columns and end a token; call `isp_auth.bootstrap_admin`; read, add and delete sessions, and change only their use, idle expiry and end; call `isp_audit.append`; for `isp-api` | Rename or delete a user, assign roles, delete or rewrite credentials or tokens, change a session's account, state or absolute expiry, read anything else |
 | `catalog_admin` | Manage tenants, devices, parsers, users | Delete, read audit |
-| `catalog_auditor` | Read audit and identity | Change anything |
+| `catalog_auditor` | Read identity and the operational tables (inventory, checkpoints, quarantine, `isp_monitor`); until migration 20, `search_audit` | Change anything |
+| `audit_reader` (migration 20, ADR 0031) | Read `isp_audit.events`: the auditor's pages, `isp-api audit verify`, the chain head | Write anything, read anything else |
 
-`search_audit` is append-only, enforced by triggers that also apply to its owner.
+`search_audit` is append-only, enforced by triggers that also apply to its owner. Nothing ever wrote to it, and
+migration 20 took its grants away: the audit is `isp_audit.events`, a hash chain that only `isp_audit.append` adds
+to (ADR 0031, decision 12; `docs/schema/catalog-v1.md`).
 
 **Registration.** `SegmentWriter` calls a `PublishSink` after the manifest is durable. `CatalogSink`
 commits the segment, its IP ranges and its input ranges in one transaction per segment, never per

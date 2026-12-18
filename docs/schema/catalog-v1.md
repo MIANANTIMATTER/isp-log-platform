@@ -23,7 +23,7 @@
 | `users` | Identity only | Credentials are in `isp_auth` (migration 18, below) |
 | `roles` | `viewer`, `investigator`, `device_admin`, `platform_admin`, `auditor` | Seeded |
 | `user_roles` | Role per user, per tenant or global | A null tenant means global |
-| `search_audit` | Actor, tenant, criteria, result count, outcome | Append-only |
+| `search_audit` | Actor, tenant, criteria, result count, outcome | Append-only, never written; no role may use it since migration 20, whose `isp_audit.events` (below) is the audit |
 | `schema_migrations` | Applied migrations and checksums | Not readable by application roles |
 
 `exports` and `retention_jobs` (spec 8) are added by the phases that use them.
@@ -82,8 +82,10 @@ makes that segment unavailable. The search reports it and never reads that file.
 `isp-api` logs in as `isp_api`, a member of the two group roles of migration 17 (ADR 0031, decision 11):
 `api_reader` reads the searchable views, `tenants`, `devices`, `inventory_versions`, `device_audit` and the
 `isp_monitor` tables, and `api_identity` reads and creates `users`, changes only their `status`, and reads `roles`
-and `user_roles`. From migration 18, `api_identity` also has the accounts' rows in `isp_auth` (below). Neither reads
-segment rows, quarantine contents, checkpoints or `search_audit`, and neither writes anything else. Search results
+and `user_roles`. From migration 18, `api_identity` also has the accounts' rows in `isp_auth` (below), and from
+migration 20 it may call `isp_audit.append` and nothing else in `isp_audit`. Neither reads segment rows, quarantine
+contents, checkpoints, `search_audit` or the audit, and neither writes anything else. A third group role,
+`audit_reader` (migration 20), may only read `isp_audit.events`. Search results
 come only from `isp-search` (ADR 0030).
 
 ## Accounts: `isp_auth`
@@ -112,6 +114,24 @@ Migration 18 (part 2.4b2, ADR 0031 decisions 1, 3, 4 and 6) adds the schema `isp
   - **When it refuses:** while any active `platform_admin` exists (SQLSTATE `ISA01`).
   - **Two calls at once** take turns on advisory lock 7464321004, so only one makes an admin.
   - It is called by `isp-api bootstrap-admin` (`docs/runbooks/accounts.md`).
+
+## The audit: `isp_audit`
+
+Migration 20 (part 2.5a1, ADR 0031 decision 12) adds the schema `isp_audit` and its one table, `events`.
+
+- **A row** is one audited action from a fixed list: who (the account, or for a failed login the name tried), the
+  tenant, the request, the case reason and reference of a search or an export, its criteria, the outcome, the result
+  count and the client's address. Criteria hold the query's values, so only an auditor reads them.
+- **A hash chain:** each row's `hash` is SHA-256 of the row before's hash and the row's own encoding, so a row changed
+  or removed afterwards is found by `isp-api audit verify` (`docs/runbooks/audit.md`), as long as the rows after it
+  were left as they were.
+- **The only way in** is `isp_audit.append`, which runs with its owner's rights and takes advisory lock 7464321006.
+  `prev_hash` is unique, so the chain cannot fork.
+- **Never changed:** triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` for everyone, the owner included while they
+  are on, and nothing removes rows.
+- **No key:** the table's owner, with the triggers off, or a superuser can change a row and recompute every later
+  hash, and the chain still verifies. The chain head kept elsewhere shows it (part 2.5b4).
+- **Who may use it:** `api_identity` only calls `append`; `audit_reader` only reads `events`.
 
 ## Checkpoints
 

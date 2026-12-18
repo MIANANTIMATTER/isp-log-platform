@@ -70,7 +70,9 @@ paths:
         address over 15 minutes: after the 5th, each attempt waits 1 s, doubling up to 60 s, and a username's 10th
         locks it for 15 minutes. A refused attempt is 429 `too_many_attempts` with `Retry-After`, answered before
         the account is read, unknown usernames alike; while its username is locked, a one-time token still logs
-        in.
+        in. Every login and every failed password check is an audit row (part 2.5b1), written with the session or,
+        for a failure, even if the client has gone; when it cannot be written, nothing is done and the answer is
+        503 `unavailable`.
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -104,7 +106,8 @@ paths:
       summary: End the cookie's session, if there is one, and clear the cookie. Without a session it does nothing else.
       description: >-
         A live session's logout needs its CSRF token, so that no other site can end it; without a live session
-        there is nothing to end, and no token is asked for.
+        there is nothing to end, and no token is asked for. Ending a live session is an audit row (part 2.5b1),
+        written with it; when it cannot be written, the session stays and the answer is 503 `unavailable`.
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -131,7 +134,9 @@ paths:
         every one-time token not yet used, and the answer and the cookie are a new, active session. A session that
         ended meanwhile, for instance by a change from another browser, is answered 401 `session_expired` and
         changes nothing. The new session has a new CSRF token, in the answer. A wrong current password counts as a
-        failed login for the account's username (429 `too_many_attempts` as at a login).
+        failed login for the account's username (429 `too_many_attempts` as at a login). Every change, and every
+        refused one, is an audit row (part 2.5b1), written with the change; when it cannot be written, nothing
+        changes and the answer is 503 `unavailable`.
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -217,7 +222,7 @@ paths:
                   - "catalog unavailable: PostgreSQL does not answer\n"
                   - "catalog unavailable: the login was refused\n"
                   - "catalog unavailable: the login lacks a privilege of api_reader or api_identity\n"
-                  - "catalog unavailable: the database, schema or tables are missing (migration 19 is needed)\n"
+                  - "catalog unavailable: the database, a schema, a table or a function is missing (migration 20 is needed)\n"
                   - "catalog unavailable: no answer within the check's 2 s\n"
                   - "catalog unavailable: the password file cannot be read\n"
                   - "catalog unavailable: the check failed\n"

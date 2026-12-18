@@ -76,6 +76,16 @@ func TestIntegrationEachFailureHasItsReason(t *testing.T) {
 	noSessions.Exec("DROP TABLE isp_auth.sessions")
 	noAuth := testpg.New(t, true)
 	noAuth.Exec("REVOKE USAGE ON SCHEMA isp_auth FROM api_identity")
+	// Every login and logout writes its audit row: without migration 20's function, or without its grant, it is not
+	// ready either.
+	noAppend := testpg.New(t, true)
+	noAppend.Exec(`REVOKE EXECUTE ON FUNCTION isp_audit.append(text, text, uuid, text, text, text, text, text, text,
+		jsonb, bigint, inet) FROM api_identity`)
+	noAuditFunction := testpg.New(t, true)
+	noAuditFunction.Exec(`DROP FUNCTION isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb,
+		bigint, inet)`)
+	noAudit := testpg.New(t, true)
+	noAudit.Exec("DROP SCHEMA isp_audit CASCADE")
 	readerOnly := db.Login("it_go_api_reader_only", "api_reader")
 	identityOnly := db.Login("it_go_api_identity_only", "api_identity")
 	both := db.Login("it_go_api_both_wrong", "api_reader", "api_identity")
@@ -89,6 +99,9 @@ func TestIntegrationEachFailureHasItsReason(t *testing.T) {
 		{"api_reader without isp_monitor", "it_go_api_both_wrong", both, noMonitor.Name, MissingPrivileges},
 		{"api_identity without isp_auth", "it_go_api_both_wrong", both, noAuth.Name, MissingPrivileges},
 		{"a catalog without migration 19", "it_go_api_both_wrong", both, noSessions.Name, SchemaNotReady},
+		{"api_identity without the audit's append", "it_go_api_both_wrong", both, noAppend.Name, MissingPrivileges},
+		{"a catalog without the audit's append", "it_go_api_both_wrong", both, noAuditFunction.Name, SchemaNotReady},
+		{"a catalog without migration 20", "it_go_api_both_wrong", both, noAudit.Name, SchemaNotReady},
 		{"a wrong password", "it_go_api_both_wrong", wrong, db.Name, LoginRefused},
 		{"no such login", "it_go_api_nobody", wrong, db.Name, LoginRefused},
 		{"a database without the migrations", "it_go_api_both_wrong", both, empty.Name, SchemaNotReady},

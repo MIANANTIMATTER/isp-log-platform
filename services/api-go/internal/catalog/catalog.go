@@ -41,15 +41,22 @@ const (
 )
 
 // checkSQL needs both of isp_api's group roles: api_reader for the searchable view and the monitor's alerts, and
-// api_identity for users and the logins' tables of isp_auth (migrations 18 and 19). LIMIT 0 reads no row, but every
-// table's privileges are checked before it runs.
+// api_identity for users, the logins' tables of isp_auth (migrations 18 and 19) and the audit's append (migration
+// 20), which every login and logout writes through. LIMIT 0 reads no row, but every table's privileges are checked
+// before it runs; a missing function is an error (42883, or 3F000 without its schema), and a function the login may
+// not run is the second column, false.
 const checkSQL = `SELECT
 	(SELECT count(*) FROM (SELECT 1 FROM isp_catalog.searchable_segments LIMIT 0) AS reader)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_monitor.open_alerts LIMIT 0) AS monitor)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_catalog.users LIMIT 0) AS identity)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.credentials LIMIT 0) AS credentials)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.one_time_tokens LIMIT 0) AS tokens)
-	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.sessions LIMIT 0) AS sessions)`
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.sessions LIMIT 0) AS sessions),
+	has_function_privilege(
+		'isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb, bigint, inet)', 'EXECUTE')`
+
+// cannotAppend is a check that found the login may not run isp_audit.append: as PostgreSQL would answer a call.
+var cannotAppend = &pgconn.PgError{Code: "42501", Message: "the login may not execute isp_audit.append"}
 
 // Reason is what the last check found.
 type Reason int32
@@ -74,10 +81,11 @@ var reasons = [numReasons]struct{ label, text string }{
 	Unreachable:       {"unreachable", "PostgreSQL does not answer"},
 	LoginRefused:      {"login_refused", "the login was refused"},
 	MissingPrivileges: {"missing_privileges", "the login lacks a privilege of api_reader or api_identity"},
-	SchemaNotReady:    {"schema_not_ready", "the database, schema or tables are missing (migration 19 is needed)"},
-	TimedOut:          {"timeout", "no answer within the check's 2 s"},
-	PasswordFile:      {"password_file", "the password file cannot be read"},
-	Failed:            {"failed", "the check failed"},
+	SchemaNotReady: {"schema_not_ready",
+		"the database, a schema, a table or a function is missing (migration 20 is needed)"},
+	TimedOut:     {"timeout", "no answer within the check's 2 s"},
+	PasswordFile: {"password_file", "the password file cannot be read"},
+	Failed:       {"failed", "the check failed"},
 }
 
 // Label is the reason's metric label.
@@ -110,7 +118,7 @@ func classify(err error) Reason {
 			return LoginRefused
 		case "42501": // insufficient_privilege, also CONNECT on the database
 			return MissingPrivileges
-		case "3D000", "3F000", "42P01": // no such database, schema or table
+		case "3D000", "3F000", "42P01", "42883": // no such database, schema, table or function
 			return SchemaNotReady
 		case "57014": // query_canceled: statement_timeout, or the check's deadline
 			return TimedOut
@@ -262,7 +270,11 @@ func (c *Catalog) Check(ctx context.Context) Reason {
 	checkCtx, cancel := context.WithTimeout(ctx, CheckTimeout)
 	defer cancel()
 	var n int64
-	err := c.pool.QueryRow(checkCtx, checkSQL).Scan(&n)
+	var mayAppend bool
+	err := c.pool.QueryRow(checkCtx, checkSQL).Scan(&n, &mayAppend)
+	if err == nil && !mayAppend {
+		err = cannotAppend
+	}
 	if ctx.Err() != nil {
 		return NotChecked
 	}

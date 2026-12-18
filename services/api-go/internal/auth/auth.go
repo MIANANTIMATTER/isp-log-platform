@@ -18,6 +18,11 @@
 //
 // Journal lines name the account by its id, never by what was typed: a failed login's line has no username,
 // because people type passwords into that field. No line, error or metric holds a password or a token.
+//
+// Every login, failed login, logout and password change, and every refused password change, is an audit row
+// (internal/audit, part 2.5b1), written in the action's own transaction: if the row cannot be written, the action
+// is not done and the answer is 503 unavailable. A failed login's row keeps the username that was tried (ADR 0031,
+// decision 12), which only an auditor reads.
 package auth
 
 import (
@@ -37,6 +42,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"isp-log-platform/services/api-go/internal/accounts"
+	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/password"
 	"isp-log-platform/services/api-go/internal/server"
@@ -233,10 +239,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var also func(pgx.Tx) error
 	switch {
 	case !known:
-		h.loginFailed(w, r, at, "unknown_account", "", client)
+		h.loginFailed(w, r, at, "unknown_account", "", username, client)
 		return
 	case !acct.Active:
-		h.loginFailed(w, r, at, "not_active", acct.UserID, client)
+		h.loginFailed(w, r, at, "not_active", acct.UserID, username, client)
 		return
 	case passwordOK:
 		with, state = "password", sessions.Active
@@ -254,23 +260,28 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		sum := token.Sum(secret)
 		also = func(tx pgx.Tx) error { return accounts.UseToken(ctx, tx, acct.UserID, sum) }
 	default:
-		h.loginFailed(w, r, at, "wrong_password", acct.UserID, client)
+		h.loginFailed(w, r, at, "wrong_password", acct.UserID, username, client)
 		return
 	}
-	sess, err := h.store.Start(ctx, acct.UserID, state, client, cookieToken(r), also)
+	// The login's audit row is the session's transaction's last statement: no session without its row.
+	row := h.row(r, audit.Login, "ok", acct.UserID, acct.Username, client)
+	row.Criteria = map[string]string{"with": with, "state": string(state)}
+	sess, err := h.store.Start(ctx, acct.UserID, state, client, cookieToken(r), withRow(ctx, also, row))
 	switch {
 	case errors.Is(err, accounts.ErrTokenNotValid): // used by another login meanwhile
-		h.loginFailed(w, r, at, "wrong_password", acct.UserID, client)
+		h.loginFailed(w, r, at, "wrong_password", acct.UserID, username, client)
 		return
 	case errors.Is(err, sessions.ErrNotActive): // disabled meanwhile
-		h.loginFailed(w, r, at, "not_active", acct.UserID, client)
+		h.loginFailed(w, r, at, "not_active", acct.UserID, username, client)
 		return
 	case errors.Is(err, sessions.ErrFull):
 		at.abandoned()
-		h.logins[loginFull].Add(1)
 		h.logger.Warn("login refused: the platform has as many sessions as it allows", "request_id",
 			server.RequestID(r), "user_id", acct.UserID, "client", addressText(client))
-		server.WriteError(w, r, "sessions_full", sessionsFull)
+		if h.record(w, r, "login", h.row(r, audit.LoginFailed, "sessions_full", acct.UserID, username, client)) {
+			h.logins[loginFull].Add(1)
+			server.WriteError(w, r, "sessions_full", sessionsFull)
+		}
 		return
 	case err != nil:
 		at.abandoned()
@@ -285,9 +296,8 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	server.WriteJSON(w, http.StatusOK, view(sess))
 }
 
-// failed counts and logs a failed login: why, from a fixed list; the account only when the username named one.
+// failed logs a failed login: why, from a fixed list; the account only when the username named one.
 func (h *Handler) failed(r *http.Request, why, userID string, client netip.Addr) {
-	h.logins[loginFailedResult].Add(1)
 	attrs := []any{"request_id", server.RequestID(r), "reason", why}
 	if userID != "" {
 		attrs = append(attrs, "user_id", userID)
@@ -300,23 +310,71 @@ func (h *Handler) refuse(w http.ResponseWriter, r *http.Request) {
 	server.WriteError(w, r, "login_failed", loginFailed)
 }
 
-// loginFailed counts, logs and answers a failed login (401 login_failed), keeping its failure in the throttle.
-func (h *Handler) loginFailed(w http.ResponseWriter, r *http.Request, at *attempt, why, userID string, client netip.Addr) {
+// loginFailed logs, records, counts and answers a failed login (401 login_failed), keeping its failure in the
+// throttle whatever happens next. Its audit row has the username that was tried, and when this failure locked the
+// username, for how long. Without its row the answer is 503, counted as an error: each login has one result.
+func (h *Handler) loginFailed(w http.ResponseWriter, r *http.Request, at *attempt, why, userID, tried string,
+	client netip.Addr) {
 	h.failed(r, why, userID, client)
-	h.throttleFailure(r, at, userID, client)
-	h.refuse(w, r)
+	row := h.row(r, audit.LoginFailed, why, userID, tried, client)
+	if h.throttleFailure(r, at, userID, client) {
+		row.Criteria = map[string]int{"locked_minutes": int(lockFor / time.Minute)}
+	}
+	if h.record(w, r, "login", row) {
+		h.logins[loginFailedResult].Add(1)
+		h.refuse(w, r)
+	}
 }
 
-// throttleFailure keeps a failed password check's failure, and when it locked the username says so in the journal.
-func (h *Handler) throttleFailure(r *http.Request, at *attempt, userID string, client netip.Addr) {
+// throttleFailure keeps a failed password check's failure, and when it locked the username says so in the journal
+// and answers true.
+func (h *Handler) throttleFailure(r *http.Request, at *attempt, userID string, client netip.Addr) bool {
 	if !at.failed() {
-		return
+		return false
 	}
 	attrs := []any{"request_id", server.RequestID(r)}
 	if userID != "" {
 		attrs = append(attrs, "user_id", userID)
 	}
 	h.logger.Warn("login locked", append(attrs, "minutes", int(lockFor/time.Minute), "client", addressText(client))...)
+	return true
+}
+
+// row is an audit row of request r: its id and the client's address are the request's.
+func (h *Handler) row(r *http.Request, action audit.Action, outcome, userID, username string,
+	client netip.Addr) audit.Event {
+	return audit.Event{Action: action, Outcome: outcome, UserID: userID, Username: username,
+		RequestID: server.RequestID(r), ClientAddr: client}
+}
+
+// recordTimeout bounds a refusal's row, which does not end when the client goes away.
+const recordTimeout = 10 * time.Second
+
+// record writes an action's audit row in a transaction of its own, for an action that changed nothing, such as a
+// refusal. The refusal has happened, its password checked, so the row is written even when the client has gone
+// away. When it cannot be written, it answers 503 unavailable, as for what, and false: nothing goes unaudited.
+func (h *Handler) record(w http.ResponseWriter, r *http.Request, what string, row audit.Event) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+	defer cancel()
+	if _, err := audit.Append(ctx, h.db, row); err != nil {
+		h.unavailable(w, r, what, err)
+		return false
+	}
+	return true
+}
+
+// withRow runs also (nil for none), then writes row, in the transaction of a change: the change and its row commit
+// together or not at all.
+func withRow(ctx context.Context, also func(pgx.Tx) error, row audit.Event) func(pgx.Tx) error {
+	return func(tx pgx.Tx) error {
+		if also != nil {
+			if err := also(tx); err != nil {
+				return err
+			}
+		}
+		_, err := audit.Append(ctx, tx, row)
+		return err
+	}
 }
 
 // tooMany answers a password check the throttle refused: 429 too_many_attempts, with the wait in Retry-After, in
@@ -351,7 +409,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		h.csrfFailed(w, r, why, "")
 		return
 	}
-	text := cookieToken(r)
+	text, username := cookieToken(r), ""
 	if text != "" {
 		s, err := h.store.Check(r.Context(), text)
 		switch {
@@ -359,13 +417,19 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 			if !h.sameSession(w, r, s) {
 				return
 			}
+			username = s.Username
 		case errors.Is(err, sessions.ErrNone), errors.Is(err, sessions.ErrEnded), errors.Is(err, sessions.ErrExpired):
 		default:
 			h.unavailable(w, r, "logout", err)
 			return
 		}
 	}
-	userID, err := h.store.End(r.Context(), text, sessions.Logout)
+	// Only a live session ends, with its audit row in the same transaction.
+	client := clientAddress(r)
+	userID, err := h.store.EndWith(r.Context(), text, sessions.Logout, func(tx pgx.Tx, userID string) error {
+		_, err := audit.Append(r.Context(), tx, h.row(r, audit.Logout, "ok", userID, username, client))
+		return err
+	})
 	if err != nil {
 		h.unavailable(w, r, "logout", err)
 		return
@@ -426,20 +490,29 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 			return
 		}
 		if !mine || !match {
-			h.changes[changeWrongPassword].Add(1)
 			h.logger.Warn("password change refused", "request_id", server.RequestID(r), "reason", "wrong_current_password",
 				"user_id", s.UserID, "client", addressText(client))
-			h.throttleFailure(r, at, s.UserID, client)
-			server.WriteError(w, r, "wrong_password", wrongCurrent)
+			row := h.row(r, audit.PasswordChanged, "wrong_current_password", s.UserID, s.Username, client)
+			if h.throttleFailure(r, at, s.UserID, client) {
+				row.Criteria = map[string]int{"locked_minutes": int(lockFor / time.Minute)}
+			}
+			if h.record(w, r, "password change", row) {
+				h.changes[changeWrongPassword].Add(1)
+				server.WriteError(w, r, "wrong_password", wrongCurrent)
+			}
 			return
 		}
 		at.succeeded()
 	}
 	if err := password.Check(newPassword, s.Username); err != nil {
-		h.changes[changeRejected].Add(1)
 		h.logger.Info("password change refused", "request_id", server.RequestID(r), "reason", "rule",
 			"rule", rules[err], "user_id", s.UserID, "client", addressText(client))
-		server.WriteError(w, r, "password_rejected", err.Error())
+		row := h.row(r, audit.PasswordChanged, "rejected", s.UserID, s.Username, client)
+		row.Criteria = map[string]string{"rule": rules[err]}
+		if h.record(w, r, "password change", row) {
+			h.changes[changeRejected].Add(1)
+			server.WriteError(w, r, "password_rejected", err.Error())
+		}
 		return
 	}
 	hash, err := h.hasher.Hash(ctx, newPassword)
@@ -447,8 +520,10 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 		h.unavailable(w, r, "password change", err)
 		return
 	}
+	row := h.row(r, audit.PasswordChanged, "ok", s.UserID, s.Username, client)
+	row.Criteria = map[string]bool{"forced": s.State == sessions.PasswordChange}
 	fresh, err := h.store.Replace(ctx, cookieToken(r), s.UserID, sessions.PasswordChanged, sessions.Active, client,
-		func(tx pgx.Tx) error { return accounts.SetPassword(ctx, tx, s.UserID, hash) })
+		withRow(ctx, func(tx pgx.Tx) error { return accounts.SetPassword(ctx, tx, s.UserID, hash) }, row))
 	switch {
 	case errors.Is(err, sessions.ErrEnded), errors.Is(err, sessions.ErrNotActive):
 		// Ended, or its account disabled, since require read it.

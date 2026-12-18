@@ -110,3 +110,25 @@ Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'
 | `no answer in time` | The read ran for an hour, or the database did not answer. Check its load, then run it again |
 | `interrupted` | A signal stopped it, and nothing was recorded. Run it again |
 | `the system log cannot be opened, so the chain was not checked` | Check `systemd-journald` (or the syslog socket), then run it again |
+
+## 7. What is recorded
+
+Each row is written with its action, in the same transaction where the action changes something. **If the row
+cannot be written, the action is not done** and the answer is 503 `unavailable`: nothing is ever done unaudited. A
+refusal (a failed login, a refused password change) has its row even when the client has hung up.
+
+| Action | Outcomes | Also in the row |
+|---|---|---|
+| `login` (2.5b1) | `ok` | the account; criteria `with` (`password` or `one_time_token`) and `state` (`active` or `password_change`) |
+| `login_failed` (2.5b1) | `wrong_password`, `unknown_account`, `not_active`, `sessions_full` | the username that was tried, which may be a mistyped password, so only an auditor reads it; the account when the name is one; criteria `locked_minutes` when this failure locked the username |
+| `logout` (2.5b1) | `ok` | the account. Only a logout that ended a live session has a row |
+| `password_changed` (2.5b1) | `ok`, `wrong_current_password`, `rejected` | criteria `forced` for `ok`, `rule` for `rejected`, `locked_minutes` when a wrong current password locked the username |
+| `audit_verified` (2.5a2) | `intact`, `broken` | no account; the head and the first break in criteria, the rows checked as the result count |
+
+- **Every row** of a request has its request id (`X-Request-Id`, also in the journal's lines) and the client's
+  address. No row holds a password or a token.
+- **Still to come:** throttled logins and CSRF refusals (2.5b2); `bootstrap`, recovery and `session_expired`
+  (2.5b3); searches, exports, live logs and admin changes with their parts (2.6, 2.7, 2.9).
+- **`isp-api`'s 503s while the audit is down:** its journal says `login: the account database cannot be used` (or
+  `logout:`, `password change:`) with a `reason`: `missing_privileges` when `isp_api` lost `api_identity` or its
+  grant on `isp_audit.append`, `schema_not_ready` when migration 20 is missing. `/ready` says the same.

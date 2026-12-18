@@ -347,6 +347,91 @@ func TestIntegrationEndedSessionsAndAccounts(t *testing.T) {
 	}
 }
 
+// TestIntegrationEndWith: also runs in the transaction that ends a live session, with its account, and when also
+// fails the session is not ended and not counted. An ended, an expired or an unknown session calls nothing, and an
+// expired one is left as it is (part 2.5b3 records it).
+func TestIntegrationEndWith(t *testing.T) {
+	db, _, store := open(t, Default)
+	ctx := context.Background()
+	user := users(t, db, 1)[0]
+	start := func() Session {
+		t.Helper()
+		sess, err := store.Start(ctx, user, Active, client, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess
+	}
+	ended := func() string {
+		t.Helper()
+		var b bytes.Buffer
+		store.WriteMetrics(&b)
+		for _, line := range strings.Split(b.String(), "\n") {
+			if strings.HasPrefix(line, `isp_api_sessions_ended_total{reason="logout"} `) {
+				return line
+			}
+		}
+		t.Fatal("no logout metric")
+		return ""
+	}
+
+	sess := start()
+	var got string
+	var endedFirst bool
+	userID, err := store.EndWith(ctx, sess.Token, Logout, func(tx pgx.Tx, userID string) error {
+		got = userID
+		return tx.QueryRow(ctx, `SELECT ended_at IS NOT NULL AND end_reason = 'logout' FROM isp_auth.sessions
+			WHERE session_sha256 = sha256(convert_to($1, 'UTF8'))`, sess.Token).Scan(&endedFirst)
+	})
+	if userID != user || err != nil || got != user || !endedFirst {
+		t.Errorf("EndWith: %q, %v; also had %q and saw the session ended: %t", userID, err, got, endedFirst)
+	}
+	if m := ended(); !strings.HasSuffix(m, " 1") {
+		t.Errorf("after one logout: %s", m)
+	}
+
+	failure := errors.New("fictional failure")
+	sess = start()
+	failing := func(pgx.Tx, string) error { return failure }
+	if userID, err := store.EndWith(ctx, sess.Token, Logout, failing); userID != "" || !errors.Is(err, failure) {
+		t.Errorf("when also fails: %q, %v", userID, err)
+	}
+	if _, err := store.Check(ctx, sess.Token); err != nil {
+		t.Errorf("the session after also failed: %v", err)
+	}
+	if m := ended(); !strings.HasSuffix(m, " 1") {
+		t.Errorf("after also failed: %s", m)
+	}
+
+	calls := 0
+	never := func(pgx.Tx, string) error { calls++; return nil }
+	expired := start()
+	db.Exec(`UPDATE isp_auth.sessions SET last_seen_at = now() - interval '31 minutes',
+		created_at = now() - interval '31 minutes', idle_expires_at = now() - interval '1 minute'
+		WHERE session_sha256 = sha256(convert_to('` + expired.Token + `', 'UTF8'))`)
+	logout := start()
+	if _, err := store.End(ctx, logout.Token, Logout); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"ended": logout.Token, "expired": expired.Token,
+		"unknown": strings.Repeat("A", 43), "malformed": "not a token", "none": ""} {
+		if userID, err := store.EndWith(ctx, text, Logout, never); userID != "" || err != nil {
+			t.Errorf("%s: %q, %v", name, userID, err)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("also was called %d times", calls)
+	}
+	var stillOpen bool
+	row(t, db, expired, "ended_at IS NULL AND end_reason IS NULL", &stillOpen)
+	if !stillOpen {
+		t.Error("an expired session was ended by a logout")
+	}
+	if m := ended(); !strings.HasSuffix(m, " 2") {
+		t.Errorf("after one more logout: %s", m)
+	}
+}
+
 // TestIntegrationALoginEndsTheBrowsersSession: Start ends the session the browser sent, whosever it is, before it
 // counts the account's sessions, so a login from a browser that already had one does not also end an older one;
 // and nothing ends when the login's own change fails.

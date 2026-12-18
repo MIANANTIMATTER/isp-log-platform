@@ -289,9 +289,12 @@
     - **Tested also:** each caller's tenants as the handler gets them, with a platform-wide permission only for an
       assignment for every tenant; the session, its state and the CSRF checks before the assignments; a role given
       and taken within one session; 503 without the assignments' table; every journal line and series.
-  - **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026)** is built in four parts, each pushed without a stop
+  - **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026)** is built in parts, each pushed without a stop
     between them: 2.5a1 the table and its Go package; 2.5a2 `isp-api audit verify`; 2.5b a row for every action
-    that exists; 2.5c the auditor's view. Search, export, live-log and admin rows come with 2.6, 2.7 and 2.9.
+    that exists, in four parts split at its start (2.5b1 logins, logouts and password changes; 2.5b2 throttled
+    logins and CSRF refusals, with a limit per network; 2.5b3 bootstrap, recovery and session expiry; 2.5b4 the
+    hourly chain head, `audit verify --head` and `/ready` needing `audit_reader`); 2.5c the auditor's view.
+    Search, export, live-log and admin rows come with 2.6, 2.7 and 2.9.
   - **2.5a1 (18 Dec 2026), decision 12's table** (migration 20, `services/api-go/internal/audit`):
     - **`isp_audit.events`:** decision 12's columns, with `request_id` and `export_id` as text under the request
       ids' rule (1 to 64 characters of A-Z a-z 0-9 . _ : -), because nginx's and `isp-api`'s ids are not UUIDs.
@@ -347,6 +350,36 @@
       empty chain and one with rows; the read's transaction; a changed and a removed row; each failure (a missing
       role, no system log or one that takes no line, a signal, PostgreSQL down, migration 20 missing) with its exit
       code and words. 23 deliberate breaks, all caught.
+  - **2.5b1 (18 Dec 2026), the rows of logins, logouts and password changes** (`services/api-go/internal/auth`,
+    `internal/sessions`, `internal/catalog`; `docs/runbooks/audit.md`, section 7):
+    - **The rows:** `login` `ok` (criteria `with` and `state`); `login_failed` `wrong_password`, `unknown_account`,
+      `not_active` or `sessions_full`, with the name that was tried, the account when the name is one, and
+      `locked_minutes` when this failure locked the username; `logout` `ok`, only when a live session ended;
+      `password_changed` `ok` (`forced`), `wrong_current_password` (`locked_minutes` when it locked) or `rejected`
+      (`rule`). Each has the request id and the client's address, and none a password or a token.
+    - **With the action:** a login's, a logout's and a password change's row is the last statement of the
+      transaction that starts or ends the session (and uses the token, or sets the password), so the chain's lock
+      is held only until the commit, and is always taken after the sessions' (7464321005). A refusal changes
+      nothing, so its row has a transaction of its own.
+    - **No row, no action:** when the row cannot be written, nothing is done (no session, no logout, no new
+      password, no token used) and the answer is 503 `unavailable`, counted as an error in the metrics; a refusal is
+      counted only once its row is in. A failed password check still counts in the throttle, so an audit outage
+      cannot be used to guess faster. A refusal has happened once its password is checked, so its row is written
+      even when the client has gone away (a context the client cannot end, at most 10 s).
+    - **A logout no longer ends an expired session:** it ended when it expired, which 2.5b3 records.
+    - **`/ready`** also asks whether the login may execute `isp_audit.append`: `missing_privileges` when not,
+      `schema_not_ready` ("migration 20 is needed") when the function or its schema is missing (SQLSTATE 42883 is
+      now classed with 3D000, 3F000 and 42P01).
+    - **Documents brought up to date:** ADR 0017's role table and `docs/schema/catalog-v1.md` had not been given
+      migration 20 in 2.5a1: `api_identity`'s `append`, `audit_reader`, `search_audit` without grants, and a section
+      on `isp_audit`.
+    - **Tests:** each row's fields and request id, against PostgreSQL, through isp-api's own server; a logout of an
+      ended, an expired, an unknown or no session without a row; the lock in a login's and a password change's row;
+      with `append` revoked, each action answered 503 with nothing changed, the throttle still counting, the
+      journal's reason, the metrics, and the next login recorded once the grant is back; `EndWith` (the account
+      given, nothing ended or counted when its function fails, nothing called for a session not live); `/ready`
+      without the grant, the function or the schema; a refusal's row written after the client left. 28 deliberate
+      breaks, all caught (one rewritten first, as it did not compile).
 
 ## Context
 

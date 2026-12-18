@@ -154,10 +154,11 @@ func New(db DB, limits Limits) (*Store, error) {
 // Limits are the store's limits.
 func (s *Store) Limits() Limits { return s.limits }
 
-// Start starts a session for an active account: a login. In one transaction it runs also (nil for none), such as
-// using up a one-time token; ends the session of old, the token of the browser's current session if it sent one
-// ("" for none), whosever it is, as replaced; and ends the account's oldest when it already has PerUser. It is
-// refused with ErrFull when the platform has Total, and then nothing is changed.
+// Start starts a session for an active account: a login. In one transaction it ends the session of old, the token
+// of the browser's current session if it sent one ("" for none), whosever it is, as replaced; ends the account's
+// oldest when it already has PerUser; and, once the new session is in, runs also (nil for none), such as using up a
+// one-time token and writing the login's audit row, last, so that a lock also takes is held only until the commit.
+// It is refused with ErrFull when the platform has Total, and then nothing is changed.
 func (s *Store) Start(ctx context.Context, userID string, state State, client netip.Addr, old string,
 	also func(pgx.Tx) error) (Session, error) {
 	return s.start(ctx, userID, -1, state, client, old, "", also)
@@ -165,8 +166,8 @@ func (s *Store) Start(ctx context.Context, userID string, state State, client ne
 
 // Replace is how an account gets a new session id from one of its sessions, such as at a password change: in one
 // transaction it checks that current, the token of the session asking, is still a live session of userID (otherwise
-// ErrEnded, and nothing is changed: another change may have ended it meanwhile), runs also (nil for none), ends
-// every session of the account for why, and starts a new one.
+// ErrEnded, and nothing is changed: another change may have ended it meanwhile), ends every session of the account
+// for why, starts a new one, and runs also (nil for none) last, as Start does.
 func (s *Store) Replace(ctx context.Context, current, userID string, why EndReason, state State, client netip.Addr,
 	also func(pgx.Tx) error) (Session, error) {
 	if !token.Valid(current) {
@@ -202,11 +203,6 @@ func (s *Store) start(ctx context.Context, userID string, why EndReason, state S
 			return ErrNotActive
 		} else if err != nil {
 			return err
-		}
-		if also != nil {
-			if err := also(tx); err != nil {
-				return err
-			}
 		}
 		if why >= 0 {
 			tag, err := tx.Exec(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = $2
@@ -254,12 +250,18 @@ func (s *Store) start(ctx context.Context, userID string, why EndReason, state S
 			address = client.Unmap().String()
 		}
 		sess.Token, sess.UserID, sess.State, sess.CSRFSecret = text, userID, state, csrf
-		return tx.QueryRow(ctx, `INSERT INTO isp_auth.sessions (session_sha256, user_id, state, csrf_secret,
+		if err := tx.QueryRow(ctx, `INSERT INTO isp_auth.sessions (session_sha256, user_id, state, csrf_secret,
 				client_address, idle_expires_at, absolute_expires_at)
 			VALUES ($1, $2, $3, $4, $5::inet, now() + $6 * interval '1 millisecond', now() + $7 * interval '1 millisecond')
 			RETURNING created_at, idle_expires_at, absolute_expires_at`,
 			sum, userID, string(state), csrf, address, s.limits.Idle.Milliseconds(), s.limits.Absolute.Milliseconds()).
-			Scan(&sess.CreatedAt, &sess.IdleExpiresAt, &sess.AbsoluteExpiresAt)
+			Scan(&sess.CreatedAt, &sess.IdleExpiresAt, &sess.AbsoluteExpiresAt); err != nil {
+			return err
+		}
+		if also != nil {
+			return also(tx)
+		}
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, ErrFull) {
@@ -339,25 +341,64 @@ func (s *Store) check(ctx context.Context, text string) (Session, error) {
 	return sess, nil
 }
 
-// End ends the session of a cookie's token for why, and answers its account, or "" if there was none to end.
+// End ends the live session of a cookie's token for why, and answers its account, or "" if there was none to end.
 func (s *Store) End(ctx context.Context, text string, why EndReason) (string, error) {
+	return s.EndWith(ctx, text, why, nil)
+}
+
+// EndWith is End that, when it ends a session, runs also (nil for none) in the same transaction with the session's
+// account, such as writing a logout's audit row; if also fails, the session is not ended.
+func (s *Store) EndWith(ctx context.Context, text string, why EndReason, also func(pgx.Tx, string) error) (string,
+	error) {
 	if !token.Valid(text) {
 		return "", nil
 	}
-	return s.end(ctx, token.Sum(text), why)
+	if also == nil {
+		return s.end(ctx, token.Sum(text), why)
+	}
+	var userID string
+	err := inTx(ctx, s.db, func(tx pgx.Tx) error {
+		ended, err := endIn(ctx, tx, token.Sum(text), why)
+		if err != nil || ended == "" {
+			return err
+		}
+		userID = ended
+		return also(tx, ended)
+	})
+	if err != nil {
+		return "", err
+	}
+	if userID != "" {
+		s.ended[why].Add(1)
+	}
+	return userID, nil
 }
 
 func (s *Store) end(ctx context.Context, sum []byte, why EndReason) (string, error) {
-	var userID string
-	err := s.db.QueryRow(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = $2
-		WHERE session_sha256 = $1 AND ended_at IS NULL RETURNING user_id::text`, sum, why.String()).Scan(&userID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	} else if err != nil {
+	userID, err := endIn(ctx, s.db, sum, why)
+	if err != nil || userID == "" {
 		return "", err
 	}
 	s.ended[why].Add(1)
 	return userID, nil
+}
+
+// querier runs one statement: the store's database or a transaction.
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// endIn ends the live session of sum for why through q, and answers its account, or "" if there was none to end.
+// An expired session stays as it is: it ended when it expired, not now (part 2.5b3 records it).
+func endIn(ctx context.Context, q querier, sum []byte, why EndReason) (string, error) {
+	var userID string
+	err := q.QueryRow(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = $2
+		WHERE session_sha256 = $1 AND ended_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now()
+		RETURNING user_id::text`, sum, why.String()).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return userID, err
 }
 
 // Cleanup deletes the sessions that ended or expired more than keep ago, and answers how many.

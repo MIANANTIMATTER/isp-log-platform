@@ -123,6 +123,7 @@ func TestEveryErrorHasOneReason(t *testing.T) {
 		{pg("3D000"), SchemaNotReady},
 		{pg("3F000"), SchemaNotReady},
 		{pg("42P01"), SchemaNotReady},
+		{pg("42883"), SchemaNotReady},
 		{pg("57014"), TimedOut},
 		{pg("53300"), Unreachable},
 		{pg("57P03"), Unreachable},

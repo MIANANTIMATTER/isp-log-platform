@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5a2 (`isp-api audit verify`); next 2.5b (a row for every action that exists), without a
-# stop
+# Handoff: Phase 2, part 2.5b1 (the audit rows of logins, logouts and password changes); next 2.5b2 (the rows of
+# throttled logins and CSRF refusals), without a stop
 
 ## Exact state (18 Dec 2026)
 
@@ -852,10 +852,11 @@
         - **Not run, not affected:** `make test-integration`, the deploy test, `make test-rpm`, the fuzz smoke
           and the UI tests. No code, config, schema or UI changed, and the deploy and RPM harnesses use this
           module's helpers but neither `Stack` nor an `apache/kafka` container.
-- **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026), in four sub-parts,** each pushed, without a stop between
-  them (2.5a split in two at its start): 2.5a1 the audit table and its Go package; 2.5a2 `isp-api audit verify`;
-  2.5b a row for every action that exists; 2.5c the auditor's view (prompt's 2.5; ADR 0031 decision 12). Search,
-  export, live-log and admin rows come with 2.6, 2.7 and 2.9.
+- **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026), in sub-parts,** each pushed, without a stop between
+  them (2.5a split in two and 2.5b in four at their starts): 2.5a1 the audit table and its Go package; 2.5a2
+  `isp-api audit verify`; 2.5b1 to 2.5b4 a row for every action that exists, the hourly head and `--head`; 2.5c the
+  auditor's view (prompt's 2.5; ADR 0031 decision 12). Search, export, live-log and admin rows come with 2.6, 2.7
+  and 2.9. After 2.5, a stop for the owner's "go" before 2.6.
   - **2.5a1 (`e0c5079`; CI run 50335160145: every job green, gate and not-gate):** details in ADR 0031, "Built so far".
     - **Migration 20:** `isp_audit.events` with decision 12's columns; a SHA-256 chain that only
       `isp_audit.append` (`SECURITY DEFINER`) writes, under the chain's advisory lock (7464321006), with a unique
@@ -912,7 +913,8 @@
       - **Not run, not affected:** the forward suite (no PostgreSQL in its path), the fuzz smoke (no parser change)
         and the UI tests (no UI change; the UI seed, which applies migration 20 too, uses the owner's container
         name locally, and CI's UI job runs it).
-  - **2.5a2 (this part):** details in ADR 0031, "Built so far", and the new `docs/runbooks/audit.md`.
+  - **2.5a2 (`761a260`; CI run 50339882260: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and the new `docs/runbooks/audit.md`.
     - **`isp-api audit verify --config PATH`:** reads the whole chain in one statement, in a read-only transaction
       whose `statement_timeout` is raised to an hour (the pool's is 15 s), and checks it with `Verify`. 1,000,000
       search rows (698 MB) took 5.2 s on the development machine; appending them took 4 minutes.
@@ -926,9 +928,9 @@
     - **Failures in fixed words, with the SQLSTATE:** a login not in `audit_reader`, or without `api_identity`'s
       privilege (the check is still printed); migration 20 missing; PostgreSQL down; a signal (`interrupted`).
     - **`isp_api` must be a member of `audit_reader`** for the check (`GRANT audit_reader TO isp_api;`, in the
-      runbook). From 2.5b `isp-api run` needs it too, for the hourly head: `/ready` will check it, and the example
+      runbook). From 2.5b4 `isp-api run` needs it too, for the hourly head: `/ready` will check it, and the example
       config's comment on `api.user` will name it.
-    - **Moved to 2.5b:** `--head SEQ:HASH`, which compares the chain with a head kept elsewhere; until then the
+    - **Moved to 2.5b4:** `--head SEQ:HASH`, which compares the chain with a head kept elsewhere; until then the
       runbook's section 4 does it by hand.
     - **Tests:**
       - **unit:** the arguments checked before anything is opened (seven usages, a missing config, an unsafe
@@ -953,6 +955,71 @@
       - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
       - `make govulncheck`: no vulnerability;
       - `make test-integration`: 122 of 122 (63 Rust, and `isp-api`'s 59, 3 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
+        the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
+  - **2.5b split in four at its start (18 Dec 2026),** because each kind of row needs its own care:
+    - **2.5b1 (this part):** logins, failed logins, logouts and password changes, each with its action.
+    - **2.5b2:** throttled logins and CSRF refusals. They cost an attacker nothing, and every row takes the chain's
+      lock, so they get at most one row a minute per IPv4 address or IPv6 /64, carrying the count, under a
+      platform-wide cap.
+    - **2.5b3:** `bootstrap-admin` and `--recover` (their texts move to migration 20) and session expiry, if
+      possible without a migration.
+    - **2.5b4:** the chain head in the journal every hour; `audit verify --head SEQ:HASH`; `/ready` needing
+      `audit_reader`, and the example config's comment on `api.user` naming it.
+  - **2.5b1 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 7.
+    - **The rows:** `login` `ok`; `login_failed` for each failed password check (`wrong_password`,
+      `unknown_account`, `not_active`) and for `sessions_full`, with the name that was tried and `locked_minutes`
+      when it locked the username; `logout` only when a live session ended; `password_changed` `ok` (`forced`),
+      `wrong_current_password` and `rejected` (`rule`). Each has the request id and the client's address.
+    - **With the action, or nothing:** a login's, a logout's and a password change's row is the last statement of
+      the session's transaction, so the chain's lock is held only until the commit and always after the sessions'
+      lock. A refusal's row has a transaction of its own. When a row cannot be written, nothing is done and the
+      answer is 503 `unavailable`; a failed password still counts in the throttle.
+    - **Changed on the way:**
+      - a logout no longer ends an expired session (2.5b3 records the expiry);
+      - a refused login or password change is counted in the metrics only once its row is in, otherwise as an
+        error, so each request has one result;
+      - `Start` and `Replace` run their extra statements last, after the new session's row.
+    - **`/ready`** also asks whether the login may execute `isp_audit.append`: `missing_privileges` without the
+      grant; `schema_not_ready`, now "migration 20 is needed", without the function (SQLSTATE 42883, newly
+      classified) or its schema. `bootstrap-admin`'s texts still say migration 19 until 2.5b3.
+    - **Found on the way:** 2.5a1 had not brought ADR 0017's role table or `docs/schema/catalog-v1.md` up to
+      migration 20; both now have `api_identity`'s `append`, `audit_reader`, `search_audit` without grants and, in
+      the schema, a section on `isp_audit`.
+    - **Tests (against PostgreSQL, through `isp-api`'s own server):**
+      - every row of a run of logins, failures, changes and logouts, its fields, request id and address; a logout
+        of an ended, an expired, an unknown or no session without a row; no row holding a password or a token;
+      - the 10th failure's row with `locked_minutes`, for a login's and for a password change's;
+      - with `append` revoked: a login, a token's login, a failed login, three password changes and a logout each
+        answered 503, with no session, token, password or row changed; the throttle still counting both failures;
+        the journal's reason `missing_privileges`; the metrics as errors only; with the grant back, the next login
+        recorded;
+      - `EndWith`: its function in the session's transaction with the account; when it fails, the session still
+        live and not counted; never called for an ended, expired, unknown or malformed session, and an expired one
+        left as it is;
+      - `/ready` without `append`'s grant (`missing_privileges`), without the function or without its schema
+        (`schema_not_ready`), and 42883 classified;
+      - a refusal's row written when the request's context has already ended (the client hung up).
+    - **Deliberate breaks: 28, all caught.** One, the logout's row not written, first did not compile (it left
+      two variables unused), so it proved nothing; rewritten, it is caught.
+      - the handler: the login's row not written, or without its criteria; the token's use skipped; a failed login
+        not recorded, or counted before its row; the lock missing from a login's or a change's row;
+        `sessions_full` not recorded, or without the name; the logout's row not written, or without the name; a
+        wrong current password or a rejected one not recorded, or counted before its row; the rule missing; the
+        change's row not written; a forced change recorded as chosen; rows without the request id or the client;
+        a failed row answered as written; a refusal's row ended with the client;
+      - the session store: `EndWith` calling its function when nothing ended, counting when it fails, or giving no
+        account; a logout ending an expired session;
+      - `/ready`: the grant ignored; 42883 not classified; another function asked about.
+    - **Also found:** a refusal's row was written with the request's context, so a client that hung up right
+      after a wrong password left no row (the throttle and the journal still had it). It now has a context of its
+      own, at most 10 s.
+    - **Local tests before the push (18 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 127 of 127 (63 Rust, and `isp-api`'s 64, 5 of them new);
       - the leak scan: no hits.
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
