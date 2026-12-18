@@ -85,8 +85,9 @@ makes that segment unavailable. The search reports it and never reads that file.
 and `user_roles`. From migration 18, `api_identity` also has the accounts' rows in `isp_auth` (below), and from
 migration 20 it may call `isp_audit.append` and nothing else in `isp_audit`. Neither reads segment rows, quarantine
 contents, checkpoints, `search_audit` or the audit, and neither writes anything else. A third group role,
-`audit_reader` (migration 20), may only read `isp_audit.events`. Search results
-come only from `isp-search` (ADR 0030).
+`audit_reader` (migration 20), may only read `isp_audit.events`; from part 2.5b4a `isp_api` is a member of it too,
+for the chain head it writes to the system log every hour, and `/ready` checks it. Search results come only from
+`isp-search` (ADR 0030).
 
 ## Accounts: `isp_auth`
 

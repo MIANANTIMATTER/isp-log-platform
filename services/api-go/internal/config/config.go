@@ -8,7 +8,8 @@
 // key, never a secret.
 //
 // From part 2.4a2b it also reads the catalog section's host, port, database and sslmode: isp-api logs in to the same
-// PostgreSQL as its own role (api.user, a member of api_reader and api_identity, migration 17), never as the writer.
+// PostgreSQL as its own role (api.user, a member of api_reader and api_identity, migration 17, and of audit_reader,
+// migration 20), never as the writer.
 package config
 
 import (

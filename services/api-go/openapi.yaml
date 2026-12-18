@@ -225,7 +225,7 @@ paths:
                   - "catalog unavailable: not checked yet\n"
                   - "catalog unavailable: PostgreSQL does not answer\n"
                   - "catalog unavailable: the login was refused\n"
-                  - "catalog unavailable: the login lacks a privilege of api_reader or api_identity\n"
+                  - "catalog unavailable: the login lacks a privilege of api_reader, api_identity or audit_reader\n"
                   - "catalog unavailable: the database, a schema, a table or a function is missing (migration 20 is needed)\n"
                   - "catalog unavailable: no answer within the check's 2 s\n"
                   - "catalog unavailable: the password file cannot be read\n"

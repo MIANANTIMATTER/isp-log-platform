@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5b3 (the audit rows of bootstrap-admin and of session expiry); next 2.5b4 (the hourly
-# chain head, `audit verify --head` and `/ready` needing `audit_reader`), without a stop
+# Handoff: Phase 2, part 2.5b4a (the audit chain's head in the system log every hour, and `/ready` needing
+# `audit_reader`); next 2.5b4b (`audit verify --head`), without a stop
 
 ## Exact state (18 Dec 2026)
 
@@ -967,7 +967,8 @@
     - **2.5b3:** `bootstrap-admin` and `--recover` (their texts move to migration 20) and session expiry, if
       possible without a migration.
     - **2.5b4:** the chain head in the journal every hour; `audit verify --head SEQ:HASH`; `/ready` needing
-      `audit_reader`, and the example config's comment on `api.user` naming it.
+      `audit_reader`, and the example config's comment on `api.user` naming it. Built in two parts (split at its
+      start): 2.5b4a the head and `/ready`; 2.5b4b `--head`.
     - **2.5b5 (added in 2.5b3):** the alert email of `bootstrap-admin --recover`. ADR 0031's decision 3 and its
       2.4b2 entry put it in 2.5; the split above had left it out. Alert emails come from `isp-monitor`, which
       watches services' metrics and cannot see a one-shot command, so its design is settled at its start.
@@ -1070,8 +1071,8 @@
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
-  - **2.5b3 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 7. No
-    migration.
+  - **2.5b3 (`3e98b70`; CI run 50361714780: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/audit.md`, section 7. No migration.
     - **`bootstrap` rows:** `created` and `recovered`, with the account, are the last statement of the command's
       change, so without the row nothing is made or recovered and the run fails as for any database failure;
       `refused` is written on its own, with the username given and its reason (`admin_exists`, `username_taken`,
@@ -1126,6 +1127,33 @@
         `make test-rpm` and the fuzz smoke cannot see the change. No suite outside `make test-integration` runs
         `bootstrap-admin` (the Rust catalog test calls its database function), and the UI does not call `isp-api`
         yet.
+  - **2.5b4a (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 4.
+    - **The head:** `isp-api run` writes `audit head: seq <n> hash <hex>` (or `audit head: none`) to the system log,
+      a notice at facility auth like `bootstrap-admin`'s and `audit verify`'s lines, at its start and every hour.
+      `api.log_level` cannot turn it off. A head not written (the audit not read, or the system log not taking the
+      line) is a warning in `isp-api`'s own journal with its cause, counted in `isp_api_audit_heads_total{result}`,
+      and tried again a minute later.
+    - **`/ready`** needs `audit_reader` as well: without it, `missing_privileges`, whose text now names all three
+      roles. The example config's comment on `api.user` names them; the deploy (2.10) must grant it.
+    - **Tests (against PostgreSQL):** the heads of an empty chain and of a chain, each line exact; a system log that
+      cannot be opened or takes no line, and a login without `audit_reader`, each logged with its cause and
+      counted; a failed head tried again after the retry, a written one waiting its round, the rounds stopping with
+      their context; `/ready` without `audit_reader`; the built binary's warning and series without PostgreSQL
+      (its first head read runs beside the first catalog check, so the test takes their lines in either order).
+    - **Deliberate breaks: 14, all caught:** the audit left out of `/ready`'s check; the oldest row read as the
+      head; no head at the start; no retry after a failure; a written head tried again soon; an empty chain written
+      as seq 0; the head as an error line; a refused line counted as written, or not logged; a failed read not
+      logged or not counted; a written head not counted; the heads not run by `isp-api`, or their series not
+      reported.
+    - **Local tests before the push (18 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 139 of 139 (63 Rust, and `isp-api`'s 76, 2 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no Rust code, migration or schema changed, and in the example config only the
+        comment on `api.user`, so the static binaries are the same, and the forward suite, the pipeline gate, the
+        crash and outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. The
+        UI does not call `isp-api` yet.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

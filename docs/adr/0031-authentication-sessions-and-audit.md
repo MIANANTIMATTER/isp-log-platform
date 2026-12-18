@@ -436,6 +436,22 @@
       rounds stopping with their context). 42 deliberate breaks, 41 caught; the 42nd, a failed row ignored inside
       the cleanup's transaction, cannot change anything, since PostgreSQL ends a transaction at its first error and
       its commit then fails.
+  - **2.5b4a (18 Dec 2026), the hourly chain head and `/ready` needing `audit_reader`**
+    (`services/api-go/cmd/isp-api/heads.go`, `internal/audit`, `internal/catalog`; 2.5b4 is built in two parts,
+    2.5b4b being `audit verify --head`):
+    - **The head:** `isp-api run` reads the newest row's seq and hash (`audit.ReadHead`, through the primary key) at
+      its start and every hour, and writes `audit head: seq <n> hash <hex>`, or `audit head: none`, to the system
+      log as a notice, facility auth, as `bootstrap-admin` and `audit verify` do, so `api.log_level` cannot turn it
+      off. A head not written (the audit not read, or the system log not taking the line) is logged with its cause
+      in `isp-api`'s own journal, counted (`isp_api_audit_heads_total{result}`) and tried again a minute later.
+    - **`/ready`** also reads no row of `isp_audit.events`, so a login without `audit_reader` is
+      `missing_privileges`, whose text now names it; the example config's comment on `api.user` names the three
+      roles.
+    - **Tests:** against PostgreSQL, an empty chain's head and a chain's, each line exact; a system log that cannot
+      be opened or takes no line, and a login without `audit_reader`, each logged with its cause and counted; a
+      failed head tried again after the retry, a written one waiting its round, the rounds stopping with their
+      context; `/ready` without `audit_reader`; the built binary's warning and series without PostgreSQL. 14
+      deliberate breaks, all caught.
 
 ## Context
 

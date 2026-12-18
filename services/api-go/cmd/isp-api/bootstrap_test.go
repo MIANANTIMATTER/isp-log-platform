@@ -7,26 +7,38 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"isp-log-platform/services/api-go/internal/testpg"
 )
 
-// fakeJournal records the lines bootstrap-admin writes to the system log.
+// fakeJournal records the lines bootstrap-admin, audit verify and isp-api's heads write to the system log.
 type fakeJournal struct {
+	mu     sync.Mutex
 	lines  []string
 	opened int
 	fail   bool // every line is refused
 }
 
 func (j *fakeJournal) write(level, line string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if j.fail {
 		return errors.New("fictional: the system log refused the line")
 	}
 	j.lines = append(j.lines, level+": "+line)
 	return nil
+}
+
+// got is a copy of the lines, for a test that reads them while another goroutine writes.
+func (j *fakeJournal) got() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.Clone(j.lines)
 }
 
 func (j *fakeJournal) Notice(line string) error  { return j.write("notice", line) }
@@ -39,7 +51,9 @@ func useJournal(t *testing.T, j *fakeJournal, unavailable bool) {
 	t.Helper()
 	old := openJournal
 	openJournal = func() (journal, error) {
+		j.mu.Lock()
 		j.opened++
+		j.mu.Unlock()
 		if unavailable {
 			return nil, errors.New("fictional: no system log")
 		}

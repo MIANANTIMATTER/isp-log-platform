@@ -183,6 +183,39 @@ type Report struct {
 // Intact says whether every row's hash and link are right.
 func (r Report) Intact() bool { return r.Breaks == 0 }
 
+// Head is a chain head: a row's seq and hash, such as the newest row's. The zero Head is an empty chain's.
+type Head struct {
+	Seq  int64
+	Hash []byte
+}
+
+// Empty says whether the head is an empty chain's.
+func (h Head) Empty() bool { return len(h.Hash) == 0 }
+
+// headSQL reads the newest row's seq and hash, through the primary key's index.
+const headSQL = `SELECT seq, hash FROM isp_audit.events ORDER BY seq DESC LIMIT 1`
+
+// ReadHead reads the chain's head, the newest row's seq and hash, without checking the chain: what isp-api writes
+// to the system log every hour (ADR 0031, decision 12), so that the newest rows cut off, or the chain rewritten,
+// show against a copy kept outside the database. It needs audit_reader.
+func ReadHead(ctx context.Context, r Reader) (Head, error) {
+	rows, err := r.Query(ctx, headSQL)
+	if err != nil {
+		return Head{}, fmt.Errorf("audit: head: %w", err)
+	}
+	defer rows.Close()
+	var h Head
+	if rows.Next() {
+		if err := rows.Scan(&h.Seq, &h.Hash); err != nil {
+			return Head{}, fmt.Errorf("audit: head: %w", err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Head{}, fmt.Errorf("audit: head: %w", err)
+	}
+	return h, nil
+}
+
 // verifySQL reads each column as Verify encodes it: the integers and the time as values, the uuid, jsonb and inet
 // columns as their text, as isp_audit.encode does.
 const verifySQL = `SELECT seq, occurred_at, user_id::text, username, action, tenant_id, request_id, export_id,

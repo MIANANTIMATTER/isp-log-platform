@@ -27,11 +27,11 @@ func open(t *testing.T, db *testpg.DB, user, passwordFile string) (*Catalog, *sy
 	return c, logs
 }
 
-// TestIntegrationReadyAsALoginHoldingBothRoles: isp_api's login, a member of api_reader and api_identity, is
-// ready, and its connections carry isp-api's own settings whatever the environment says.
-func TestIntegrationReadyAsALoginHoldingBothRoles(t *testing.T) {
+// TestIntegrationReadyAsALoginHoldingItsRoles: isp_api's login, a member of api_reader, api_identity and
+// audit_reader, is ready, and its connections carry isp-api's own settings whatever the environment says.
+func TestIntegrationReadyAsALoginHoldingItsRoles(t *testing.T) {
 	db := testpg.New(t, true)
-	file := db.Login("it_go_api_both", "api_reader", "api_identity")
+	file := db.Login("it_go_api_both", "api_reader", "api_identity", "audit_reader")
 	t.Setenv("PGAPPNAME", "other-app")
 	t.Setenv("PGOPTIONS", "-c statement_timeout=0")
 	c, logs := open(t, db, "it_go_api_both", file)
@@ -88,7 +88,8 @@ func TestIntegrationEachFailureHasItsReason(t *testing.T) {
 	noAudit.Exec("DROP SCHEMA isp_audit CASCADE")
 	readerOnly := db.Login("it_go_api_reader_only", "api_reader")
 	identityOnly := db.Login("it_go_api_identity_only", "api_identity")
-	both := db.Login("it_go_api_both_wrong", "api_reader", "api_identity")
+	both := db.Login("it_go_api_both_wrong", "api_reader", "api_identity", "audit_reader")
+	noReader := db.Login("it_go_api_no_audit_reader", "api_reader", "api_identity")
 	wrong := db.PasswordFile("wrong", "not-the-password-5d1e")
 	for _, c := range []struct {
 		name, user, file, database string
@@ -96,6 +97,7 @@ func TestIntegrationEachFailureHasItsReason(t *testing.T) {
 	}{
 		{"api_reader only", "it_go_api_reader_only", readerOnly, db.Name, MissingPrivileges},
 		{"api_identity only", "it_go_api_identity_only", identityOnly, db.Name, MissingPrivileges},
+		{"without audit_reader", "it_go_api_no_audit_reader", noReader, db.Name, MissingPrivileges},
 		{"api_reader without isp_monitor", "it_go_api_both_wrong", both, noMonitor.Name, MissingPrivileges},
 		{"api_identity without isp_auth", "it_go_api_both_wrong", both, noAuth.Name, MissingPrivileges},
 		{"a catalog without migration 19", "it_go_api_both_wrong", both, noSessions.Name, SchemaNotReady},
@@ -139,7 +141,7 @@ func TestIntegrationRecoversWithoutARestart(t *testing.T) {
 	if r := c.Check(context.Background()); r != MissingPrivileges {
 		t.Fatalf("api_identity missing: %s", r.Label())
 	}
-	db.Exec("GRANT api_identity TO it_go_api_recovers")
+	db.Exec("GRANT api_identity, audit_reader TO it_go_api_recovers")
 	if r := c.Check(context.Background()); r != OK {
 		t.Fatalf("after the grant: %s", r.Label())
 	}

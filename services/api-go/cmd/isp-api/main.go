@@ -142,6 +142,8 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	srv.Report(hasher)
 	srv.Report(store)
 	srv.Report(handler)
+	chain := &heads{db: cat.Pool(), logger: logger}
+	srv.Report(chain)
 	if err := srv.Start(); err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
@@ -163,6 +165,11 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		defer close(recording)
 		handler.RecordRefusals(checks)
 	}()
+	heading := make(chan struct{})
+	go func() {
+		defer close(heading)
+		chain.run(checks, headEvery, headRetry)
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	err = srv.Serve(ctx)
@@ -170,6 +177,7 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	<-checking
 	<-cleaning
 	<-recording
+	<-heading
 	// The server takes no more requests: the refusals gathered since the last minute's rows are written now.
 	last, cancel := context.WithTimeout(context.Background(), refusalsAtStop)
 	handler.StopRefusals(last)

@@ -13,7 +13,8 @@ deploy (2.10) creates the `isp_api` login and its password file.
 
 - The catalog has migration 20 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`): every login,
   logout, password change and run of `bootstrap-admin` writes an audit row (`docs/runbooks/audit.md`).
-- The login `api.user` (`isp_api`) exists and is a member of `api_identity`; its password is in `api.password_file`.
+- The login `api.user` (`isp_api`) exists and is a member of `api_identity` (`isp-api run` needs `api_reader` and
+  `audit_reader` as well); its password is in `api.password_file`.
 - `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
 
 ## 2. The first admin

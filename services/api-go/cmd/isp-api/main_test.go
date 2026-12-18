@@ -255,7 +255,7 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 		// One hash at the start: the one an unknown account's login is checked against (internal/auth).
 		"\nisp_api_password_hashes_limit 4\n", "\nisp_api_password_hashes_total 1\n",
 		"\nisp_api_sessions_limit{per=\"user\"} 3\n", "\nisp_api_sessions_limit{per=\"platform\"} 30\n",
-		"\nisp_api_logins_total{result=\"ok\"} 0\n",
+		"\nisp_api_logins_total{result=\"ok\"} 0\n", "\nisp_api_audit_heads_total{result=\"written\"} 0\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("/metrics has no %q", strings.TrimSpace(want))
@@ -286,8 +286,11 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 		t.Errorf("a login without the catalog: %d %s", resp.StatusCode, login)
 	}
 
-	if got := s.stop(t); got != "isp-api started, catalog unavailable, request, "+
-		"login: the account database cannot be used, request, isp-api stopping, isp-api stopped" {
+	// The audit head's first read runs beside the catalog's first check, in either order, and fails as it does.
+	got := s.stop(t)
+	const head = "audit head not written: the audit could not be read, "
+	if rest := strings.Replace(got, head, "", 1); rest == got || rest != "isp-api started, catalog unavailable, "+
+		"request, login: the account database cannot be used, request, isp-api stopping, isp-api stopped" {
 		t.Errorf("log lines: %s", got)
 	}
 	if strings.Contains(s.logs.String(), fictionalPassword) || strings.Contains(text, fictionalPassword) {

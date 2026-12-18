@@ -1,7 +1,7 @@
 // Package catalog is isp-api's connection to the catalog's PostgreSQL (ADR 0006, ADR 0031): one bounded pool,
-// logged in as api.user (isp_api, a member of api_reader and api_identity, migration 17, and for isp-api audit
-// verify of audit_reader, migration 20), and the check behind /ready. Nothing here logs or returns a password, and
-// /ready's reasons come from a fixed list.
+// logged in as api.user (isp_api, a member of api_reader and api_identity, migration 17, and of audit_reader,
+// migration 20), and the check behind /ready. Nothing here logs or returns a password, and /ready's reasons come
+// from a fixed list.
 package catalog
 
 import (
@@ -40,18 +40,20 @@ const (
 	IdleInTransactionTimeout = 30 * time.Second
 )
 
-// checkSQL needs both of isp_api's group roles: api_reader for the searchable view and the monitor's alerts, and
+// checkSQL needs all three of isp_api's group roles: api_reader for the searchable view and the monitor's alerts;
 // api_identity for users, the logins' tables of isp_auth (migrations 18 and 19) and the audit's append (migration
-// 20), which every login and logout writes through. LIMIT 0 reads no row, but every table's privileges are checked
-// before it runs; a missing function is an error (42883, or 3F000 without its schema), and a function the login may
-// not run is the second column, false.
+// 20), which every login and logout writes through; and audit_reader for the audit's rows, whose head isp-api writes
+// to the journal every hour (part 2.5b4a). LIMIT 0 reads no row, but every table's privileges are checked before it
+// runs; a missing function is an error (42883, or 3F000 without its schema), and a function the login may not run
+// is the second column, false.
 const checkSQL = `SELECT
 	(SELECT count(*) FROM (SELECT 1 FROM isp_catalog.searchable_segments LIMIT 0) AS reader)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_monitor.open_alerts LIMIT 0) AS monitor)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_catalog.users LIMIT 0) AS identity)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.credentials LIMIT 0) AS credentials)
 	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.one_time_tokens LIMIT 0) AS tokens)
-	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.sessions LIMIT 0) AS sessions),
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_auth.sessions LIMIT 0) AS sessions)
+	+ (SELECT count(*) FROM (SELECT 1 FROM isp_audit.events LIMIT 0) AS audit),
 	has_function_privilege(
 		'isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb, bigint, inet)', 'EXECUTE')`
 
@@ -76,11 +78,12 @@ const (
 )
 
 var reasons = [numReasons]struct{ label, text string }{
-	NotChecked:        {"not_checked", "not checked yet"},
-	OK:                {"ok", "ok"},
-	Unreachable:       {"unreachable", "PostgreSQL does not answer"},
-	LoginRefused:      {"login_refused", "the login was refused"},
-	MissingPrivileges: {"missing_privileges", "the login lacks a privilege of api_reader or api_identity"},
+	NotChecked:   {"not_checked", "not checked yet"},
+	OK:           {"ok", "ok"},
+	Unreachable:  {"unreachable", "PostgreSQL does not answer"},
+	LoginRefused: {"login_refused", "the login was refused"},
+	MissingPrivileges: {"missing_privileges",
+		"the login lacks a privilege of api_reader, api_identity or audit_reader"},
 	SchemaNotReady: {"schema_not_ready",
 		"the database, a schema, a table or a function is missing (migration 20 is needed)"},
 	TimedOut:     {"timeout", "no answer within the check's 2 s"},

@@ -379,8 +379,9 @@ loopback, because TLS is not built yet.
   not running; `journalctl -u isp-api` has its log. Ingestion and search go on meanwhile.
 - **The catalog check (part 2.4a2b):** every 2 s, at most 2 s each, `isp-api` logs in as `api.user` with
   `api.password_file` and reads no row from the searchable view, the open alerts, `users` and the logins' tables
-  of `isp_auth` (credentials, one-time tokens and sessions), and asks whether it may call `isp_audit.append`, which
-  every login and logout writes through (part 2.5b1). That needs both of its roles (migrations 17 to 20). The
+  of `isp_auth` (credentials, one-time tokens and sessions) and the audit's rows (part 2.5b4a), and asks whether
+  it may call `isp_audit.append`, which every login and logout writes through (part 2.5b1). That needs all three of
+  its roles, `api_reader`, `api_identity` and `audit_reader` (migrations 17 to 20). The
   password file is read again for every new connection, so after fixing a cause the next check recovers without a
   restart. A log line `catalog unavailable` with `reason` and `sqlstate` (and
   `detail` for the password file) is written when the state changes, and `catalog available` when it recovers.
@@ -389,7 +390,7 @@ loopback, because TLS is not built yet.
 |---|---|---|
 | `unreachable` | PostgreSQL does not answer | `systemctl status postgresql`; `catalog.host` and `catalog.port`; also PostgreSQL out of connections, starting or stopping |
 | `login_refused` | the login was refused | The password in `api.password_file` against the login's, whether the login exists, `pg_hba.conf`; PostgreSQL's own log says which |
-| `missing_privileges` | the login lacks a privilege of api_reader or api_identity | `\du` on the login: it needs both roles. If it has them, a grant of migrations 17 to 20 was changed (`docs/schema/catalog-v1.md`, "What `isp-api` can see") |
+| `missing_privileges` | the login lacks a privilege of api_reader, api_identity or audit_reader | `\du` on the login: it needs all three roles (`GRANT audit_reader TO isp_api;` from part 2.5b4a). If it has them, a grant of migrations 17 to 20 was changed (`docs/schema/catalog-v1.md`, "What `isp-api` can see") |
 | `schema_not_ready` | the database, a schema, a table or a function is missing (migration 20 is needed) | `catalog.database`, and `isp-catalog migrate` run as the migration role |
 | `timeout` | no answer within the check's 2 s | Load and locks on PostgreSQL (`pg_stat_activity`) |
 | `password_file` | the password file cannot be read | The log line's `detail` names the rule: a regular file, no access for other users, 1 to 1024 bytes |
@@ -432,6 +433,7 @@ loopback, because TLS is not built yet.
 | `isp_api_refusal_rows_total{result}` | The gathered refusals' audit rows: `written`, and `failed` (a write the database refused; its refusals are kept and tried again the next minute, with an `audit: refusals not recorded yet` line) |
 | `isp_api_refusals_folded_total` | Refusals from more than 60 networks in a minute, written in one row per kind without their addresses. Rising: refusals from many addresses at once, a distributed run |
 | `isp_api_refusals_lost_total` | Gathered refusals that could not be written when `isp-api` stopped, as its `audit: refusals lost at stop` line says. Expected 0 |
+| `isp_api_audit_heads_total{result}` | The audit chain's head written to the system log (`written`), at the start and every hour, or not (`failed`: the audit could not be read, or the system log did not take the line; tried again a minute later, with a journal warning `audit head not written`). `failed` rising: see `docs/runbooks/audit.md`, section 4 (part 2.5b4a) |
 | `isp_api_sessions_limit{per}` | `user` is `api.sessions_per_user`, `platform` is `api.sessions_max` |
 | `isp_api_sessions_started_total` | Sessions started by logins and by password changes |
 | `isp_api_sessions_refused_total{reason="full"}` | Sessions refused at `api.sessions_max`. More than now and then: raise it, or look for one account logging in again and again |

@@ -14,7 +14,8 @@ deploy (2.10) creates the `isp_api` login and its password file.
 
 - The catalog has migration 20 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`).
 - The login `api.user` (`isp_api`) is a member of `audit_reader`, to read the chain, and of `api_identity`, to record
-  the check. As the catalog's owner: `GRANT audit_reader TO isp_api;`
+  the check. As the catalog's owner: `GRANT audit_reader TO isp_api;`. From part 2.5b4a `isp-api run` needs it too,
+  for the hourly head (section 4): without it, `/ready` says `missing_privileges`.
 - `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
 
 ## 2. The check
@@ -72,14 +73,32 @@ Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'
 - **It cannot show** the newest rows cut off, or a row changed with every later hash recomputed. The chain has no
   key, so whoever can write the table directly can do either: its owner (the migration role), which may turn the
   triggers off, or a database superuser. What remains still verifies.
-- **The heads kept elsewhere show both:** each check writes the head to the system log. The newest head found there
-  must still be in the chain, with the same hash. As a member of `audit_reader`:
+- **The heads kept elsewhere show both:** `isp-api run` writes the head to the system log at its start and every
+  hour (part 2.5b4a), and each check writes it too. The newest head found there must still be in the chain, with the
+  same hash. As a member of `audit_reader`:
 
   ```sql
   SELECT seq, encode(hash, 'hex') FROM isp_audit.events WHERE seq = <seq from the system log>;
   ```
 
   No row, or another hash, means rows were cut off or changed: treat it as a break (section 5).
+- **The hourly heads** (`journalctl -t isp-api --facility=auth --grep 'audit head'`), notices written by `isp-api
+  run` whatever `api.log_level` says:
+
+  | Level | Line |
+  |---|---|
+  | notice | `audit head: seq <seq> hash <hex>`: the newest row's |
+  | notice | `audit head: none`: the chain is empty |
+
+  - **No line for more than an hour:** `isp-api` is not running, or could not write it. Its own journal
+    (`journalctl -u isp-api`) then warns `audit head not written: the audit could not be read` (with `reason`, as in
+    `/ready`) or `audit head not written: the system log did not take it`, and
+    `isp_api_audit_heads_total{result="failed"}` rises. It is tried again a minute later.
+  - **A head seq lower than an earlier line's,** with no restore of the database in between: rows were cut off.
+    Treat it as a break (section 5).
+  - **Keep the lines** as long as the audit (decision 12: at least 365 days). journald's own retention may be
+    shorter (`journalctl --disk-usage`, `SystemMaxUse` in `journald.conf`): then keep them elsewhere too, such as
+    where rsyslog writes facility `auth`. The backup report is to carry the head as well (decision 12).
 
 ## 5. A broken chain
 

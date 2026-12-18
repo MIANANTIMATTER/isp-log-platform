@@ -117,7 +117,7 @@ api:                               # ADR 0002, ADR 0031: isp-api, the only servi
   write_timeout_seconds: 60        # the whole answer
   idle_timeout_seconds: 60         # an idle keep-alive connection
   shutdown_seconds: 20             # at SIGTERM, in-flight requests may finish for this long, then are closed
-  user: isp_api                    # login role, member of api_reader and api_identity (migration 17); never catalog.user
+  user: isp_api                    # login, in api_reader, api_identity and audit_reader; never catalog.user
   password_file: /etc/isp-log-platform/secrets/api-password   # file contents never in git
   db_max_connections: 8            # catalog connections at once (pool); the host, port and database are catalog's
   password_hashes_at_once: 4       # Argon2id hashes at once, 64 MiB each: logins take at most about 256 MiB (ADR 0031)

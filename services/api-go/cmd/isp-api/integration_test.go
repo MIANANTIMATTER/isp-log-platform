@@ -30,7 +30,7 @@ import (
 func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	db := testpg.New(t, true)
 	const login = "it_go_cmd_api"
-	file := db.Login(login, "api_reader", "api_identity")
+	file := db.Login(login, "api_reader", "api_identity", "audit_reader")
 	dir := t.TempDir()
 	bin := buildBinary(t, dir)
 	apiPort, monPort := freePort(t), freePort(t)
