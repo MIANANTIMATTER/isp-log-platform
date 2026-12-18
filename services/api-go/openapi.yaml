@@ -72,7 +72,8 @@ paths:
         the account is read, unknown usernames alike; while its username is locked, a one-time token still logs
         in. Every login and every failed password check is an audit row (part 2.5b1), written with the session or,
         for a failure, even if the client has gone; when it cannot be written, nothing is done and the answer is
-        503 `unavailable`.
+        503 `unavailable`. A throttled attempt and a CSRF refusal are gathered instead, into one audit row a
+        minute per network (part 2.5b2), so their answer never waits for the database.
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -107,7 +108,8 @@ paths:
       description: >-
         A live session's logout needs its CSRF token, so that no other site can end it; without a live session
         there is nothing to end, and no token is asked for. Ending a live session is an audit row (part 2.5b1),
-        written with it; when it cannot be written, the session stays and the answer is 503 `unavailable`.
+        written with it; when it cannot be written, the session stays and the answer is 503 `unavailable`. A CSRF
+        refusal is gathered into one audit row a minute per network (part 2.5b2).
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}
@@ -136,7 +138,8 @@ paths:
         changes nothing. The new session has a new CSRF token, in the answer. A wrong current password counts as a
         failed login for the account's username (429 `too_many_attempts` as at a login). Every change, and every
         refused one, is an audit row (part 2.5b1), written with the change; when it cannot be written, nothing
-        changes and the answer is 503 `unavailable`.
+        changes and the answer is 503 `unavailable`. A throttled attempt and a CSRF refusal are gathered into one
+        audit row a minute per network (part 2.5b2).
       parameters:
         - {$ref: "#/components/parameters/SecFetchSite"}
         - {$ref: "#/components/parameters/Origin"}

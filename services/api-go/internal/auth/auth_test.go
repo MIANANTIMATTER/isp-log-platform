@@ -57,7 +57,7 @@ func offlineLogged(t *testing.T) (*Handler, *bytes.Buffer) {
 	}
 	journal := &bytes.Buffer{}
 	return &Handler{db: unusedDB{t}, store: store, logger: slog.New(slog.NewJSONHandler(journal, nil)),
-		throttle: newThrottle(time.Now)}, journal
+		throttle: newThrottle(time.Now), refused: newRefusals(time.Now)}, journal
 }
 
 // fromHere marks a request as a browser marks one from this platform's own pages.
@@ -279,7 +279,10 @@ func TestAllowTakesOnlyAPermission(t *testing.T) {
 // TestTheSeriesAreAFixedList: the logins', logouts', password changes', CSRF failures' and the throttle's series,
 // whatever happened; and a journal name for every rule of a new password.
 func TestTheSeriesAreAFixedList(t *testing.T) {
-	h := &Handler{throttle: newThrottle(time.Now)}
+	h := &Handler{throttle: newThrottle(time.Now), refused: newRefusals(time.Now)}
+	h.refused.add(refusalKey{action: "csrf_failed", outcome: "origin"}, "", netip.Addr{})
+	h.refused.folded.Add(6)
+	h.refused.lost.Add(7)
 	h.logins[loginOK].Add(2)
 	h.logins[loginFailedResult].Add(3)
 	h.logouts.Add(1)
@@ -327,6 +330,11 @@ isp_api_forbidden_total{permission="exports.history"} 0
 isp_api_role_assignments_ignored_total{reason="unknown_role"} 0
 isp_api_role_assignments_ignored_total{reason="no_tenant"} 1
 isp_api_role_assignments_ignored_total{reason="malformed"} 0
+isp_api_refusals_pending 1
+isp_api_refusal_rows_total{result="written"} 0
+isp_api_refusal_rows_total{result="failed"} 0
+isp_api_refusals_folded_total 6
+isp_api_refusals_lost_total 7
 `
 	if b.String() != want {
 		t.Errorf("metrics:\n%s", b.String())

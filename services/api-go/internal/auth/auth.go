@@ -127,6 +127,8 @@ type Handler struct {
 	// throttle counts failed password checks (decision 5).
 	throttle *throttle
 	authz    authz
+	// refused gathers the cheap refusals' audit rows (refusals.go).
+	refused *refusals
 }
 
 // New returns a Handler. It computes one hash, the dummy one.
@@ -140,8 +142,8 @@ func New(ctx context.Context, db accounts.Querier, store *sessions.Store, hasher
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{db: db, store: store, hasher: hasher, logger: logger, dummy: dummy, throttle: newThrottle(time.Now)},
-		nil
+	return &Handler{db: db, store: store, hasher: hasher, logger: logger, dummy: dummy, throttle: newThrottle(time.Now),
+		refused: newRefusals(time.Now)}, nil
 }
 
 // Routes are the endpoints, for main's route table. h may be nil when only the table is needed.
@@ -174,7 +176,7 @@ func view(s sessions.Session) sessionView {
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	// No session yet, so no token: the browser's own headers say where the form came from.
 	if why := crossOrigin(r); why >= 0 {
-		h.csrfFailed(w, r, why, "")
+		h.csrfFailed(w, r, why, "", "")
 		return
 	}
 	form, ok := readForm(w, r)
@@ -191,7 +193,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	// Before the account is read or a hash computed: a username or address with too many recent failures waits.
 	at, wait := h.throttle.admit(username, client, token.Valid(secret))
 	if at == nil {
-		h.tooMany(w, r, wait, &h.logins[loginThrottled])
+		h.tooMany(w, r, wait, &h.logins[loginThrottled], audit.LoginFailed, "", username)
 		return
 	}
 	acct, err := accounts.FindLogin(ctx, h.db, username)
@@ -379,9 +381,15 @@ func withRow(ctx context.Context, also func(pgx.Tx) error, row audit.Event) func
 
 // tooMany answers a password check the throttle refused: 429 too_many_attempts, with the wait in Retry-After, in
 // whole seconds. It has no journal line of its own (the request's line has the status): a refused attempt costs
-// nothing, so its lines could come faster than anyone reads them.
-func (h *Handler) tooMany(w http.ResponseWriter, r *http.Request, wait time.Duration, count *atomic.Uint64) {
+// nothing, so its lines could come faster than anyone reads them. For the same reason its audit row is gathered
+// with others (refusals.go): action's, outcome throttled, for the account userID ("" for a login, refused before
+// the account is read) and the username given.
+func (h *Handler) tooMany(w http.ResponseWriter, r *http.Request, wait time.Duration, count *atomic.Uint64,
+	action audit.Action, userID, username string) {
 	count.Add(1)
+	client := clientAddress(r)
+	h.refused.add(refusalKey{action: action, outcome: throttled, userID: userID, username: audit.ClipName(username),
+		network: addrKey(client)}, server.RequestID(r), client)
 	w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
 	server.WriteError(w, r, "too_many_attempts", tooManyAttempts)
 }
@@ -406,7 +414,7 @@ func (h *Handler) unavailable(w http.ResponseWriter, r *http.Request, what strin
 // user out; without one there is nothing to end, and only the cookie is cleared.
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	if why := crossOrigin(r); why >= 0 {
-		h.csrfFailed(w, r, why, "")
+		h.csrfFailed(w, r, why, "", "")
 		return
 	}
 	text, username := cookieToken(r), ""
@@ -466,7 +474,7 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessi
 		// The current password is a password check like a login's, so a session cannot guess it faster.
 		at, wait := h.throttle.admit(s.Username, client, false)
 		if at == nil {
-			h.tooMany(w, r, wait, &h.changes[changeThrottled])
+			h.tooMany(w, r, wait, &h.changes[changeThrottled], audit.PasswordChanged, s.UserID, s.Username)
 			return
 		}
 		acct, err := accounts.FindLogin(ctx, h.db, s.Username)
@@ -551,7 +559,7 @@ func (h *Handler) require(settling bool, next func(http.ResponseWriter, *http.Re
 	return func(w http.ResponseWriter, r *http.Request) {
 		if changesState(r.Method) {
 			if why := crossOrigin(r); why >= 0 {
-				h.csrfFailed(w, r, why, "")
+				h.csrfFailed(w, r, why, "", "")
 				return
 			}
 		}
@@ -610,6 +618,7 @@ func (h *Handler) WriteMetrics(w io.Writer) {
 		"isp_api_login_throttle_evictions_total "+strconv.FormatUint(evicted, 10)+"\n"+
 		"isp_api_login_locks_total "+strconv.FormatUint(locks, 10)+"\n")
 	h.authz.writeMetrics(w)
+	h.refused.writeMetrics(w)
 }
 
 // readForm reads a form body: refused with 400 unless it is application/x-www-form-urlencoded (UTF-8) and can be

@@ -123,12 +123,23 @@ refusal (a failed login, a refused password change) has its row even when the cl
 | `login_failed` (2.5b1) | `wrong_password`, `unknown_account`, `not_active`, `sessions_full` | the username that was tried, which may be a mistyped password, so only an auditor reads it; the account when the name is one; criteria `locked_minutes` when this failure locked the username |
 | `logout` (2.5b1) | `ok` | the account. Only a logout that ended a live session has a row |
 | `password_changed` (2.5b1) | `ok`, `wrong_current_password`, `rejected` | criteria `forced` for `ok`, `rule` for `rejected`, `locked_minutes` when a wrong current password locked the username |
+| `login_failed` (2.5b2) | `throttled` | gathered (below): the username given; no account, as the throttle refuses before the account is read |
+| `password_changed` (2.5b2) | `throttled` | gathered (below): the account |
+| `csrf_failed` (2.5b2) | `fetch_site`, `origin`, `token` | gathered (below): the account for `token`; criteria `route`, the method and path refused |
 | `audit_verified` (2.5a2) | `intact`, `broken` | no account; the head and the first break in criteria, the rows checked as the result count |
 
 - **Every row** of a request has its request id (`X-Request-Id`, also in the journal's lines) and the client's
   address. No row holds a password or a token.
-- **Still to come:** throttled logins and CSRF refusals (2.5b2); `bootstrap`, recovery and `session_expired`
-  (2.5b3); searches, exports, live logs and admin changes with their parts (2.6, 2.7, 2.9).
+- **Gathered refusals (2.5b2):** a throttled attempt or a CSRF failure costs its sender nothing, and every row takes
+  the chain's lock, so these are not written one by one. Once a minute `isp-api` writes one row per kind, account,
+  username, route and network (an IPv4 address or an IPv6 /64), with criteria `count`, `first_at`, `last_at` and
+  `network`; its request id and address are the first refusal's. Refusals from more than 60 networks in a minute are
+  written in one row per kind and outcome, without address, name or route (criteria `folded`). The answer (429 or
+  403) never waits for the row. If the database refuses the write, the refusals are kept and tried again the next
+  minute (`audit: refusals not recorded yet, tried again in a minute`); at a stop, `isp-api` writes what it holds,
+  and what it cannot is counted as lost (`audit: refusals lost at stop`, with their number).
+- **Still to come:** `bootstrap`, recovery and `session_expired` (2.5b3); searches, exports, live logs and admin
+  changes with their parts (2.6, 2.7, 2.9).
 - **`isp-api`'s 503s while the audit is down:** its journal says `login: the account database cannot be used` (or
   `logout:`, `password change:`) with a `reason`: `missing_privileges` when `isp_api` lost `api_identity` or its
   grant on `isp_audit.append`, `schema_not_ready` when migration 20 is missing. `/ready` says the same.

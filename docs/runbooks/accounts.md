@@ -114,6 +114,7 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
     `login failed` lines give the client of each failure.
 - **The audit** (part 2.5b1): every login, failed login, logout that ended a session and password change, a
   refused one too, is a row of `isp_audit.events`, written with the action (`docs/runbooks/audit.md`, section 7).
+  A throttled attempt and a CSRF failure are gathered instead, one row a minute per kind and network (part 2.5b2).
   If its row cannot be written, nothing is done and the answer is 503 `unavailable`; a failed password still counts
   in the throttle. A failed login's row keeps the username that was tried, which only an auditor reads; the journal
   never has it.

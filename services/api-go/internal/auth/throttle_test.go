@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"isp-log-platform/services/api-go/internal/audit"
 )
 
 // testClock is a clock that moves only when told.
@@ -295,7 +297,8 @@ func TestRetryAfter(t *testing.T) {
 		want string
 	}{{time.Nanosecond, "1"}, {time.Second, "1"}, {1200 * time.Millisecond, "2"}, {lockFor, "900"}} {
 		rec := httptest.NewRecorder()
-		h.tooMany(rec, httptest.NewRequest("POST", LoginPath, nil), c.wait, &h.logins[loginThrottled])
+		h.tooMany(rec, httptest.NewRequest("POST", LoginPath, nil), c.wait, &h.logins[loginThrottled],
+			audit.LoginFailed, "", "fictional.user")
 		if rec.Code != 429 || rec.Header().Get("Retry-After") != c.want || errorCode(t, rec) != "too_many_attempts" {
 			t.Errorf("%v: %d %q %s", c.wait, rec.Code, rec.Header().Get("Retry-After"), rec.Body)
 		}

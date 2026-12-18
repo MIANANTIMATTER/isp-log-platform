@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5b1 (the audit rows of logins, logouts and password changes); next 2.5b2 (the rows of
-# throttled logins and CSRF refusals), without a stop
+# Handoff: Phase 2, part 2.5b2 (the audit rows of throttled attempts and CSRF refusals, gathered); next 2.5b3
+# (bootstrap, recovery and session expiry), without a stop
 
 ## Exact state (18 Dec 2026)
 
@@ -968,7 +968,8 @@
       possible without a migration.
     - **2.5b4:** the chain head in the journal every hour; `audit verify --head SEQ:HASH`; `/ready` needing
       `audit_reader`, and the example config's comment on `api.user` naming it.
-  - **2.5b1 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 7.
+  - **2.5b1 (`32ece9e`; CI run 50347584283: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/audit.md`, section 7.
     - **The rows:** `login` `ok`; `login_failed` for each failed password check (`wrong_password`,
       `unknown_account`, `not_active`) and for `sessions_full`, with the name that was tried and `locked_minutes`
       when it locked the username; `logout` only when a live session ended; `password_changed` `ok` (`forced`),
@@ -1020,6 +1021,47 @@
       - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
       - `make govulncheck`: no vulnerability;
       - `make test-integration`: 127 of 127 (63 Rust, and `isp-api`'s 64, 5 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
+        the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
+  - **2.5b2 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 7.
+    - **The rows:** a throttled login (`login_failed` `throttled`, with the username given), a throttled password
+      change (`password_changed` `throttled`) and a CSRF failure (`csrf_failed` with its reason and route).
+    - **Gathered:** these cost the sender nothing while each row takes the chain's lock, so `isp-api` keeps them in
+      memory by kind, account, name, route and network (IPv4 address or IPv6 /64) and writes one row per group a
+      minute, with the count, the first and last time and the first request id and address. Past 60 networks in a
+      minute, refusals join one row per kind and outcome without address, name or route (`folded`). The 429 or 403
+      never waits for the database.
+    - **Never silently lost:** a refused write keeps the groups for the next minute; at SIGTERM `isp-api` writes
+      what it holds (within 10 s, after the last request) and counts and logs what it cannot. A crash loses at most
+      a minute of them, still in the journal's `csrf check failed` lines (throttled attempts have no line of their
+      own, by 2.4b4b's choice; their count is in `isp_api_logins_total{result="throttled"}`).
+    - **Metrics:** `isp_api_refusals_pending`, `isp_api_refusal_rows_total{result}`,
+      `isp_api_refusals_folded_total`, `isp_api_refusals_lost_total`.
+    - **Tests:**
+      - **unit:** grouping by kind and network, IPv6 by /64; the 60 networks' cap and the folded rows; groups kept
+        and joined after a failed write; ties written in the order made; the stop with and without the database;
+        the fixed list of series;
+      - **against PostgreSQL, through the server:** no row at once; one row per group with its count, first request
+        id and client, for throttled logins and changes, CSRF failures with and without a session, and IPv6; a
+        failed write kept, logged and written later;
+      - **the built binary:** its rows in order, the CSRF refusal's written at SIGTERM.
+    - **Deliberate breaks: 27, all caught.** One, ties left in map order, first did not compile (it left an
+      import unused); rewritten, it is caught.
+      - the gatherer: no grouping; IPv6 by address; no cap; folded groups keeping the address; networks not
+        counted; the count not added; the first refusal taken from the later; the last not moved; ties in map
+        order; newest first; a failed write dropping the groups, or still writing the rest; pending not lowered;
+        rows not counted; the row without its count, network, route, first request or client; a folded row not
+        marked; a stop without the database not counted as lost; a failed write not logged as a warning;
+      - the handler: a throttled refusal or a CSRF failure not gathered; a throttled change recorded as a login; a
+        token failure without the account's name;
+      - `isp-api run`: no write at the stop.
+    - **Local tests before the push (18 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 129 of 129 (63 Rust, and `isp-api`'s 66, 2 of them new; the binary's test checks
+        its audit rows too);
       - the leak scan: no hits.
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,

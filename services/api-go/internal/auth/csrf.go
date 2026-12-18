@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 
+	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/server"
 	"isp-log-platform/services/api-go/internal/sessions"
 )
@@ -119,15 +120,18 @@ func sentToken(w http.ResponseWriter, r *http.Request) (text string, ok bool) {
 	return text, true
 }
 
-// csrfFailed counts, logs and answers a failed check: 403 csrf_failed. The account is named when the request had a
-// session.
-func (h *Handler) csrfFailed(w http.ResponseWriter, r *http.Request, why int, userID string) {
+// csrfFailed counts, logs, gathers the audit row of (refusals.go) and answers a failed check: 403 csrf_failed. The
+// account, userID and username, is named when the request had a session.
+func (h *Handler) csrfFailed(w http.ResponseWriter, r *http.Request, why int, userID, username string) {
 	h.csrf[why].Add(1)
+	client := clientAddress(r)
 	attrs := []any{"request_id", server.RequestID(r), "reason", csrfReasons[why]}
 	if userID != "" {
 		attrs = append(attrs, "user_id", userID)
 	}
-	h.logger.Warn("csrf check failed", append(attrs, "client", addressText(clientAddress(r)))...)
+	h.logger.Warn("csrf check failed", append(attrs, "client", addressText(client))...)
+	h.refused.add(refusalKey{action: audit.CSRFFailed, outcome: csrfReasons[why], userID: userID, username: username,
+		route: r.Method + " " + r.URL.Path, network: addrKey(client)}, server.RequestID(r), client)
 	server.WriteError(w, r, "csrf_failed", csrfMessage)
 }
 
@@ -139,7 +143,7 @@ func (h *Handler) sameSession(w http.ResponseWriter, r *http.Request, s sessions
 		return false
 	}
 	if !tokenFits(text, s.CSRFSecret) {
-		h.csrfFailed(w, r, csrfToken, s.UserID)
+		h.csrfFailed(w, r, csrfToken, s.UserID, s.Username)
 		return false
 	}
 	return true

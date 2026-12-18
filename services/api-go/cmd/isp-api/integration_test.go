@@ -21,8 +21,8 @@ import (
 // TestIntegrationTheBinaryIsReadyWithTheCatalog runs isp-api on the example config against a migrated database
 // (make test-integration): ready once its login holds both roles; a bootstrap admin's token logs in, sets a new
 // password, which then logs in, and the session answers and logs out (parts 2.4b3b1 and 2.4b3b2), each request from
-// the same origin and with the session's CSRF token, and a logout without it refused (2.4b4a); and a clean stop on
-// SIGTERM.
+// the same origin and with the session's CSRF token, and a logout without it refused (2.4b4a); a clean stop on
+// SIGTERM; and the audit's rows, the refusal's written at the stop (parts 2.5b1 and 2.5b2).
 func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	db := testpg.New(t, true)
 	const login = "it_go_cmd_api"
@@ -124,6 +124,12 @@ func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 		if strings.Contains(s.logs.String(), secret) || strings.Contains(text, secret) {
 			t.Error("a token reached the log or /metrics")
 		}
+	}
+	var rows string
+	db.Scan(`SELECT string_agg(action || ' ' || outcome || coalesce(' ' || (criteria->>'count'), ''), ', ' ORDER BY seq)
+		FROM isp_audit.events`, nil, &rows)
+	if rows != "login ok, password_changed ok, logout ok, login ok, csrf_failed token 1" {
+		t.Errorf("audit rows: %s", rows)
 	}
 	password, err := os.ReadFile(file)
 	if err != nil {

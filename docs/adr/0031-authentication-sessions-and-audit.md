@@ -380,6 +380,29 @@
       given, nothing ended or counted when its function fails, nothing called for a session not live); `/ready`
       without the grant, the function or the schema; a refusal's row written after the client left. 28 deliberate
       breaks, all caught (one rewritten first, as it did not compile).
+  - **2.5b2 (18 Dec 2026), the rows of cheap refusals** (`services/api-go/internal/auth/refusals.go`):
+    - **Which:** a throttled login (`login_failed` `throttled`, with the username given; no account, as the throttle
+      refuses before the account is read), a throttled password change (`password_changed` `throttled`), and a CSRF
+      failure (`csrf_failed` with its reason, the account for `token`, and the route refused).
+    - **Gathered, not written one by one:** each costs its sender nothing, not even a hash, while every row takes
+      the chain's lock, so a row each would let anyone slow every audited action down. `isp-api` keeps them in
+      memory by action, outcome, account, username, route and network (an IPv4 address or an IPv6 /64, as the
+      throttle counts), and once a minute writes one row per group: criteria `count`, `first_at`, `last_at`,
+      `network` and `route`; the first refusal's request id and address. The answer, 429 or 403, never waits for
+      the database.
+    - **Bounded:** at most 60 networks' groups a minute. Refusals from further networks join one group per action
+      and outcome, without an address, a name or a route (criteria `folded`), so memory and rows stay bounded under
+      a run from many addresses. A name is clipped to 128 characters before it is kept.
+    - **Never silently lost:** a write the database refuses keeps its group and every later one for the next minute
+      (logged by its class). When `isp-api` stops, it writes what it holds within 10 s, after the server has taken
+      its last request; what it cannot write is counted (`isp_api_refusals_lost_total`) and logged with its number.
+      A crash loses at most a minute's refusals, which the journal's `csrf check failed` lines still show.
+    - **Metrics:** refusals pending, rows written and failed, refusals folded and lost.
+    - **Tests:** unit (grouping by kind and network, IPv6 by /64; the cap and the folded rows; groups kept and joined
+      after a failed write; ties in the order made; the stop, with and without the database), against PostgreSQL
+      through the server (no row at once; one row per group with its count, first request id and client; a failed
+      write kept, logged and written later), and the built binary (its CSRF refusal written at SIGTERM). 27
+      deliberate breaks, all caught (one rewritten first, as it did not compile).
 
 ## Context
 

@@ -54,6 +54,10 @@ const (
 	cleanupKeep  = 24 * time.Hour
 )
 
+// refusalsAtStop bounds the last write of the gathered refusals' audit rows (auth.RefusalsEvery), once the server
+// takes no more requests.
+const refusalsAtStop = 10 * time.Second
+
 // apiRoutes is the production route table; openapi.yaml must describe exactly these (TestOpenAPIMatchesTheServer),
 // and the authorization matrix must have a row for each (TestEveryEndpointHasAMatrixRow).
 func apiRoutes(a *auth.Handler) []server.Route { return auth.Routes(a) }
@@ -153,12 +157,22 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		defer close(cleaning)
 		removeOldSessions(checks, store, logger)
 	}()
+	recording := make(chan struct{})
+	go func() {
+		defer close(recording)
+		handler.RecordRefusals(checks)
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	err = srv.Serve(ctx)
 	stopChecks()
 	<-checking
 	<-cleaning
+	<-recording
+	// The server takes no more requests: the refusals gathered since the last minute's rows are written now.
+	last, cancel := context.WithTimeout(context.Background(), refusalsAtStop)
+	handler.StopRefusals(last)
+	cancel()
 	if err != nil {
 		if !errors.Is(err, server.ErrShutdownForced) {
 			logger.Error("isp-api failed", "error", err.Error())

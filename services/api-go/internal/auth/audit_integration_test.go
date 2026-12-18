@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
@@ -294,6 +295,112 @@ func TestIntegrationARefusalIsRecordedAfterTheClientLeft(t *testing.T) {
 	}
 	if rows := e.audited(t); len(rows) != 1 ||
 		rows[0].String() != "login_failed wrong_password user= name=fictional.gone client="+browser {
+		t.Errorf("rows %v", rows)
+	}
+}
+
+// brief is a gathered refusal's row without its times, which are the run's.
+func brief(r auditRow) string {
+	return fmt.Sprintf("%s %s user=%s name=%s client=%s count=%v network=%v route=%v", r.Action, r.Outcome, r.UserID,
+		r.Username, r.Client, r.Criteria["count"], r.Criteria["network"], r.Criteria["route"])
+}
+
+// TestIntegrationCheapRefusalsAreGathered: a throttled login or password change and a CSRF failure have no row of
+// their own; the minute's write gives one per kind and network, with their number and the first one's request id and
+// client, IPv6 by its /64 (part 2.5b2).
+func TestIntegrationCheapRefusalsAreGathered(t *testing.T) {
+	e := serve(t, sessions.Default)
+	ada := e.account(t, "fictional.ada", goodPassword, false, true)
+	cookie := e.login(t, "fictional.ada", goodPassword, "").cookie(t)
+	e.secret(cookie, newPassword)
+	for range backoffAfter {
+		e.login(t, "fictional.ada", otherPassword, "")
+	}
+	status := func(a answer, want int) answer {
+		t.Helper()
+		if a.status != want {
+			t.Errorf("%d, want %d: %s", a.status, want, a.body)
+		}
+		return a
+	}
+	firstThrottled := status(e.login(t, "fictional.ada", otherPassword, ""), 429)
+	status(e.login(t, "fictional.ada", otherPassword, ""), 429)
+	throttledChange := status(e.change(t, cookie,
+		url.Values{"current_password": {otherPassword}, "new_password": {newPassword}}), 429)
+	form := url.Values{"username": {"fictional.ada"}, "password": {otherPassword}}
+	elsewhere := http.Header{"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://elsewhere.example"}}
+	firstCross := status(e.send(t, "POST", LoginPath, "", form, elsewhere), 403)
+	status(e.send(t, "POST", LoginPath, "", form, elsewhere), 403)
+	noToken := status(e.send(t, "POST", LogoutPath, cookie, nil, e.ownPage()), 403)
+	six := e.ownPage()
+	six.Set("Sec-Fetch-Site", "same-site")
+	six.Set("X-Real-IP", "2001:db8:1:2::5")
+	firstSix := status(e.send(t, "POST", LoginPath, "", form, six), 403)
+	six.Set("X-Real-IP", "2001:db8:1:2::9")
+	status(e.send(t, "POST", LoginPath, "", form, six), 403)
+	if n := len(e.audited(t)); n != 1+backoffAfter {
+		t.Errorf("%d rows before the write, want %d: a refusal was written at once", n, 1+backoffAfter)
+	}
+
+	e.h.writeRefusals(context.Background())
+	rows := e.audited(t)[1+backoffAfter:]
+	want := []string{
+		"login_failed throttled user= name=fictional.ada client=" + browser + " count=2 network=" + browser +
+			"/32 route=<nil>",
+		"password_changed throttled user=" + ada + " name=fictional.ada client=" + browser + " count=1 network=" + browser +
+			"/32 route=<nil>",
+		"csrf_failed fetch_site user= name= client=" + browser + " count=2 network=" + browser + "/32 route=POST " +
+			LoginPath,
+		"csrf_failed token user=" + ada + " name=fictional.ada client=" + browser + " count=1 network=" + browser +
+			"/32 route=POST " + LogoutPath,
+		"csrf_failed fetch_site user= name= client=2001:db8:1:2::5 count=2 network=2001:db8:1:2::/64 route=POST " +
+			LoginPath,
+	}
+	var got []string
+	for _, r := range rows {
+		got = append(got, brief(r))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("rows:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	for i, a := range []answer{firstThrottled, throttledChange, firstCross, noToken, firstSix} {
+		if i < len(rows) && rows[i].RequestID != a.header.Get("X-Request-Id") {
+			t.Errorf("row %d has request id %q, its first refusal %q", i, rows[i].RequestID, a.header.Get("X-Request-Id"))
+		}
+	}
+	if m := e.metrics(); !strings.Contains(m, "isp_api_refusals_pending 0\n") ||
+		!strings.Contains(m, `isp_api_refusal_rows_total{result="written"} 5`+"\n") ||
+		!strings.Contains(m, `isp_api_refusal_rows_total{result="failed"} 0`+"\n") {
+		t.Errorf("metrics %s", m)
+	}
+	e.h.writeRefusals(context.Background())
+	if n := len(e.audited(t)); n != 1+backoffAfter+len(want) {
+		t.Errorf("%d rows after a second write, want %d", n, 1+backoffAfter+len(want))
+	}
+}
+
+// TestIntegrationRefusalsWaitForTheAudit: a write the database refuses keeps the refusals, says so in the journal,
+// and the next write records them.
+func TestIntegrationRefusalsWaitForTheAudit(t *testing.T) {
+	e := serve(t, sessions.Default)
+	elsewhere := http.Header{"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://elsewhere.example"}}
+	form := url.Values{"username": {"fictional.ada"}, "password": {otherPassword}}
+	e.send(t, "POST", LoginPath, "", form, elsewhere)
+	e.db.Exec("REVOKE EXECUTE ON FUNCTION " + appendFunction + " FROM api_identity")
+	e.h.writeRefusals(context.Background())
+	e.send(t, "POST", LoginPath, "", form, elsewhere)
+	lines := e.lines(t, "audit: refusals not recorded yet, tried again in a minute")
+	if len(lines) != 1 || lines[0]["reason"] != "missing_privileges" || lines[0]["level"] != "WARN" {
+		t.Errorf("journal %v", lines)
+	}
+	if m := e.metrics(); !strings.Contains(m, "isp_api_refusals_pending 2\n") ||
+		!strings.Contains(m, `isp_api_refusal_rows_total{result="failed"} 1`+"\n") {
+		t.Errorf("metrics %s", m)
+	}
+	e.db.Exec("GRANT EXECUTE ON FUNCTION " + appendFunction + " TO api_identity")
+	e.h.writeRefusals(context.Background())
+	if rows := e.audited(t); len(rows) != 1 || brief(rows[0]) != "csrf_failed fetch_site user= name= client="+browser+
+		" count=2 network="+browser+"/32 route=POST "+LoginPath {
 		t.Errorf("rows %v", rows)
 	}
 }
