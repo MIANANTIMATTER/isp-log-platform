@@ -816,6 +816,40 @@
         the same and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. Nothing in the UI calls the API yet; the UI
         seed uses the owner's container name locally, and CI's UI job runs it.
+    - **CI failure on 68a396c (run 50080750874, 17 Dec 2026): a harness race, now fixed.** The gate job `forward
+      end to end` failed in `kafka-down` (19 of 20 scenarios passed); every other job passed, the not-gate one
+      included. The restarted Kafka exited 1, and the 15 log lines the harness quoted were only its orderly
+      shutdown. No data was involved.
+      - **Cause, shown locally:** the test Kafka listens on `127.0.0.1:59092`, inside the kernel's ephemeral port
+        range (32768 to 60999). While Kafka is down, the receiver and the harness's readiness check keep
+        connecting to 59092 from the collector's network namespace, and the kernel can give such a connection
+        59092 itself as its own port. It then connects to itself and holds the port, even once closed
+        (TIME_WAIT), so the restarted Kafka cannot bind its listener and exits 1.
+      - **Two experiments in throwaway containers:** with the ephemeral range narrowed to 59090 to 59095, 4 of
+        300 connections to 59092 connected to themselves, and 0 of 300 with the port reserved. A Kafka restarted
+        while such a socket held the port, open or closed, exited 1 with `Socket server failed to bind to
+        127.0.0.1:59092: Address in use`, its last lines the same as CI's; with the port free it restarted.
+      - **Fixed in `scripts/e2e_forward.py`:** the collector container reserves the port
+        (`net.ipv4.ip_local_reserved_ports`), and every container that reaches Kafka shares its network
+        namespace, in the forward and the pipeline suites. A stopped Kafka's last error lines are now quoted as
+        well, so a failed start names its cause.
+      - **Production is not exposed:** its ports (5514, 9092, 9598 to 9660) are below the range.
+      - **Why the local tests missed it:** 2.4c2 changed Go only, so the forward suite was not run locally, and
+        a connection lands on the port only by chance: `kafka-down` had passed in every earlier CI run, so a
+        local run would most likely have passed too.
+      - **Local tests of the fix (17 and 18 Dec 2026):**
+        - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs
+          rejected);
+        - the forward suite: 20 of 20, `kafka-down` with 50,000 lines sent, archived and in Kafka, 0 missing and
+          0 extra; the reservation seen from the collector and from Kafka's container;
+        - the pipeline gate: 18 of 18;
+        - the crash and outage scenarios: 3 of 3, each 50,000 records, 0 copies, 0 discards, 0 unexplained, no
+          stall;
+        - the new error lines on a real failed start: they name the bind failure;
+        - the leak scan: no hits.
+        - **Not run, not affected:** `make test-integration`, the deploy test, `make test-rpm`, the fuzz smoke
+          and the UI tests. No code, config, schema or UI changed, and the deploy and RPM harnesses use this
+          module's helpers but neither `Stack` nor an `apache/kafka` container.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

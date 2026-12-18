@@ -64,6 +64,11 @@ SENDER_IP = "192.0.2.30"
 ROUTER_IPS = [f"192.0.2.{100 + i}" for i in range(1, 6)]
 UNKNOWN_IP = "192.0.2.250"
 KAFKA_LOCAL = "127.0.0.1:59092"
+# 59092 is inside the kernel's ephemeral port range (32768-60999). While Kafka is down, a client reconnecting from the
+# collector's network namespace can be given 59092 as its own port and so connect to itself; the restarted Kafka then
+# cannot bind its listener and exits 1 (CI on 68a396c, 17 Dec 2026). A reserved port is never given out, and every
+# container that reaches Kafka shares the collector's namespace.
+RESERVED_PORTS = KAFKA_LOCAL.rsplit(":", 1)[1]
 VECTOR_BUFFER_BYTES = 300 * 1024 * 1024
 
 
@@ -111,11 +116,20 @@ def demux(reader, streams=(1, 2)):
 
 # Images whose own log may be quoted in a failure: they never log a test record's content.
 SERVICE_IMAGES = ("postgres", "apache/kafka")
+# Kafka's lines that say why it stopped. A failed start is logged before the orderly shutdown that fills the last
+# lines (CI on 68a396c, 17 Dec 2026: the last 15 lines were all shutdown).
+KAFKA_ERROR = re.compile(r"\b(ERROR|FATAL)\b|(Exception|Error): ")
+
+
+def service_log(container, tail):
+    raw = api("GET", f"/containers/{container}/logs?stdout=1&stderr=1&tail={tail}", allow=(404,))
+    return demux(io.BytesIO(raw)).splitlines() if isinstance(raw, bytes) else []
 
 
 def why_stopped(container):
     """Which container stopped and why (CI on effba0f, 3 Dec 2026: a container stopped during a scenario's set-up
-    and the error could not say which). The log tail is quoted only for PostgreSQL and Kafka."""
+    and the error could not say which). The log tail is quoted only for PostgreSQL and Kafka, and Kafka's last error
+    lines as well."""
     info = api("GET", f"/containers/{container}/json", allow=(404,))
     if not isinstance(info, dict) or "State" not in info:
         return f"container {container[:12]} is gone"
@@ -123,10 +137,11 @@ def why_stopped(container):
     text = (f"{info['Name'].lstrip('/')} ({image.split('@')[0]}) stopped: exit {state.get('ExitCode')}, "
             f"OOM-killed {state.get('OOMKilled')}, error {state.get('Error') or 'none'!r}, "
             f"at {state.get('FinishedAt')}")
+    if image.startswith("apache/kafka"):
+        errors = [line for line in service_log(container, 5000) if KAFKA_ERROR.search(line)]
+        text += "; errors: " + (" | ".join(line[:300] for line in errors[-8:]) or "none")
     if image.startswith(SERVICE_IMAGES):
-        raw = api("GET", f"/containers/{container}/logs?stdout=1&stderr=1&tail=15", allow=(404,))
-        lines = demux(io.BytesIO(raw)).splitlines() if isinstance(raw, bytes) else []
-        text += "; log: " + " | ".join(line[:200] for line in lines[-15:])
+        text += "; log: " + " | ".join(line[:200] for line in service_log(container, 15)[-15:])
     return text
 
 
@@ -426,6 +441,7 @@ class Stack:
             "Image": IMAGE, "Cmd": ["sleep", "infinity"], "Hostname": "collector",
             "HostConfig": {
                 "NetworkMode": NETWORK, "CapAdd": ["NET_ADMIN"], "Binds": binds, "Memory": 9 * 1024 ** 3 // 2,
+                "Sysctls": {"net.ipv4.ip_local_reserved_ports": RESERVED_PORTS},
                 "Tmpfs": {"/archive": "size=1500m", "/var/lib/rsyslog": f"size={spool_size}",
                           "/var/log/isp-forward": "size=128m", **(extra_tmpfs or {})},
             },
