@@ -1,6 +1,7 @@
 // Package catalog is isp-api's connection to the catalog's PostgreSQL (ADR 0006, ADR 0031): one bounded pool,
-// logged in as api.user (isp_api, a member of api_reader and api_identity, migration 17), and the check behind
-// /ready. Nothing here logs or returns a password, and /ready's reasons come from a fixed list.
+// logged in as api.user (isp_api, a member of api_reader and api_identity, migration 17, and for isp-api audit
+// verify of audit_reader, migration 20), and the check behind /ready. Nothing here logs or returns a password, and
+// /ready's reasons come from a fixed list.
 package catalog
 
 import (

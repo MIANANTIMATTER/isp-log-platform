@@ -3,9 +3,11 @@
 //	isp-api run --config /etc/isp-log-platform/platform.yaml
 //	isp-api check-config --config /etc/isp-log-platform/platform.yaml
 //	isp-api bootstrap-admin --config /etc/isp-log-platform/platform.yaml --username NAME [--recover]
+//	isp-api audit verify --config /etc/isp-log-platform/platform.yaml
 //	isp-api version
 //
-// Exit codes: 0 done, 1 failed or refused, 2 bad usage, config or password file.
+// Exit codes: 0 done, 1 failed or refused, 2 bad usage, config or password file, 3 (audit verify only) the audit
+// chain is broken.
 //
 // From part 2.4a2b, isp-api logs in to the catalog's PostgreSQL as api.user, and /ready is 503 until it can use
 // it (internal/catalog). check-config checks the config file only, not the password file.
@@ -18,6 +20,9 @@
 // catalog (internal/sessions), and removes old session rows every 10 minutes. From part 2.4c2 every route declares
 // who may use it (internal/auth's Public, AnySession and Allow, with internal/roles), and the authorization matrix
 // (matrix_test.go) checks every route against every kind of caller.
+//
+// audit verify (part 2.5a2) checks the whole audit chain, records the check as an audit row and writes it with the
+// chain's head to the system log (audit.go, docs/runbooks/audit.md).
 package main
 
 import (
@@ -72,6 +77,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "bootstrap-admin":
 		return bootstrapAdmin(args[1:], stdout, stderr)
+	case "audit":
+		return auditCommand(args[1:], stdout, stderr)
 	case "check-config", "run":
 	default:
 		usage(stderr)
@@ -206,5 +213,6 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: isp-api run --config PATH
        isp-api check-config --config PATH
        isp-api bootstrap-admin --config PATH --username NAME [--recover]
+       isp-api audit verify --config PATH
        isp-api version`)
 }

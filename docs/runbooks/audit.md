@@ -1,0 +1,112 @@
+# Runbook: the audit chain and its check
+
+**Purpose:** check that nobody has changed the audit (`isp_audit.events`, ADR 0031 decision 12), and what to do when
+someone has.
+
+**Who:** root on the server that runs `isp-api`, as for `bootstrap-admin`: the check reads `api.password_file`.
+**Safety:** the check only reads the chain, then adds one row of its own. Never change the table: a break is
+evidence.
+
+**Until part 2.10** `isp-api` is not packaged or deployed: the command is used in development and the tests. The
+deploy (2.10) creates the `isp_api` login and its password file.
+
+## 1. Before you start
+
+- The catalog has migration 20 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`).
+- The login `api.user` (`isp_api`) is a member of `audit_reader`, to read the chain, and of `api_identity`, to record
+  the check. As the catalog's owner: `GRANT audit_reader TO isp_api;`
+- `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
+
+## 2. The check
+
+```bash
+sudo isp-api audit verify --config /etc/isp-log-platform/platform.yaml
+```
+
+- **What it does:** it reads every row in `seq` order, in one statement, and recomputes each row's link and hash
+  itself, without the database's functions.
+- **How long:** about 5 seconds per million rows (1,000,000 search rows, 698 MB, in 5.2 s on the development
+  machine, 18 Dec 2026). The chain only grows, as nothing is removed (decision 12), so the read may run for up to an
+  hour.
+- **What it writes:**
+  - the result, the newest row's `seq` and hash, and the first break, if any, on stdout;
+  - an `audit_verified` row without an account. Its criteria hold the head, the number of breaks and the first
+    break, and its result count the rows checked;
+  - one line in the system log (section 3).
+- **What it never writes:** any row's content, such as names or query values.
+
+An intact chain (the hash is fictional):
+
+```text
+isp-api: the audit chain is intact: 1234 rows.
+The newest is seq 1234, hash 9f2c...e41a.
+This check is audit row seq 1235.
+```
+
+## 3. Exit codes and the system log
+
+| Exit | Meaning |
+|---|---|
+| 0 | The chain is intact, and the check is recorded and in the system log |
+| 1 | The check could not run; or it ran, but could not be recorded in the audit or in the system log (stderr says which) |
+| 2 | Bad usage, the config, or the password file |
+| 3 | The chain is broken, even if the check could not be recorded as well |
+
+Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'`:
+
+| Level | Line |
+|---|---|
+| notice | `audit verify: intact: <n> rows; head seq <seq> hash <hex>; recorded as seq <seq>` |
+| err | `audit verify: broken at <n> of <m> rows, the first seq <seq> (link or hash); head seq <seq> hash <hex>; recorded as seq <seq>` |
+| err | `audit verify: failed: <reason>` |
+
+- **An empty chain** has `head none`.
+- **A check not recorded:** `not recorded: <reason>` replaces `recorded as seq <seq>`.
+- **No system log:** if it cannot be opened, nothing is checked.
+- **A line not taken:** if the system log did not take the line, the check was made and recorded, but the run exits
+  1. Write the printed head in the change log.
+
+## 4. What the chain cannot show
+
+- **The chain shows** a row changed, removed or added, when the rows after it were left as they were.
+- **It cannot show** the newest rows cut off, or a row changed with every later hash recomputed. The chain has no
+  key, so whoever can write the table directly can do either: its owner (the migration role), which may turn the
+  triggers off, or a database superuser. What remains still verifies.
+- **The heads kept elsewhere show both:** each check writes the head to the system log. The newest head found there
+  must still be in the chain, with the same hash. As a member of `audit_reader`:
+
+  ```sql
+  SELECT seq, encode(hash, 'hex') FROM isp_audit.events WHERE seq = <seq from the system log>;
+  ```
+
+  No row, or another hash, means rows were cut off or changed: treat it as a break (section 5).
+
+## 5. A broken chain
+
+- **Change nothing** in the database. The rows and the break are the evidence; a hash is never "repaired".
+- **Keep the evidence** off the server:
+  - the command's output and its system log lines;
+  - a copy of the table, made as the catalog's owner:
+    `pg_dump --data-only --table=isp_audit.events <catalog database> > audit-<date>.sql`.
+- **Tell whoever handles security incidents.**
+- **What the reasons mean:**
+  - `hash`: the row's content, or its hash, was changed;
+  - `link`: a row before it was removed or added, or its `prev_hash` was changed;
+  - each row is checked against the hash stored in the row before it, so one changed row is one break.
+- **Find what changed** by comparing the rows with the latest backup (D-23) and the heads in the system log.
+- **New rows still link** to the newest row, so the chain goes on. The break stays in every later check, which
+  exits 3. Compare each later check's number of breaks and first break with the investigated one: a higher number,
+  or an earlier first break, is new.
+
+## 6. When it fails
+
+| stderr | What to do |
+|---|---|
+| `the chain could not be checked: the login is not a member of audit_reader (SQLSTATE 42501)` | `GRANT audit_reader TO isp_api;` as the catalog's owner |
+| `the check could not be recorded in the audit: the login lacks a privilege of api_identity (SQLSTATE 42501)` | `GRANT api_identity TO isp_api;` as the catalog's owner. The check ran, and its result is printed |
+| `the audit table is missing (migration 20 is needed)` | Run `isp-catalog migrate` |
+| `the login was refused` | The password in `api.password_file` is wrong, or the login does not exist |
+| `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
+| `no answer in time` | The read ran for an hour, or the database did not answer. Check its load, then run it again |
+| `interrupted` | A signal stopped it, and nothing was recorded. Run it again |
+| `the system log cannot be opened, so the chain was not checked` | Check `systemd-journald` (or the syslog socket), then run it again |

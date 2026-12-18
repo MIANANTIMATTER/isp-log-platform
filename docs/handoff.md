@@ -1,4 +1,5 @@
-# Handoff: Phase 2, part 2.5a1 (the audit table and its Go package); next 2.5a2 (`isp-api audit verify`), without a stop
+# Handoff: Phase 2, part 2.5a2 (`isp-api audit verify`); next 2.5b (a row for every action that exists), without a
+# stop
 
 ## Exact state (18 Dec 2026)
 
@@ -855,7 +856,7 @@
   them (2.5a split in two at its start): 2.5a1 the audit table and its Go package; 2.5a2 `isp-api audit verify`;
   2.5b a row for every action that exists; 2.5c the auditor's view (prompt's 2.5; ADR 0031 decision 12). Search,
   export, live-log and admin rows come with 2.6, 2.7 and 2.9.
-  - **2.5a1 (this part):** details in ADR 0031, "Built so far".
+  - **2.5a1 (`e0c5079`; CI run 50335160145: every job green, gate and not-gate):** details in ADR 0031, "Built so far".
     - **Migration 20:** `isp_audit.events` with decision 12's columns; a SHA-256 chain that only
       `isp_audit.append` (`SECURITY DEFINER`) writes, under the chain's advisory lock (7464321006), with a unique
       `prev_hash` so that no snapshot can fork it; triggers refusing `UPDATE`, `DELETE` and `TRUNCATE` to everyone,
@@ -911,6 +912,51 @@
       - **Not run, not affected:** the forward suite (no PostgreSQL in its path), the fuzz smoke (no parser change)
         and the UI tests (no UI change; the UI seed, which applies migration 20 too, uses the owner's container
         name locally, and CI's UI job runs it).
+  - **2.5a2 (this part):** details in ADR 0031, "Built so far", and the new `docs/runbooks/audit.md`.
+    - **`isp-api audit verify --config PATH`:** reads the whole chain in one statement, in a read-only transaction
+      whose `statement_timeout` is raised to an hour (the pool's is 15 s), and checks it with `Verify`. 1,000,000
+      search rows (698 MB) took 5.2 s on the development machine; appending them took 4 minutes.
+    - **What it writes:** the result, the newest row's `seq` and hash and the first break, in words, on stdout; an
+      `audit_verified` row without an account (`audit.Verified`: the head, the number of breaks and the first in
+      its criteria, the rows checked as its result count); one line in the system log (facility auth) with the
+      head, a notice when intact and an error otherwise. No row's content goes anywhere.
+    - **Exit codes:** 0 intact; 1 failed, or not recorded in the audit or the system log; 2 usage, config or
+      password file; 3 broken, even when the check could not be recorded as well. Without the system log nothing
+      is read.
+    - **Failures in fixed words, with the SQLSTATE:** a login not in `audit_reader`, or without `api_identity`'s
+      privilege (the check is still printed); migration 20 missing; PostgreSQL down; a signal (`interrupted`).
+    - **`isp_api` must be a member of `audit_reader`** for the check (`GRANT audit_reader TO isp_api;`, in the
+      runbook). From 2.5b `isp-api run` needs it too, for the hourly head: `/ready` will check it, and the example
+      config's comment on `api.user` will name it.
+    - **Moved to 2.5b:** `--head SEQ:HASH`, which compares the chain with a head kept elsewhere; until then the
+      runbook's section 4 does it by hand.
+    - **Tests:**
+      - **unit:** the arguments checked before anything is opened (seven usages, a missing config, an unsafe
+        password file); PostgreSQL down, in fixed words and logged; no system log; `audit.Verified` for an empty,
+        an intact and a broken chain, holding copies.
+      - **against PostgreSQL:** an empty chain, then four rows, each check printed, recorded without an account and
+        logged with the head, the read read-only with `statement_timeout` at an hour; one row in the singular; a
+        changed row (`hash`) and a removed one (`link`): exit 3, the first break in words, recorded and logged as
+        errors; a login without `audit_reader` (nothing read or recorded) or without `api_identity` (printed, not
+        recorded, exit 1, and 3 when broken); no system log (nothing read); a system log that takes no line
+        (recorded, exit 1); a signal (`interrupted`, nothing recorded); migration 20 missing.
+    - **Deliberate breaks: 23, all caught:**
+      - the command: the timeout not raised; the read not read-only; a broken chain exiting 1; a check not
+        recorded exiting 0, or hiding a break; a line not taken exiting 0; a break logged as a notice; the line
+        without the head; the read's and the row's failures in each other's words; an interruption not named; the
+        reasons' words swapped; an empty chain's head printed; "1 rows"; a break without the advice; the chain read
+        without the system log;
+      - `audit.Verified`: a broken check recorded as intact; an empty chain given a head; the breaks as the result
+        count; the row pointing into the report;
+      - `main`: `audit` not dispatched; the usage without it; the failures without their SQLSTATE.
+    - **Local tests before the push (18 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 122 of 122 (63 Rust, and `isp-api`'s 59, 3 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
+        the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever

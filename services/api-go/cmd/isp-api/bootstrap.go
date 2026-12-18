@@ -137,11 +137,15 @@ func note(write func(string) error, line string, stderr io.Writer) bool {
 	return true
 }
 
-// describe names a failure in fixed words, with the SQLSTATE when PostgreSQL gave one.
-func describe(err error) string {
-	text, ok := failures[catalog.Classify(err)]
+// describe names a failure of bootstrap-admin in fixed words, with the SQLSTATE when PostgreSQL gave one.
+func describe(err error) string { return describeWith(failures, "the change failed", err) }
+
+// describeWith names a failure by its class's words in texts, or otherwise, with the SQLSTATE when PostgreSQL gave
+// one.
+func describeWith(texts map[catalog.Reason]string, otherwise string, err error) string {
+	text, ok := texts[catalog.Classify(err)]
 	if !ok {
-		text = "the change failed"
+		text = otherwise
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {

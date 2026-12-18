@@ -329,6 +329,24 @@
       append's own time; only `append` writing, and the owner stopped by the triggers; 13 changes each found at its
       row; Go's encoding the database's, byte for byte, and one row's written out by hand; the roles' exact
       privileges, and migration 20 applied by the non-superuser owner. 32 deliberate breaks, all caught.
+  - **2.5a2 (18 Dec 2026), `isp-api audit verify`** (`services/api-go/cmd/isp-api/audit.go`,
+    `internal/audit/verified.go`, `docs/runbooks/audit.md`):
+    - **The read:** the whole chain in one statement, in a read-only transaction whose `statement_timeout` is raised
+      to an hour, past the pool's 15 s, as the chain only grows. 1,000,000 search rows (698 MB) took 5.2 s on the
+      development machine.
+    - **The record:** the result on stdout; an `audit_verified` row without an account, its criteria the head, the
+      number of breaks and the first break, its result count the rows checked (`audit.Verified`, which the
+      auditor's check in 2.5c will use with the asking account); and a line in the system log (facility auth) with
+      the head, a notice when intact and an error otherwise. No row's content goes to either.
+    - **Exit codes:** 0 intact, 1 failed or not recorded, 2 usage, config or password file, 3 broken, which wins
+      over a failure to record. Without the system log nothing is read, as for `bootstrap-admin`.
+    - **Roles:** the read needs `audit_reader`, and the row `api_identity`; each failure names the one missing.
+    - **Not yet:** comparing the chain with a head kept elsewhere is done by hand (the runbook's section 4) until
+      2.5b adds `--head SEQ:HASH` along with the hourly head.
+    - **Tests:** the arguments before anything opens; each check printed, recorded and logged with the head, for an
+      empty chain and one with rows; the read's transaction; a changed and a removed row; each failure (a missing
+      role, no system log or one that takes no line, a signal, PostgreSQL down, migration 20 missing) with its exit
+      code and words. 23 deliberate breaks, all caught.
 
 ## Context
 
