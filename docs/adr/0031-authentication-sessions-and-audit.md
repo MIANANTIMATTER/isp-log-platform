@@ -293,7 +293,9 @@
     between them: 2.5a1 the table and its Go package; 2.5a2 `isp-api audit verify`; 2.5b a row for every action
     that exists, in four parts split at its start (2.5b1 logins, logouts and password changes; 2.5b2 throttled
     logins and CSRF refusals, with a limit per network; 2.5b3 bootstrap, recovery and session expiry; 2.5b4 the
-    hourly chain head, `audit verify --head` and `/ready` needing `audit_reader`); 2.5c the auditor's view.
+    hourly chain head, `audit verify --head` and `/ready` needing `audit_reader`), and a fifth added in 2.5b3 (2.5b5
+    the recovery's alert email, which decision 3 and the 2.4b2 entry put in 2.5 and the split had left out); 2.5c
+    the auditor's view.
     Search, export, live-log and admin rows come with 2.6, 2.7 and 2.9.
   - **2.5a1 (18 Dec 2026), decision 12's table** (migration 20, `services/api-go/internal/audit`):
     - **`isp_audit.events`:** decision 12's columns, with `request_id` and `export_id` as text under the request
@@ -403,6 +405,37 @@
       through the server (no row at once; one row per group with its count, first request id and client; a failed
       write kept, logged and written later), and the built binary (its CSRF refusal written at SIGTERM). 27
       deliberate breaks, all caught (one rewritten first, as it did not compile).
+  - **2.5b3 (18 Dec 2026), the rows of `bootstrap-admin` and of session expiry** (`services/api-go/cmd/isp-api`,
+    `internal/accounts`, `internal/sessions`, `internal/auth/expired.go`; no migration):
+    - **`bootstrap`:** `created` and `recovered`, with the account, are the last statement of the command's change
+      (`accounts.BootstrapWith` and `RecoverWith` run it last, with the account's id), so without the row no admin
+      is made and nothing is recovered; the run then fails like any other database failure. `refused` is written on
+      its own, with the username given and criteria `reason` (`admin_exists`, `username_taken`, `no_such_user`,
+      `not_admin`) and `recover`; if it cannot be written, the refusal stands and its journal line says so. A run
+      that could not use the database has only its journal line. Each journal line names its row's seq. No request
+      id and no address: the command runs on the server. Its texts now say migration 20.
+    - **`session_expired`:** `idle` or `absolute` (an idle expiry that reached the absolute one is `absolute`), with
+      the account, the address the session started from, and criteria `state`, `started_at`, `last_seen_at` and
+      `expired_at`. It is written in the transaction that deletes the session's row (`sessions.CleanupWith`), so a
+      row goes once and each expiry has exactly one; if it cannot be written, the session stays for the next round.
+    - **When:** at the cleanup that deletes the row, every 10 minutes for the sessions that expired more than a day
+      ago, so the row comes a day after the expiry, with the expiry's own time in `expired_at`. Writing it sooner
+      would need a mark on the session row, a migration (an `expired` end reason); the owner may want that.
+    - **Nothing ends an expired session any more:** a password change and a recovery end only live sessions, as a
+      logout has since 2.5b1, so an expired session is never ended later and lost to the expiry's row.
+    - **In batches:** the cleanup deletes at most 500 rows a transaction, the first to expire first, until none is
+      left: each expiry's row holds the chain's lock until its transaction ends, so a backlog goes in short
+      transactions.
+    - **Not built:** the recovery's alert email (decision 3), left out of the split at 2.5's start; part 2.5b5.
+    - **Tests:** against PostgreSQL, the command's six kinds of run with their exit codes, stderr, journal lines and
+      rows; without `append`, a bootstrap that makes nothing, a recovery that changes nothing and a refusal whose
+      line says it was not recorded; without the audit's schema, migration 20 named; `also` run last in the change,
+      with the account, and its failure undoing it; the cleanup giving only the expired sessions, once, the first
+      to expire first, in batches of 500, keeping them when the row fails; a password change and a recovery leaving
+      an expired session; `isp-api`'s cleanup rounds (the row written, a failed round logged and tried again, the
+      rounds stopping with their context). 42 deliberate breaks, 41 caught; the 42nd, a failed row ignored inside
+      the cleanup's transaction, cannot change anything, since PostgreSQL ends a transaction at its first error and
+      its commit then fails.
 
 ## Context
 

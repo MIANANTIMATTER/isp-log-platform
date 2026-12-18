@@ -281,6 +281,71 @@ func TestIntegrationNoActionWithoutItsAuditRow(t *testing.T) {
 	}
 }
 
+// TestIntegrationAnExpiredSessionIsAuditedOnce: a session that expired without being ended gets one
+// session_expired row, idle or absolute, as the cleanup removes its row; a session that ended gets none; without the
+// row the session stays, and the next round writes it (part 2.5b3).
+func TestIntegrationAnExpiredSessionIsAuditedOnce(t *testing.T) {
+	e := serve(t, sessions.Limits{Idle: 30 * time.Minute, Absolute: 8 * time.Hour, PerUser: 10, Total: 10})
+	ctx := context.Background()
+	ada := e.account(t, "fictional.ada", goodPassword, false, true)
+	start := func(columns string) {
+		t.Helper()
+		sess, err := e.store.Start(ctx, ada, sessions.Active, netip.MustParseAddr(browser), "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.db.Exec(`UPDATE isp_auth.sessions SET ` + columns + `
+			WHERE session_sha256 = sha256(convert_to('` + sess.Token + `', 'UTF8'))`)
+	}
+	start(`created_at = '2026-01-10 08:00:00+00', last_seen_at = '2026-01-10 08:05:00+00',
+		idle_expires_at = '2026-01-10 08:35:00+00', absolute_expires_at = '2026-01-10 16:00:00+00'`)
+	start(`state = 'password_change', created_at = '2026-01-11 09:00:00+00', last_seen_at = '2026-01-11 16:30:00+00',
+		idle_expires_at = '2026-01-11 17:00:00+00', absolute_expires_at = '2026-01-11 17:00:00+00'`)
+	start(`created_at = '2026-01-08 08:00:00+00', last_seen_at = '2026-01-08 08:00:00+00',
+		idle_expires_at = '2026-01-08 08:30:00+00', absolute_expires_at = '2026-01-08 16:00:00+00',
+		ended_at = '2026-01-08 08:10:00+00', end_reason = 'logout'`)
+	start(`created_at = now() - interval '3 hours', last_seen_at = now() - interval '3 hours',
+		idle_expires_at = now() - interval '1 hour', absolute_expires_at = now() - interval '1 hour'`)
+	as := func(outcome, state, started, seen, expired string) string {
+		return fmt.Sprintf("session_expired %s user=%s name=fictional.ada client=%s map[expired_at:%s "+
+			"last_seen_at:%s started_at:%s state:%s]", outcome, ada, browser, expired, seen, started, state)
+	}
+	want := []string{
+		as("idle", "active", "2026-01-10T08:00:00Z", "2026-01-10T08:05:00Z", "2026-01-10T08:35:00Z"),
+		as("absolute", "password_change", "2026-01-11T09:00:00Z", "2026-01-11T16:30:00Z", "2026-01-11T17:00:00Z"),
+	}
+	if n, err := e.h.RemoveOldSessions(ctx, 24*time.Hour); err != nil || n != 3 {
+		t.Errorf("the cleanup: %d removed, %v", n, err)
+	}
+	e.rowsAre(t, want, nil)
+	if n, err := e.h.RemoveOldSessions(ctx, 24*time.Hour); err != nil || n != 0 {
+		t.Errorf("a second cleanup: %d removed, %v", n, err)
+	}
+	e.rowsAre(t, want, nil)
+	for _, row := range e.audited(t) {
+		if row.RequestID != "" {
+			t.Errorf("a cleanup's row has the request id %q", row.RequestID)
+		}
+	}
+
+	start(`created_at = '2026-01-12 08:00:00+00', last_seen_at = '2026-01-12 08:00:00+00',
+		idle_expires_at = '2026-01-12 08:30:00+00', absolute_expires_at = '2026-01-12 16:00:00+00'`)
+	e.db.Exec("REVOKE EXECUTE ON FUNCTION " + appendFunction + " FROM api_identity")
+	n, err := e.h.RemoveOldSessions(ctx, 24*time.Hour)
+	var left int
+	e.db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &left)
+	if err == nil || n != 0 || left != 2 {
+		t.Errorf("a cleanup without the audit: %d removed, %v, %d sessions left", n, err, left)
+	}
+	e.rowsAre(t, want, nil)
+	e.db.Exec("GRANT EXECUTE ON FUNCTION " + appendFunction + " TO api_identity")
+	if n, err := e.h.RemoveOldSessions(ctx, 24*time.Hour); err != nil || n != 1 {
+		t.Errorf("the next cleanup: %d removed, %v", n, err)
+	}
+	e.rowsAre(t, append(want, as("idle", "active", "2026-01-12T08:00:00Z", "2026-01-12T08:00:00Z",
+		"2026-01-12T08:30:00Z")), nil)
+}
+
 // TestIntegrationARefusalIsRecordedAfterTheClientLeft: a refusal has happened, so its row is written even when the
 // request's context has ended, as when a client closes the connection right after sending a password.
 func TestIntegrationARefusalIsRecordedAfterTheClientLeft(t *testing.T) {

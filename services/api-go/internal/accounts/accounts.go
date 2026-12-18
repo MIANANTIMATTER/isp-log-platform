@@ -182,6 +182,12 @@ func Refused(err error) bool {
 // Bootstrap creates the first platform_admin through isp_auth.bootstrap_admin: an active account with the role for
 // every tenant, no password, and a one-time token. It is refused while an active platform_admin exists.
 func Bootstrap(ctx context.Context, db DB, username string) (Token, error) {
+	return BootstrapWith(ctx, db, username, nil)
+}
+
+// BootstrapWith is Bootstrap that, once the account is made, runs also (nil for none) last in the same transaction
+// with the account's id, such as writing its audit row: if also fails, nothing is made.
+func BootstrapWith(ctx context.Context, db DB, username string, also func(pgx.Tx, string) error) (Token, error) {
 	if err := CheckUsername(username); err != nil {
 		return Token{}, err
 	}
@@ -194,8 +200,14 @@ func Bootstrap(ctx context.Context, db DB, username string) (Token, error) {
 		if err := tx.QueryRow(ctx, "SELECT isp_auth.bootstrap_admin($1, $2)::text", username, sum).Scan(&tok.UserID); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, "SELECT expires_at FROM isp_auth.one_time_tokens WHERE token_sha256 = $1", sum).
-			Scan(&tok.ExpiresAt)
+		if err := tx.QueryRow(ctx, "SELECT expires_at FROM isp_auth.one_time_tokens WHERE token_sha256 = $1", sum).
+			Scan(&tok.ExpiresAt); err != nil {
+			return err
+		}
+		if also != nil {
+			return also(tx, tok.UserID)
+		}
+		return nil
 	})
 	if err != nil {
 		return Token{}, refusal(err)
@@ -204,9 +216,15 @@ func Bootstrap(ctx context.Context, db DB, username string) (Token, error) {
 }
 
 // Recover gives a platform_admin who cannot log in a way back: the account is made active, its password is
-// cleared (so the old one no longer works), every earlier token and every session of it ends, and a new one-time
-// token is made.
+// cleared (so the old one no longer works), every earlier token and every live session of it end (an expired one
+// ended when it expired), and a new one-time token is made.
 func Recover(ctx context.Context, db DB, username string) (Token, error) {
+	return RecoverWith(ctx, db, username, nil)
+}
+
+// RecoverWith is Recover that, once the new token is made, runs also (nil for none) last in the same transaction
+// with the account's id, such as writing its audit row: if also fails, nothing is changed.
+func RecoverWith(ctx context.Context, db DB, username string, also func(pgx.Tx, string) error) (Token, error) {
 	if err := CheckUsername(username); err != nil {
 		return Token{}, err
 	}
@@ -242,15 +260,21 @@ func Recover(ctx context.Context, db DB, username string) (Token, error) {
 					password_changed_at = NULL, updated_at = now()`,
 			"UPDATE isp_auth.one_time_tokens SET ended_at = now() WHERE user_id = $1 AND ended_at IS NULL",
 			`UPDATE isp_auth.sessions SET ended_at = now(), end_reason = 'recovered'
-				WHERE user_id = $1 AND ended_at IS NULL`,
+				WHERE user_id = $1 AND ended_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now()`,
 		} {
 			if _, err := tx.Exec(ctx, sql, tok.UserID); err != nil {
 				return err
 			}
 		}
-		return tx.QueryRow(ctx, `INSERT INTO isp_auth.one_time_tokens (token_sha256, user_id, purpose, expires_at)
+		if err := tx.QueryRow(ctx, `INSERT INTO isp_auth.one_time_tokens (token_sha256, user_id, purpose, expires_at)
 			VALUES ($1, $2, 'recover', now() + interval '30 minutes') RETURNING expires_at`, sum, tok.UserID).
-			Scan(&tok.ExpiresAt)
+			Scan(&tok.ExpiresAt); err != nil {
+			return err
+		}
+		if also != nil {
+			return also(tx, tok.UserID)
+		}
+		return nil
 	})
 	if err != nil {
 		return Token{}, refusal(err)

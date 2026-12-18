@@ -126,10 +126,24 @@ refusal (a failed login, a refused password change) has its row even when the cl
 | `login_failed` (2.5b2) | `throttled` | gathered (below): the username given; no account, as the throttle refuses before the account is read |
 | `password_changed` (2.5b2) | `throttled` | gathered (below): the account |
 | `csrf_failed` (2.5b2) | `fetch_site`, `origin`, `token` | gathered (below): the account for `token`; criteria `route`, the method and path refused |
+| `bootstrap` (2.5b3) | `created`, `recovered`, `refused` | a run of `isp-api bootstrap-admin` (`docs/runbooks/accounts.md`): the account for `created` and `recovered`; for `refused`, the username given and criteria `reason` (`admin_exists`, `username_taken`, `no_such_user`, `not_admin`) and `recover` (true for `--recover`). No request id and no address: the command runs on the server |
+| `session_expired` (2.5b3) | `idle`, `absolute` | the account and the address the session started from; criteria `state` (`active` or `password_change`), `started_at`, `last_seen_at` and `expired_at`. Written a day after the expiry (below) |
 | `audit_verified` (2.5a2) | `intact`, `broken` | no account; the head and the first break in criteria, the rows checked as the result count |
 
 - **Every row** of a request has its request id (`X-Request-Id`, also in the journal's lines) and the client's
   address. No row holds a password or a token.
+- **`bootstrap-admin` (2.5b3):** a run that makes or recovers an admin writes its row in the change's transaction,
+  so without the row nothing is made or changed, and the run fails as for any other database failure. A refused
+  run writes its row on its own; if that row cannot be written, the refusal stands and its journal line ends `not
+  recorded in the audit: <failure>`. A run that failed (the database could not be used) has only its journal line.
+  Each journal line names its row: `recorded as audit row seq <n>`.
+- **Session expiry (2.5b3):** a session that expired without being ended gets one `session_expired` row when
+  `isp-api`'s cleanup removes its row, which happens every 10 minutes for the sessions that expired more than a day
+  ago. The row is written in the transaction that removes the session, so each expiry has exactly one row; its own
+  time is when it was written, and `expired_at` is when the session expired. If the row cannot be written, the
+  session stays, the journal warns `old sessions could not be removed` with its reason, and the next round tries
+  again. A session that was ended (a logout, a password change, a recovery) is recorded by that action's row, and
+  none of them ends an expired session, so no expiry goes unrecorded.
 - **Gathered refusals (2.5b2):** a throttled attempt or a CSRF failure costs its sender nothing, and every row takes
   the chain's lock, so these are not written one by one. Once a minute `isp-api` writes one row per kind, account,
   username, route and network (an IPv4 address or an IPv6 /64), with criteria `count`, `first_at`, `last_at` and
@@ -138,8 +152,8 @@ refusal (a failed login, a refused password change) has its row even when the cl
   403) never waits for the row. If the database refuses the write, the refusals are kept and tried again the next
   minute (`audit: refusals not recorded yet, tried again in a minute`); at a stop, `isp-api` writes what it holds,
   and what it cannot is counted as lost (`audit: refusals lost at stop`, with their number).
-- **Still to come:** `bootstrap`, recovery and `session_expired` (2.5b3); searches, exports, live logs and admin
-  changes with their parts (2.6, 2.7, 2.9).
+- **Still to come:** the alert email of a recovery (2.5b5); searches, exports, live logs and admin changes with
+  their parts (2.6, 2.7, 2.9).
 - **`isp-api`'s 503s while the audit is down:** its journal says `login: the account database cannot be used` (or
   `logout:`, `password change:`) with a `reason`: `missing_privileges` when `isp_api` lost `api_identity` or its
   grant on `isp_audit.append`, `schema_not_ready` when migration 20 is missing. `/ready` says the same.

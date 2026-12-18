@@ -166,8 +166,9 @@ func (s *Store) Start(ctx context.Context, userID string, state State, client ne
 
 // Replace is how an account gets a new session id from one of its sessions, such as at a password change: in one
 // transaction it checks that current, the token of the session asking, is still a live session of userID (otherwise
-// ErrEnded, and nothing is changed: another change may have ended it meanwhile), ends every session of the account
-// for why, starts a new one, and runs also (nil for none) last, as Start does.
+// ErrEnded, and nothing is changed: another change may have ended it meanwhile), ends every live session of the
+// account for why (an expired one ended when it expired, and CleanupWith records it), starts a new one, and runs
+// also (nil for none) last, as Start does.
 func (s *Store) Replace(ctx context.Context, current, userID string, why EndReason, state State, client netip.Addr,
 	also func(pgx.Tx) error) (Session, error) {
 	if !token.Valid(current) {
@@ -206,7 +207,8 @@ func (s *Store) start(ctx context.Context, userID string, why EndReason, state S
 		}
 		if why >= 0 {
 			tag, err := tx.Exec(ctx, `UPDATE isp_auth.sessions SET ended_at = now(), end_reason = $2
-				WHERE user_id = $1 AND ended_at IS NULL`, userID, why.String())
+				WHERE user_id = $1 AND ended_at IS NULL AND idle_expires_at > now() AND absolute_expires_at > now()`,
+				userID, why.String())
 			if err != nil {
 				return err
 			}
@@ -401,16 +403,108 @@ func endIn(ctx context.Context, q querier, sum []byte, why EndReason) (string, e
 	return userID, err
 }
 
+// cleanupBatch is the most session rows one of CleanupWith's transactions removes: each expired session's audit row
+// holds the audit chain's lock until its transaction ends, so a backlog goes in short transactions.
+const cleanupBatch = 500
+
+// Expired is a session that expired without being ended, as CleanupWith removes it.
+type Expired struct {
+	UserID, Username string
+	State            State
+	// Client is the address the session was started from; not valid when none was known.
+	Client netip.Addr
+	// Started, LastSeen and At are when the session started, was last used and expired.
+	Started, LastSeen, At time.Time
+	// Absolute is true when the session reached its absolute limit, false when it was idle for too long.
+	Absolute bool
+}
+
 // Cleanup deletes the sessions that ended or expired more than keep ago, and answers how many.
 func (s *Store) Cleanup(ctx context.Context, keep time.Duration) (int64, error) {
-	tag, err := s.db.Exec(ctx, `DELETE FROM isp_auth.sessions
-		WHERE coalesce(ended_at, least(idle_expires_at, absolute_expires_at)) < now() - $1 * interval '1 millisecond'`,
-		keep.Milliseconds())
+	return s.CleanupWith(ctx, keep, nil)
+}
+
+// CleanupWith is Cleanup that runs expired (nil for none) for each session it removes that expired without being
+// ended, in the transaction that removes it, such as writing its session_expired audit row: a session's row goes
+// once, so each such session gets exactly one, and if expired fails, that transaction's sessions stay for the next
+// round. The rows go oldest first, at most cleanupBatch a transaction; within one, expired runs in the order the
+// sessions expired. It answers how many rows were removed, those of the transactions before a failure included.
+func (s *Store) CleanupWith(ctx context.Context, keep time.Duration, expired func(pgx.Tx, Expired) error) (int64,
+	error) {
+	var total int64
+	for {
+		var n int64
+		err := inTx(ctx, s.db, func(tx pgx.Tx) error {
+			var err error
+			n, err = cleanupIn(ctx, tx, keep, expired)
+			return err
+		})
+		if err != nil {
+			return total, err
+		}
+		total += n
+		s.removed.Add(uint64(n))
+		if n < cleanupBatch {
+			return total, nil
+		}
+	}
+}
+
+// cleanupIn removes at most cleanupBatch of the rows that ended or expired more than keep ago, then runs expired
+// for each one that expired without being ended, and answers how many rows it removed.
+func cleanupIn(ctx context.Context, tx pgx.Tx, keep time.Duration, expired func(pgx.Tx, Expired) error) (int64,
+	error) {
+	rows, err := tx.Query(ctx, `WITH gone AS (
+			DELETE FROM isp_auth.sessions WHERE session_sha256 IN (
+				SELECT session_sha256 FROM isp_auth.sessions
+				WHERE coalesce(ended_at, least(idle_expires_at, absolute_expires_at))
+					< now() - $1 * interval '1 millisecond'
+				ORDER BY coalesce(ended_at, least(idle_expires_at, absolute_expires_at)), session_sha256 LIMIT $2)
+			RETURNING user_id, state, client_address, created_at, last_seen_at, idle_expires_at, absolute_expires_at,
+				ended_at)
+		SELECT g.user_id::text, coalesce(u.username, ''), g.state, coalesce(host(g.client_address), ''), g.created_at,
+			g.last_seen_at, least(g.idle_expires_at, g.absolute_expires_at), g.absolute_expires_at <= g.idle_expires_at,
+			g.ended_at IS NULL
+		FROM gone g LEFT JOIN isp_catalog.users u USING (user_id)
+		ORDER BY least(g.idle_expires_at, g.absolute_expires_at), g.created_at`, keep.Milliseconds(), cleanupBatch)
 	if err != nil {
 		return 0, err
 	}
-	s.removed.Add(uint64(tag.RowsAffected()))
-	return tag.RowsAffected(), nil
+	var n int64
+	var ends []Expired
+	for rows.Next() {
+		var e Expired
+		var state, client string
+		var notEnded bool
+		if err := rows.Scan(&e.UserID, &e.Username, &state, &client, &e.Started, &e.LastSeen, &e.At, &e.Absolute,
+			&notEnded); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		n++
+		if !notEnded {
+			continue
+		}
+		e.State = State(state)
+		if client != "" {
+			if e.Client, err = netip.ParseAddr(client); err != nil {
+				rows.Close()
+				return 0, err
+			}
+		}
+		ends = append(ends, e)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if expired != nil {
+		for _, e := range ends {
+			if err := expired(tx, e); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return n, nil
 }
 
 // WriteMetrics writes what this process did with sessions; every label value comes from a fixed list.

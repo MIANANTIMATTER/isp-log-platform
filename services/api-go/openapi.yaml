@@ -132,8 +132,9 @@ paths:
       description: >-
         The new password must have 15 to 128 characters and no control characters, must not contain the username,
         and must not be guessable (400 `password_rejected`, whose message names the rule). A wrong current password
-        is 403 `wrong_password` and changes nothing. Afterwards every session of the account has ended, as has
-        every one-time token not yet used, and the answer and the cookie are a new, active session. A session that
+        is 403 `wrong_password` and changes nothing. Afterwards every live session of the account has ended (an
+        expired one ended when it expired), as has every one-time token not yet used, and the answer and the cookie
+        are a new, active session. A session that
         ended meanwhile, for instance by a change from another browser, is answered 401 `session_expired` and
         changes nothing. The new session has a new CSRF token, in the answer. A wrong current password counts as a
         failed login for the account's username (429 `too_many_attempts` as at a login). Every change, and every

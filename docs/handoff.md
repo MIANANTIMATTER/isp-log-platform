@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5b2 (the audit rows of throttled attempts and CSRF refusals, gathered); next 2.5b3
-# (bootstrap, recovery and session expiry), without a stop
+# Handoff: Phase 2, part 2.5b3 (the audit rows of bootstrap-admin and of session expiry); next 2.5b4 (the hourly
+# chain head, `audit verify --head` and `/ready` needing `audit_reader`), without a stop
 
 ## Exact state (18 Dec 2026)
 
@@ -960,7 +960,7 @@
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
   - **2.5b split in four at its start (18 Dec 2026),** because each kind of row needs its own care:
-    - **2.5b1 (this part):** logins, failed logins, logouts and password changes, each with its action.
+    - **2.5b1:** logins, failed logins, logouts and password changes, each with its action.
     - **2.5b2:** throttled logins and CSRF refusals. They cost an attacker nothing, and every row takes the chain's
       lock, so they get at most one row a minute per IPv4 address or IPv6 /64, carrying the count, under a
       platform-wide cap.
@@ -968,6 +968,9 @@
       possible without a migration.
     - **2.5b4:** the chain head in the journal every hour; `audit verify --head SEQ:HASH`; `/ready` needing
       `audit_reader`, and the example config's comment on `api.user` naming it.
+    - **2.5b5 (added in 2.5b3):** the alert email of `bootstrap-admin --recover`. ADR 0031's decision 3 and its
+      2.4b2 entry put it in 2.5; the split above had left it out. Alert emails come from `isp-monitor`, which
+      watches services' metrics and cannot see a one-shot command, so its design is settled at its start.
   - **2.5b1 (`32ece9e`; CI run 50347584283: every job green, gate and not-gate):** details in ADR 0031, "Built so
     far", and `docs/runbooks/audit.md`, section 7.
     - **The rows:** `login` `ok`; `login_failed` for each failed password check (`wrong_password`,
@@ -1025,7 +1028,8 @@
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
-  - **2.5b2 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 7.
+  - **2.5b2 (`598d5d1`; CI run 50352163573: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/audit.md`, section 7.
     - **The rows:** a throttled login (`login_failed` `throttled`, with the username given), a throttled password
       change (`password_changed` `throttled`) and a CSRF failure (`csrf_failed` with its reason and route).
     - **Gathered:** these cost the sender nothing while each row takes the chain's lock, so `isp-api` keeps them in
@@ -1066,6 +1070,62 @@
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
+  - **2.5b3 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 7. No
+    migration.
+    - **`bootstrap` rows:** `created` and `recovered`, with the account, are the last statement of the command's
+      change, so without the row nothing is made or recovered and the run fails as for any database failure;
+      `refused` is written on its own, with the username given and its reason (`admin_exists`, `username_taken`,
+      `no_such_user`, `not_admin`) and whether it was `--recover`. If a refusal's row cannot be written, the refusal
+      stands, and stderr and its journal line say so. Every journal line names its row's seq. The command's texts
+      say migration 20.
+    - **`session_expired` rows:** `idle` or `absolute`, with the account, the address the session started from, its
+      state and its times. Written in the transaction that deletes the session's row, at the cleanup a day after
+      the expiry, so each expiry has exactly one row; if it cannot be written, the session stays and the next round
+      (10 minutes) tries again. The cleanup goes in batches of 500 rows, the first to expire first.
+    - **Changed on the way:** a password change and a recovery end only live sessions, as a logout has since 2.5b1:
+      before, they also marked expired sessions as ended, and those expiries would have had no row. `isp-api`'s
+      cleanup round takes its interval as an argument, so a test can run it.
+    - **Found on the way:** the recovery's alert email (above, 2.5b5); and the cleanup rounds in `isp-api` had no
+      test, so a break there went unseen. A test now runs them.
+    - **Tests (against PostgreSQL):**
+      - the command: a bootstrap refused for a taken name, the bootstrap, a refused second one, a recovery, and
+        recoveries refused for an unknown name and for an account that is not an admin, each with its exit code,
+        output, journal line and row; no token in stderr, the journal or the database;
+      - without `append`: a bootstrap that makes no account, a recovery that changes nothing (each a failure), and a
+        refusal whose line and stderr say it was not recorded; without the audit's schema, migration 20 named;
+      - `BootstrapWith` and `RecoverWith`: `also` run last in the change with the account, its failure undoing it;
+      - the cleanup: only the sessions that expired without being ended given, once, the first to expire first,
+        with their fields; 1,201 removed in transactions of 500, 500 and 201; a failing row keeping the
+        transaction's sessions, the ended one too; the series counting what was removed;
+      - a password change and a recovery leaving an expired session as it is;
+      - the rows through the handler (fields, no request id, once; without `append` the session kept, then written);
+      - `isp-api`'s rounds: a failed round logged with its reason and the session kept, the row written once the
+        grant is back, the rounds stopping with their context.
+    - **Deliberate breaks: 42, 41 caught.** The 42nd ignores a failed row inside the cleanup's transaction; it
+      cannot change anything, since PostgreSQL ends a transaction at its first error, so its commit fails and
+      nothing is removed all the same.
+      - the store: an ended session given as expired; a failed row ignored at the store; only the first batch; the
+        batches' count not added; removed rows not counted; given newest first; batches newest first; `absolute`
+        read as `idle`; the expiry as the absolute limit; no client, state or username; start and last use
+        swapped; a password change ending expired sessions;
+      - accounts: a recovery ending expired sessions; `also` not run, its failure ignored, or given no account (a
+        bootstrap); `also` not run, or run before the new token (a recovery);
+      - the expiry rows: always `idle`; without the client, the account, the expiry or the state; not written; the
+        keep not passed on;
+      - the command: `created` and `recovered` written as other outcomes; the row without the account or the name;
+        a refusal not recorded, or without its name, reason, `recover`, or with `username_taken` unnamed; an
+        unrecorded refusal not on stderr or in its line; the line without the seq; the old migration's text;
+      - `isp-api`'s rounds: the sessions kept; a failed round not logged; the rounds stopping at the first failure.
+    - **Local tests before the push (18 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 137 of 137 (63 Rust, and `isp-api`'s 74, 8 of them new);
+      - the leak scan: no hits.
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
+        the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. No suite outside `make test-integration` runs
+        `bootstrap-admin` (the Rust catalog test calls its database function), and the UI does not call `isp-api`
+        yet.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
@@ -1077,6 +1137,10 @@
     hash, and the chain still verifies; only the chain head kept in the journal and the backup report shows it. An
     HMAC whose key `isp-api` keeps outside the database would make such a chain fail, at the cost of keeping and
     backing up that key. Not needed for 2.5 to go on.
+  - When a `session_expired` row is written (found in 2.5b3): a day after the expiry, at the cleanup that deletes the
+    session's row, so no migration was needed; the row carries the expiry's own time. A row within 10 minutes of
+    the expiry would need a mark on the session row, an `expired` end reason (a migration). Not needed for 2.5 to
+    go on.
   - Whether `platform_admin` may search and export (found in 2.4c1): the role table gives subscriber search,
     export, full usernames, NAT mappings and raw lines to the investigator only. To decide before 2.6.
   - `Referrer-Policy` (ADR 0029 against ADR 0031 decision 9, found in 2.4b4a): `same-origin` proposed in place of

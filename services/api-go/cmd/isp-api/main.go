@@ -48,7 +48,8 @@ import (
 )
 
 // Old session rows: every cleanupEvery, the rows that ended or expired more than cleanupKeep ago are removed. Logins
-// and logouts are recorded by the audit (part 2.5), not by these rows.
+// and logouts are recorded by the audit (part 2.5), not by these rows; a session that expired without being ended
+// gets its session_expired audit row as its row is removed (part 2.5b3).
 const (
 	cleanupEvery = 10 * time.Minute
 	cleanupKeep  = 24 * time.Hour
@@ -155,7 +156,7 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	cleaning := make(chan struct{})
 	go func() {
 		defer close(cleaning)
-		removeOldSessions(checks, store, logger)
+		removeOldSessions(checks, handler, cleanupEvery, logger)
 	}()
 	recording := make(chan struct{})
 	go func() {
@@ -182,10 +183,10 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	return 0
 }
 
-// removeOldSessions removes old session rows every cleanupEvery until ctx ends. A failure is logged by its class
-// only, and the next round tries again.
-func removeOldSessions(ctx context.Context, store *sessions.Store, logger *slog.Logger) {
-	tick := time.NewTicker(cleanupEvery)
+// removeOldSessions removes old session rows, with the audit rows of those that expired, every round until ctx
+// ends. A failure is logged by its class only, and the next round tries again.
+func removeOldSessions(ctx context.Context, handler *auth.Handler, every time.Duration, logger *slog.Logger) {
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -193,7 +194,7 @@ func removeOldSessions(ctx context.Context, store *sessions.Store, logger *slog.
 			return
 		case <-tick.C:
 		}
-		if _, err := store.Cleanup(ctx, cleanupKeep); err != nil && ctx.Err() == nil {
+		if _, err := handler.RemoveOldSessions(ctx, cleanupKeep); err != nil && ctx.Err() == nil {
 			logger.Warn("old sessions could not be removed", "reason", catalog.Classify(err).Label())
 		}
 	}

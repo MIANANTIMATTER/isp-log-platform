@@ -179,8 +179,9 @@ func printedToken(t *testing.T, out string) string {
 	return m[0][1]
 }
 
-// TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun: the bootstrap, a refused second one, a recovery
-// and a refused recovery, with their exit codes, output and system log lines; a token only ever on stdout.
+// TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun: a bootstrap refused for a taken name, the
+// bootstrap, a refused second one, a recovery and two refused recoveries, with their exit codes, output, system log
+// lines and audit rows; a token only ever on stdout.
 func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T) {
 	db := testpg.New(t, true)
 	config := adminConfig(t, db, "it_go_cmd_admin", "api_reader", "api_identity")
@@ -194,8 +195,15 @@ func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T
 		return ok
 	}
 	var stderr strings.Builder
+	db.Exec("INSERT INTO isp_catalog.users (username) VALUES ('fictional.viewer')")
 
-	code, out, errs := admin(config, "--username", "fictional.admin")
+	code, out, errs := admin(config, "--username", "fictional.viewer")
+	stderr.WriteString(errs)
+	if code != 1 || out != "" || errs != "isp-api: refused: an account with this username already exists\n" {
+		t.Errorf("a bootstrap for a taken name: exit %d, stdout %q, stderr %q", code, out, errs)
+	}
+
+	code, out, errs = admin(config, "--username", "fictional.admin")
 	stderr.WriteString(errs)
 	if code != 0 || errs != "" {
 		t.Fatalf("the bootstrap: exit %d, stderr %q", code, errs)
@@ -236,14 +244,24 @@ func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T
 		t.Errorf("recovering an unknown name: exit %d, stdout %q, stderr %q", code, out, errs)
 	}
 
+	code, out, errs = admin(config, "--username", "fictional.viewer", "--recover")
+	stderr.WriteString(errs)
+	if code != 1 || out != "" || errs != "isp-api: refused: this account is not a platform_admin\n" {
+		t.Errorf("recovering an account that is not an admin: exit %d, stdout %q, stderr %q", code, out, errs)
+	}
+
 	want := []string{
+		`notice: bootstrap-admin: refused: an account with this username already exists; recorded as audit row seq 1`,
 		`notice: bootstrap-admin: created platform_admin "fictional.admin" \(user ` + userID +
-			`\); a one-time token is valid until ` + utc,
-		`notice: bootstrap-admin: refused: an active platform_admin already exists; a lost one is recovered with --recover`,
+			`\); a one-time token is valid until ` + utc + `; recorded as audit row seq 2`,
+		`notice: bootstrap-admin: refused: an active platform_admin already exists; a lost one is recovered with ` +
+			`--recover; recorded as audit row seq 3`,
 		`warning: bootstrap-admin --recover: recovered platform_admin "fictional.admin" \(user ` + userID +
 			`\): the account is active, its password is cleared and its earlier one-time tokens have ended; ` +
-			`a one-time token is valid until ` + utc,
-		`warning: bootstrap-admin --recover: refused: no account has this username`,
+			`a one-time token is valid until ` + utc + `; recorded as audit row seq 4`,
+		`warning: bootstrap-admin --recover: refused: no account has this username; recorded as audit row seq 5`,
+		`warning: bootstrap-admin --recover: refused: this account is not a platform_admin; ` +
+			`recorded as audit row seq 6`,
 	}
 	if len(j.lines) != len(want) {
 		t.Fatalf("the system log:\n%s", strings.Join(j.lines, "\n"))
@@ -254,14 +272,40 @@ func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T
 		}
 	}
 	for _, token := range []string{first, second} {
-		if strings.Contains(stderr.String(), token) || strings.Contains(strings.Join(j.lines, "\n"), token) {
-			t.Error("a token reached stderr or the system log")
+		if strings.Contains(stderr.String(), token) || strings.Contains(strings.Join(j.lines, "\n"), token) ||
+			db.Holds(token) {
+			t.Error("a token reached stderr, the system log or the database")
 		}
+	}
+	var admin string
+	db.Scan("SELECT user_id::text FROM isp_catalog.users WHERE username = 'fictional.admin'", nil, &admin)
+	rows := []string{
+		`1 | bootstrap | refused | no user | fictional.viewer | {"reason": "username_taken", "recover": false}`,
+		`2 | bootstrap | created | ` + admin + ` | fictional.admin | no criteria`,
+		`3 | bootstrap | refused | no user | second.admin | {"reason": "admin_exists", "recover": false}`,
+		`4 | bootstrap | recovered | ` + admin + ` | fictional.admin | no criteria`,
+		`5 | bootstrap | refused | no user | nobody.here | {"reason": "no_such_user", "recover": true}`,
+		`6 | bootstrap | refused | no user | fictional.viewer | {"reason": "not_admin", "recover": true}`,
+	}
+	if got := bootstrapRows(db); got != strings.Join(rows, "\n") {
+		t.Errorf("the audit rows:\n%s\nwant:\n%s", got, strings.Join(rows, "\n"))
 	}
 }
 
+// bootstrapRows are the audit's rows, oldest first, with the columns a run of bootstrap-admin fills; every other
+// column must be empty.
+func bootstrapRows(db *testpg.DB) string {
+	var rows string
+	db.Scan(`SELECT coalesce(string_agg(concat_ws(' | ', seq, action, outcome, coalesce(user_id::text, 'no user'),
+			coalesce(username, 'no name'), coalesce(criteria::text, 'no criteria'),
+			CASE WHEN num_nonnulls(tenant_id, request_id, export_id, case_reason, case_reference, result_count,
+				client_addr) > 0 THEN 'other columns' END), E'\n' ORDER BY seq), '')
+		FROM isp_audit.events`, nil, &rows)
+	return rows
+}
+
 // TestIntegrationBootstrapAdminFailures: a login without api_identity, no system log, a system log that takes no
-// line, and a catalog without migration 19.
+// line, and a catalog without the schema isp_auth (migrations 18 and 19).
 func TestIntegrationBootstrapAdminFailures(t *testing.T) {
 	db := testpg.New(t, true)
 	reader := adminConfig(t, db, "it_go_cmd_admin_reader", "api_reader")
@@ -307,14 +351,73 @@ func TestIntegrationBootstrapAdminFailures(t *testing.T) {
 		{[]string{"--username", "other.admin"}, "3F000"},
 		{[]string{"--username", "fictional.admin", "--recover"}, "42P01"},
 	} {
-		want := "the database, schema or function is missing (migration 19 is needed) (SQLSTATE " + c.state + ")"
+		want := "the database, schema or function is missing (migration 20 is needed) (SQLSTATE " + c.state + ")"
 		if code, out, errs := admin(config, c.args...); code != 1 || out != "" ||
 			errs != "isp-api: the catalog cannot be used: "+want+"\n" {
-			t.Errorf("%v without migration 19: exit %d, stdout %q, stderr %q", c.args, code, out, errs)
+			t.Errorf("%v without isp_auth: exit %d, stdout %q, stderr %q", c.args, code, out, errs)
 		}
 	}
 	if len(j.lines) != 2 || !strings.HasPrefix(j.lines[0], "err: bootstrap-admin: failed: the database") ||
 		!strings.HasPrefix(j.lines[1], "err: bootstrap-admin --recover: failed: the database") {
 		t.Errorf("the system log:\n%s", strings.Join(j.lines, "\n"))
 	}
+}
+
+// TestIntegrationBootstrapAdminChangesNothingWithoutItsAuditRow: without its audit row, a bootstrap makes no account
+// and a recovery changes nothing, each a failure; a refusal is still refused, its line saying that its row was not
+// written; without the audit's schema, a run says that migration 20 is needed.
+func TestIntegrationBootstrapAdminChangesNothingWithoutItsAuditRow(t *testing.T) {
+	db := testpg.New(t, true)
+	config := adminConfig(t, db, "it_go_cmd_admin_audit", "api_reader", "api_identity")
+	j := &fakeJournal{}
+	useJournal(t, j, false)
+	const appendFunction = `isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb, bigint, inet)`
+	tokens := func() string {
+		var list string
+		db.Scan(`SELECT concat_ws(' | ', (SELECT count(*) FROM isp_catalog.users),
+			(SELECT coalesce(string_agg(purpose || CASE WHEN ended_at IS NULL THEN ' live' ELSE ' ended' END, ', '
+				ORDER BY created_at), 'no tokens') FROM isp_auth.one_time_tokens))`, nil, &list)
+		return list
+	}
+	const privilege = "the login lacks a privilege of api_identity (SQLSTATE 42501)"
+
+	db.Exec("REVOKE EXECUTE ON FUNCTION " + appendFunction + " FROM api_identity")
+	if code, out, errs := admin(config, "--username", "fictional.admin"); code != 1 || out != "" ||
+		errs != "isp-api: the catalog cannot be used: "+privilege+"\n" || tokens() != "0 | no tokens" {
+		t.Errorf("a bootstrap without its row: exit %d, stdout %q, stderr %q, %s", code, out, errs, tokens())
+	}
+	db.Exec("GRANT EXECUTE ON FUNCTION " + appendFunction + " TO api_identity")
+	if code, _, errs := admin(config, "--username", "fictional.admin"); code != 0 || tokens() != "1 | bootstrap live" {
+		t.Fatalf("the bootstrap: exit %d, stderr %q, %s", code, errs, tokens())
+	}
+	db.Exec("REVOKE EXECUTE ON FUNCTION " + appendFunction + " FROM api_identity")
+	if code, out, errs := admin(config, "--username", "fictional.admin", "--recover"); code != 1 || out != "" ||
+		errs != "isp-api: the catalog cannot be used: "+privilege+"\n" || tokens() != "1 | bootstrap live" {
+		t.Errorf("a recovery without its row: exit %d, stdout %q, stderr %q, %s", code, out, errs, tokens())
+	}
+	if code, out, errs := admin(config, "--username", "other.admin"); code != 1 || out != "" ||
+		errs != "isp-api: refused: an active platform_admin already exists; a lost one is recovered with --recover\n"+
+			"isp-api: the refusal could not be recorded in the audit: "+privilege+"\n" {
+		t.Errorf("a refusal without its row: exit %d, stdout %q, stderr %q", code, out, errs)
+	}
+	if got := bootstrapRows(db); !strings.HasPrefix(got, "1 | bootstrap | created | ") || strings.Contains(got, "\n") {
+		t.Errorf("the audit rows:\n%s", got)
+	}
+
+	db.Exec("GRANT EXECUTE ON FUNCTION "+appendFunction+" TO api_identity", "DROP SCHEMA isp_audit CASCADE")
+	const missing = "the database, schema or function is missing (migration 20 is needed) (SQLSTATE 3F000)"
+	if code, out, errs := admin(config, "--username", "fictional.admin", "--recover"); code != 1 || out != "" ||
+		errs != "isp-api: the catalog cannot be used: "+missing+"\n" || tokens() != "1 | bootstrap live" {
+		t.Errorf("a recovery without the audit: exit %d, stdout %q, stderr %q, %s", code, out, errs, tokens())
+	}
+	if len(j.lines) != 5 || !strings.HasPrefix(j.lines[1], `notice: bootstrap-admin: created platform_admin `) {
+		t.Fatalf("the system log:\n%s", strings.Join(j.lines, "\n"))
+	}
+	checkLines(t, j,
+		"err: bootstrap-admin: failed: "+privilege,
+		j.lines[1],
+		"err: bootstrap-admin --recover: failed: "+privilege,
+		"notice: bootstrap-admin: refused: an active platform_admin already exists; a lost one is recovered with "+
+			"--recover; not recorded in the audit: "+privilege,
+		"err: bootstrap-admin --recover: failed: "+missing)
 }

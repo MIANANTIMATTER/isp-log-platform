@@ -12,7 +12,7 @@ deploy (2.10) creates the `isp_api` login and its password file.
 ## 1. Before you start
 
 - The catalog has migration 20 (`isp-catalog migrate`, `docs/runbooks/catalog-reconciliation.md`): every login,
-  logout and password change writes an audit row (`docs/runbooks/audit.md`). `bootstrap-admin` itself needs 19.
+  logout, password change and run of `bootstrap-admin` writes an audit row (`docs/runbooks/audit.md`).
 - The login `api.user` (`isp_api`) exists and is a member of `api_identity`; its password is in `api.password_file`.
 - `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
 
@@ -27,6 +27,8 @@ sudo isp-api bootstrap-admin --config /etc/isp-log-platform/platform.yaml --user
 - **Give the token to the admin** by a safe channel, never a ticket or a chat. They log in once with it in place of a
   password. The session then allows only setting a new password (part 2.4b3b2) and logging out.
 - **Refused** while any active `platform_admin` exists. Further admins are made by an admin, not by this command.
+- **Recorded:** a line in the system log, and a `bootstrap` audit row (`created`) written with the account: without
+  the row, no account is made (part 2.5b3).
 
 ## 3. A lost admin
 
@@ -38,30 +40,35 @@ sudo isp-api bootstrap-admin --recover --config /etc/isp-log-platform/platform.y
 ```
 
 - **What it does:** the account is made active, its password is cleared, every earlier one-time token and every
-  session of it ends, and a new token is shown (30 minutes).
+  live session of it ends, and a new token is shown (30 minutes). A session that had expired ended then, and its
+  `session_expired` row is written a day later (part 2.5b3).
 - **Only for an account that holds `platform_admin`.** Any other account is refused: an admin resets other users'
   passwords (later parts).
-- **It is meant to be noticed:** a warning in the system log now. From part 2.5 there is also an audit row and an
-  alert email.
+- **It is meant to be noticed:** a warning in the system log and a `bootstrap` audit row (`recovered`), written with
+  the change: without the row, nothing changes (part 2.5b3). The alert email that ADR 0031 adds comes in part
+  2.5b5.
 
 ## 4. Exit codes and the system log
 
 | Exit | Meaning |
 |---|---|
 | 0 | Done: the token is on stdout |
-| 1 | Refused (an active admin exists, the username is taken, no such account, not an admin); the catalog cannot be used; or the system log cannot be opened or did not take the line |
+| 1 | Refused (an active admin exists, the username is taken, no such account, not an admin); the catalog cannot be used, or the change's audit row could not be written; or the system log cannot be opened or did not take the line |
 | 2 | Bad usage or username, the config, or the password file |
 
 Read the lines with `journalctl -t isp-api --facility=auth`:
 
 | Level | Line |
 |---|---|
-| notice | `bootstrap-admin: created platform_admin "<name>" (user <id>); a one-time token is valid until <UTC time>` |
-| warning | `bootstrap-admin --recover: recovered platform_admin "<name>" (user <id>): the account is active, its password is cleared and its earlier one-time tokens have ended; a one-time token is valid until <UTC time>` |
-| notice or warning | `bootstrap-admin: refused: <reason>` or `bootstrap-admin --recover: refused: <reason>`, without the account |
+| notice | `bootstrap-admin: created platform_admin "<name>" (user <id>); a one-time token is valid until <UTC time>; recorded as audit row seq <n>` |
+| warning | `bootstrap-admin --recover: recovered platform_admin "<name>" (user <id>): the account is active, its password is cleared and its earlier one-time tokens have ended; a one-time token is valid until <UTC time>; recorded as audit row seq <n>` |
+| notice or warning | `bootstrap-admin: refused: <reason>; recorded as audit row seq <n>` (or `--recover`), without the account; `not recorded in the audit: <failure>` in place of the row when it could not be written |
 | err | `bootstrap-admin: failed: <reason>` |
 
 - **No system log:** if it cannot be opened, nothing is changed.
+- **The audit row** (`docs/runbooks/audit.md`, section 7) names the account; a refusal's row has the username given
+  and the reason, which only an auditor reads. A failed run has no row: the database it would go to could not be
+  used.
 - **A line not taken:** if the system log did not take the line, the change was made and the token is shown, but
   the run exits 1. Write in the change log what was done.
 
@@ -71,16 +78,17 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 |---|---|
 | `the login was refused` | The password in `api.password_file` is wrong, or the login does not exist |
 | `the login lacks a privilege of api_identity (SQLSTATE 42501)` | `GRANT api_identity TO isp_api;` as the catalog's owner |
-| `the database, schema or function is missing (migration 19 is needed)` | Run `isp-catalog migrate` |
+| `the database, schema or function is missing (migration 20 is needed)` | Run `isp-catalog migrate` |
+| `the refusal could not be recorded in the audit: <failure>` | The run was refused all the same. Fix the failure as in the rows above; the journal's line has the refusal |
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
 
-## 6. Logins, sessions, password changes, CSRF and the throttle (parts 2.4b3b1 to 2.4b4b, audit 2.5b1)
+## 6. Logins, sessions, password changes, CSRF and the throttle (parts 2.4b3b1 to 2.4b4b, audit 2.5b1 to 2.5b3)
 
 - **A login** sends a username and a password; a one-time token from this command goes in the password field and
   works once. A session after a token, or after a password that must be changed, allows only setting a new
   password and logging out.
-- **A password change** (part 2.4b3b2) ends every session of the account and every one-time token not yet used,
+- **A password change** (part 2.4b3b2) ends every live session of the account and every one-time token not yet used,
   and gives the browser a new session. A chosen change needs the current password; the forced one after a token
   does not.
 - **Limits** (`platform.yaml`, `api` section): `session_idle_minutes` (30), `session_absolute_hours` (8),
@@ -117,7 +125,8 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
   A throttled attempt and a CSRF failure are gathered instead, one row a minute per kind and network (part 2.5b2).
   If its row cannot be written, nothing is done and the answer is 503 `unavailable`; a failed password still counts
   in the throttle. A failed login's row keeps the username that was tried, which only an auditor reads; the journal
-  never has it.
+  never has it. A session that expired without being ended gets a `session_expired` row a day later, when the
+  cleanup removes it (part 2.5b3); nothing ends an expired session, so each expiry has exactly one row.
 - **The journal** (`journalctl -u isp-api`), JSON lines without passwords, tokens or typed usernames:
 
 | Message | Level | Fields |
@@ -133,6 +142,7 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `csrf check failed` | warn | `reason` (`fetch_site`, `origin`, `token`), `user_id` when the request had a session (only for `token`: the other two are refused before the session is read), `client` |
 | `logout: the account database cannot be used`, `session check: the account database cannot be used` | error | `reason`, as for a login (`session check` is any request with a session) |
 | `login: the account database cannot be used` | error | `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5) |
+| `old sessions could not be removed` | warn | `reason`, as for a login: the cleanup (every 10 minutes) could not remove old sessions or write an expired one's audit row. They stay, and the next round tries again |
 
 - **`client`** is the browser's address as nginx passes it in `X-Real-IP` (set from part 2.10a), otherwise the
   connection's.

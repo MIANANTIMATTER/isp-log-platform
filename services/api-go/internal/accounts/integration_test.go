@@ -198,8 +198,9 @@ func TestIntegrationFourBootstrapsAtOnceMakeOneAdmin(t *testing.T) {
 	}
 }
 
-// TestIntegrationRecoverGivesALostAdminAWayBack: active again, the password cleared, every earlier token and
-// session ended, and one new token; a second recovery ends the first one's token.
+// TestIntegrationRecoverGivesALostAdminAWayBack: active again, the password cleared, every earlier token and live
+// session ended, and one new token; a second recovery ends the first one's token. A session that had expired ended
+// then, and stays for the cleanup to record.
 func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 	db, pool := open(t)
 	ctx := context.Background()
@@ -220,6 +221,15 @@ func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 		}
 		open = append(open, sess)
 	}
+	// ... and one that expired an hour ago.
+	expired, err := store.Start(ctx, first.UserID, sessions.Active, netip.MustParseAddr("192.0.2.10"), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Exec(`UPDATE isp_auth.sessions SET created_at = now() - interval '3 hours',
+			last_seen_at = now() - interval '3 hours', idle_expires_at = now() - interval '1 hour',
+			absolute_expires_at = now() - interval '1 hour'
+		WHERE session_sha256 = sha256(convert_to('` + expired.Token + `', 'UTF8'))`)
 	// The admin set a password a day ago, then lost it, and the account was disabled.
 	db.Exec(`UPDATE isp_auth.credentials SET password_hash = '`+storedHash+`', must_change_password = false,
 			password_changed_at = now() - interval '1 day', updated_at = now() - interval '1 day'`,
@@ -243,11 +253,11 @@ func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 	if got := tokens(t, db, first.UserID); got != "bootstrap ended, recover live" {
 		t.Errorf("tokens after one recovery: %s", got)
 	}
-	var recovered int
-	db.Scan(`SELECT count(*) FROM isp_auth.sessions WHERE user_id = $1 AND end_reason = 'recovered'`,
-		[]any{first.UserID}, &recovered)
-	if recovered != 2 {
-		t.Errorf("%d sessions ended by the recovery", recovered)
+	var recovered, notEnded int
+	db.Scan(`SELECT count(*) FILTER (WHERE end_reason = 'recovered'), count(*) FILTER (WHERE ended_at IS NULL)
+		FROM isp_auth.sessions WHERE user_id = $1`, []any{first.UserID}, &recovered, &notEnded)
+	if recovered != 2 || notEnded != 1 {
+		t.Errorf("%d sessions ended by the recovery, %d not ended", recovered, notEnded)
 	}
 	for _, sess := range open {
 		if _, err := store.Check(ctx, sess.Token); !errors.Is(err, sessions.ErrEnded) {
@@ -274,6 +284,50 @@ func TestIntegrationRecoverGivesALostAdminAWayBack(t *testing.T) {
 	}
 	if _, err := Bootstrap(ctx, pool, "other.admin"); !errors.Is(err, ErrAdminExists) {
 		t.Errorf("a bootstrap after the recovery: %v", err)
+	}
+}
+
+// TestIntegrationAlsoIsPartOfTheChange: BootstrapWith and RecoverWith run also last, in the change's transaction,
+// with the account's id: when it fails, nothing is made or changed, and its error is the answer.
+func TestIntegrationAlsoIsPartOfTheChange(t *testing.T) {
+	db, pool := open(t)
+	ctx := context.Background()
+	boom := errors.New("the audit row could not be written")
+	var seen []string
+	fail := func(tx pgx.Tx, userID string) error {
+		var name, purposes string
+		err := tx.QueryRow(ctx, `SELECT u.username, string_agg(t.purpose, ' ' ORDER BY t.created_at)
+			FROM isp_catalog.users u JOIN isp_auth.one_time_tokens t USING (user_id)
+			WHERE u.user_id = $1 AND t.ended_at IS NULL GROUP BY u.username`, userID).Scan(&name, &purposes)
+		if err != nil {
+			return err
+		}
+		seen = append(seen, name+" "+purposes)
+		return boom
+	}
+	if _, err := BootstrapWith(ctx, pool, "fictional.admin", fail); !errors.Is(err, boom) {
+		t.Errorf("a bootstrap whose also fails: %v", err)
+	}
+	if got := counts(t, db); got != "users 0, roles 0, credentials 0, tokens 0, live 0" {
+		t.Errorf("after it: %s", got)
+	}
+	var id string
+	tok, err := BootstrapWith(ctx, pool, "fictional.admin", func(_ pgx.Tx, userID string) error {
+		id = userID
+		return nil
+	})
+	if err != nil || id != tok.UserID {
+		t.Fatalf("a bootstrap: %v, also had %q for %q", err, id, tok.UserID)
+	}
+	if _, err := RecoverWith(ctx, pool, "fictional.admin", fail); !errors.Is(err, boom) {
+		t.Errorf("a recovery whose also fails: %v", err)
+	}
+	if got := tokens(t, db, tok.UserID); got != "bootstrap live" {
+		t.Errorf("tokens after it: %s", got)
+	}
+	// Each time, also saw its change: the account with its new token alone live.
+	if want := []string{"fictional.admin bootstrap", "fictional.admin recover"}; !slices.Equal(seen, want) {
+		t.Errorf("also saw %q", seen)
 	}
 }
 

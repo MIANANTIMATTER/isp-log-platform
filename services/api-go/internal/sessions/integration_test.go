@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -586,6 +587,182 @@ func TestIntegrationCleanupRemovesOnlyOldSessions(t *testing.T) {
 		FROM isp_auth.sessions`, nil, &left)
 	if n != 2 || left != "ended live" {
 		t.Errorf("%d removed, left: %s", n, left)
+	}
+}
+
+// sessionSet changes a session's columns as the superuser.
+func sessionSet(db *testpg.DB, sess Session, columns string) {
+	db.Exec(`UPDATE isp_auth.sessions SET ` + columns + ` WHERE session_sha256 = sha256(convert_to('` + sess.Token +
+		`', 'UTF8'))`)
+}
+
+// briefExpired is an expired session as the tests compare it.
+func briefExpired(e Expired) string {
+	return fmt.Sprintf("%s %s %s %s %s %s %s %t", e.UserID, e.Username, e.State, e.Client,
+		e.Started.UTC().Format(time.RFC3339), e.LastSeen.UTC().Format(time.RFC3339), e.At.UTC().Format(time.RFC3339),
+		e.Absolute)
+}
+
+// TestIntegrationCleanupWithGivesEachExpiredSessionOnce: of the sessions it removes, only those that expired without
+// being ended reach expired, the first to expire first, idle or absolute, with their account, state, address and
+// times; a second round removes and gives nothing (part 2.5b3).
+func TestIntegrationCleanupWithGivesEachExpiredSessionOnce(t *testing.T) {
+	db, _, store := open(t, Limits{Idle: 30 * time.Minute, Absolute: 8 * time.Hour, PerUser: 10, Total: 10})
+	ctx := context.Background()
+	ids := users(t, db, 2)
+	var s [5]Session
+	for i := range s {
+		var err error
+		if s[i], err = store.Start(ctx, ids[i%2], Active, client, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Idle for too long.
+	sessionSet(db, s[0], `created_at = '2026-01-10 08:00:00+00', last_seen_at = '2026-01-10 08:05:00+00',
+		idle_expires_at = '2026-01-10 08:35:00+00', absolute_expires_at = '2026-01-10 16:00:00+00'`)
+	// At its absolute limit, still in the password change, from an address not known: it expired first.
+	sessionSet(db, s[1], `state = 'password_change', client_address = NULL, created_at = '2026-01-09 09:00:00+00',
+		last_seen_at = '2026-01-09 16:30:00+00', idle_expires_at = '2026-01-09 17:00:00+00',
+		absolute_expires_at = '2026-01-09 17:00:00+00'`)
+	// Ended by a logout, which recorded it: removed, and not given.
+	sessionSet(db, s[2], `created_at = '2026-01-08 08:00:00+00', last_seen_at = '2026-01-08 08:00:00+00',
+		idle_expires_at = '2026-01-08 08:30:00+00', absolute_expires_at = '2026-01-08 16:00:00+00',
+		ended_at = '2026-01-08 08:10:00+00', end_reason = 'logout'`)
+	// Expired an hour ago: kept for a day. s[4] is live.
+	sessionSet(db, s[3], `created_at = now() - interval '3 hours', last_seen_at = now() - interval '3 hours',
+		idle_expires_at = now() - interval '1 hour', absolute_expires_at = now() - interval '1 hour'`)
+	var got []string
+	expired := func(_ pgx.Tx, e Expired) error {
+		got = append(got, briefExpired(e))
+		return nil
+	}
+	n, err := store.CleanupWith(ctx, 24*time.Hour, expired)
+	want := []string{
+		ids[1] + " fictional.user.1 password_change invalid IP 2026-01-09T09:00:00Z 2026-01-09T16:30:00Z " +
+			"2026-01-09T17:00:00Z true",
+		ids[0] + " fictional.user.0 active 192.0.2.10 2026-01-10T08:00:00Z 2026-01-10T08:05:00Z " +
+			"2026-01-10T08:35:00Z false",
+	}
+	if err != nil || n != 3 || !slices.Equal(got, want) {
+		t.Errorf("%d removed, %v; given:\n%s\nwant:\n%s", n, err, strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	var metrics bytes.Buffer
+	store.WriteMetrics(&metrics)
+	if !strings.Contains(metrics.String(), "\nisp_api_sessions_removed_total 3\n") {
+		t.Errorf("the series:\n%s", metrics.String())
+	}
+	got = nil
+	if n, err := store.CleanupWith(ctx, 24*time.Hour, expired); err != nil || n != 0 || len(got) != 0 {
+		t.Errorf("a second round: %d removed, %v, %d given", n, err, len(got))
+	}
+	var left int
+	db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &left)
+	if left != 2 {
+		t.Errorf("%d sessions left", left)
+	}
+}
+
+// TestIntegrationCleanupWithKeepsTheSessionsWhenExpiredFails: when expired fails, its transaction's sessions stay,
+// the ended one too, and the next round gives them again.
+func TestIntegrationCleanupWithKeepsTheSessionsWhenExpiredFails(t *testing.T) {
+	db, _, store := open(t, Default)
+	ctx := context.Background()
+	user := users(t, db, 1)[0]
+	for i := range 3 {
+		sess, err := store.Start(ctx, user, Active, client, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		day := fmt.Sprintf("timestamptz '2026-01-1%d 08:00:00+00'", i)
+		sessionSet(db, sess, "created_at = "+day+", last_seen_at = "+day+", idle_expires_at = "+day+
+			" + interval '30 minutes', absolute_expires_at = "+day+" + interval '8 hours'")
+		if i == 0 {
+			sessionSet(db, sess, "ended_at = "+day+" + interval '1 minute', end_reason = 'logout'")
+		}
+	}
+	boom := errors.New("the row could not be written")
+	calls := 0
+	n, err := store.CleanupWith(ctx, 24*time.Hour, func(pgx.Tx, Expired) error {
+		calls++
+		if calls == 2 {
+			return boom
+		}
+		return nil
+	})
+	var left int
+	db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &left)
+	if !errors.Is(err, boom) || n != 0 || calls != 2 || left != 3 {
+		t.Errorf("a failed round: %d removed, %v, %d calls, %d left", n, err, calls, left)
+	}
+	calls = 0
+	n, err = store.CleanupWith(ctx, 24*time.Hour, func(pgx.Tx, Expired) error {
+		calls++
+		return nil
+	})
+	db.Scan("SELECT count(*) FROM isp_auth.sessions", nil, &left)
+	if err != nil || n != 3 || calls != 2 || left != 0 {
+		t.Errorf("the next round: %d removed, %v, %d calls, %d left", n, err, calls, left)
+	}
+}
+
+// TestIntegrationCleanupWithGoesInBatches: a backlog goes in transactions of at most cleanupBatch rows, the first to
+// expire first, all of it in one call.
+func TestIntegrationCleanupWithGoesInBatches(t *testing.T) {
+	db, _, store := open(t, Default)
+	ctx := context.Background()
+	user := users(t, db, 1)[0]
+	const backlog = 2*cleanupBatch + 201
+	// 7919 and the backlog are prime, so the expiry times are a shuffle of one a minute.
+	db.Exec(fmt.Sprintf(`INSERT INTO isp_auth.sessions (session_sha256, user_id, state, csrf_secret, client_address,
+			created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+		SELECT sha256(convert_to('s' || i, 'UTF8')), '%s', 'active', sha256(convert_to('c' || i, 'UTF8')),
+			'192.0.2.10', t, t, t + interval '30 minutes', t + interval '8 hours'
+		FROM generate_series(1, %d) AS i,
+			LATERAL (SELECT timestamptz '2026-01-01 00:00:00+00' + (i * 7919 %% %d) * interval '1 minute' AS t) AS m`,
+		user, backlog, backlog))
+	batches := map[pgx.Tx]int{}
+	var order []time.Time
+	n, err := store.CleanupWith(ctx, 24*time.Hour, func(tx pgx.Tx, e Expired) error {
+		batches[tx]++
+		order = append(order, e.At)
+		return nil
+	})
+	var sizes []int
+	for _, size := range batches {
+		sizes = append(sizes, size)
+	}
+	slices.Sort(sizes)
+	if err != nil || n != backlog || !slices.Equal(sizes, []int{201, cleanupBatch, cleanupBatch}) {
+		t.Errorf("%d removed, %v, in transactions of %v", n, err, sizes)
+	}
+	if len(order) != backlog || !slices.IsSortedFunc(order, func(a, b time.Time) int { return a.Compare(b) }) {
+		t.Errorf("%d given, not the first to expire first", len(order))
+	}
+}
+
+// TestIntegrationAChangeEndsOnlyLiveSessions: a password change ends the account's live sessions; one that expired
+// ended then, and stays for the cleanup to record.
+func TestIntegrationAChangeEndsOnlyLiveSessions(t *testing.T) {
+	db, _, store := open(t, Default)
+	ctx := context.Background()
+	user := users(t, db, 1)[0]
+	var s [3]Session
+	for i := range s {
+		var err error
+		if s[i], err = store.Start(ctx, user, Active, client, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessionSet(db, s[2], `created_at = now() - interval '3 hours', last_seen_at = now() - interval '3 hours',
+		idle_expires_at = now() - interval '1 hour', absolute_expires_at = now() - interval '1 hour'`)
+	if _, err := store.Replace(ctx, s[0].Token, user, PasswordChanged, Active, client, nil); err != nil {
+		t.Fatal(err)
+	}
+	var ends string
+	db.Scan(`SELECT string_agg(coalesce(end_reason, 'not ended'), ', ' ORDER BY created_at) FROM isp_auth.sessions`,
+		nil, &ends)
+	if ends != "not ended, password_changed, password_changed, not ended" {
+		t.Errorf("the sessions after the change, oldest first: %s", ends)
 	}
 }
 

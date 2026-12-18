@@ -12,9 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"isp-log-platform/services/api-go/internal/accounts"
+	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 )
@@ -44,14 +46,37 @@ var failures = map[catalog.Reason]string{
 	catalog.Unreachable:       "PostgreSQL does not answer",
 	catalog.LoginRefused:      "the login was refused",
 	catalog.MissingPrivileges: "the login lacks a privilege of api_identity",
-	catalog.SchemaNotReady:    "the database, schema or function is missing (migration 19 is needed)",
+	catalog.SchemaNotReady:    "the database, schema or function is missing (migration 20 is needed)",
 	catalog.TimedOut:          "no answer in time",
 	catalog.PasswordFile:      "the password file cannot be read",
 }
 
+// refusedBecause names a refusal in its audit row's criteria (part 2.5b3).
+var refusedBecause = []struct {
+	err    error
+	reason string
+}{
+	{accounts.ErrAdminExists, "admin_exists"},
+	{accounts.ErrUsernameTaken, "username_taken"},
+	{accounts.ErrNoSuchUser, "no_such_user"},
+	{accounts.ErrNotAdmin, "not_admin"},
+}
+
+// reasonOf names a refusal for its audit row: "other" for one refusedBecause does not list.
+func reasonOf(err error) string {
+	for _, r := range refusedBecause {
+		if errors.Is(err, r.err) {
+			return r.reason
+		}
+	}
+	return "other"
+}
+
 // bootstrapAdmin makes the first platform_admin, or with --recover gives an existing one a way back (ADR 0031,
 // decision 3; internal/accounts). It logs in as api.user, as isp-api does. The one-time token is written to stdout
-// only, once; every outcome is a line in the system log, and without the system log nothing is changed.
+// only, once; every outcome is a line in the system log, and without the system log nothing is changed. A run that
+// makes or recovers an admin writes its bootstrap audit row in the change's transaction, so without the row nothing
+// is changed; a refused run writes one too, outcome refused, and a failed run only its line (part 2.5b3).
 func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("bootstrap-admin", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -88,17 +113,33 @@ func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, adminTimeout)
 	defer cancel()
-	what, record, act := "bootstrap-admin", sysLog.Notice, accounts.Bootstrap
+	what, record, act, outcome := "bootstrap-admin", sysLog.Notice, accounts.BootstrapWith, "created"
 	if *recovering {
-		// A recovery is meant to be noticed: a warning, and from part 2.5 an audit row and an alert email.
-		what, record, act = "bootstrap-admin --recover", sysLog.Warning, accounts.Recover
+		// A recovery is meant to be noticed: a warning and an audit row.
+		what, record, act, outcome = "bootstrap-admin --recover", sysLog.Warning, accounts.RecoverWith, "recovered"
 	}
-	tok, err := act(ctx, cat.Pool(), *username)
+	var seq int64
+	tok, err := act(ctx, cat.Pool(), *username, func(tx pgx.Tx, userID string) error {
+		var err error
+		seq, err = audit.Append(ctx, tx, audit.Event{Action: audit.Bootstrap, Outcome: outcome, UserID: userID,
+			Username: *username})
+		return err
+	})
 	if err != nil {
-		// A refusal's line does not name the account, as for a failed login.
+		// A refusal's line does not name the account, as for a failed login; its audit row does, for the auditor.
 		if accounts.Refused(err) {
 			fmt.Fprintf(stderr, "isp-api: refused: %v\n", err)
-			note(record, what+": refused: "+err.Error(), stderr)
+			line := what + ": refused: " + err.Error()
+			row := audit.Event{Action: audit.Bootstrap, Outcome: "refused", Username: *username,
+				Criteria: map[string]any{"reason": reasonOf(err), "recover": *recovering}}
+			if seq, err := audit.Append(ctx, cat.Pool(), row); err != nil {
+				failure := describe(err)
+				fmt.Fprintf(stderr, "isp-api: the refusal could not be recorded in the audit: %s\n", failure)
+				line += "; not recorded in the audit: " + failure
+			} else {
+				line += fmt.Sprintf("; recorded as audit row seq %d", seq)
+			}
+			note(record, line, stderr)
 			return 1
 		}
 		failure := describe(err)
@@ -113,7 +154,8 @@ func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 		done = fmt.Sprintf("recovered platform_admin %q (user %s): the account is active, its password is cleared "+
 			"and its earlier one-time tokens have ended", *username, tok.UserID)
 	}
-	recorded := note(record, fmt.Sprintf("%s: %s; a one-time token is valid until %s", what, done, expires), stderr)
+	recorded := note(record, fmt.Sprintf("%s: %s; a one-time token is valid until %s; recorded as audit row seq %d",
+		what, done, expires, seq), stderr)
 	_, err = fmt.Fprintf(stdout, "isp-api: %s.\n\nOne-time token, shown only now and valid until %s:\n\n    %s\n\n"+
 		"Log in once as %q with this token in place of a password, then set a new password. Only the token's\n"+
 		"SHA-256 is kept: if it is lost or runs out, run isp-api bootstrap-admin --recover for this account.\n",

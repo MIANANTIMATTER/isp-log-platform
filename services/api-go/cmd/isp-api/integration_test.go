@@ -11,10 +11,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"isp-log-platform/services/api-go/internal/accounts"
+	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
+	"isp-log-platform/services/api-go/internal/password"
+	"isp-log-platform/services/api-go/internal/sessions"
 	"isp-log-platform/services/api-go/internal/testpg"
 )
 
@@ -137,5 +141,79 @@ func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	}
 	if secret := strings.TrimSpace(string(password)); strings.Contains(s.logs.String(), secret) || strings.Contains(text, secret) {
 		t.Error("the password reached the log or /metrics")
+	}
+}
+
+// TestIntegrationTheCleanupRecordsExpiredSessions: isp-api's cleanup rounds remove a session that expired more than
+// a day ago with its session_expired row; a round that cannot write the row logs its class, keeps the session, and
+// a later round writes it; the rounds stop with their context (part 2.5b3).
+func TestIntegrationTheCleanupRecordsExpiredSessions(t *testing.T) {
+	db := testpg.New(t, true)
+	const login = "it_go_cmd_cleanup"
+	file := db.Login(login, "api_identity")
+	cat, err := catalog.Open(config.Catalog{Host: "127.0.0.1", Port: db.Port, Database: db.Name, User: login,
+		PasswordFile: file, MaxConnections: 4}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cat.Close)
+	store, err := sessions.New(cat.Pool(), sessions.Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	handler, err := auth.New(context.Background(), cat.Pool(), store, password.New(1), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const appendFunction = `isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb, bigint, inet)`
+	db.Exec("INSERT INTO isp_catalog.users (user_id, username) "+
+		"VALUES ('00000000-0000-4000-8000-000000000001', 'fictional.ada')",
+		`INSERT INTO isp_auth.sessions (session_sha256, user_id, state, csrf_secret, created_at, last_seen_at,
+			idle_expires_at, absolute_expires_at)
+		VALUES (sha256('\x01'), '00000000-0000-4000-8000-000000000001', 'active', sha256('\x02'),
+			'2026-01-10 08:00:00+00', '2026-01-10 08:00:00+00', '2026-01-10 08:30:00+00', '2026-01-10 16:00:00+00')`,
+		"REVOKE EXECUTE ON FUNCTION "+appendFunction+" FROM api_identity")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		removeOldSessions(ctx, handler, 20*time.Millisecond, logger)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	state := func() string {
+		var s string
+		db.Scan(`SELECT concat_ws(' ', (SELECT count(*) FROM isp_auth.sessions),
+			(SELECT coalesce(string_agg(action || ' ' || outcome || ' ' || username, ', ' ORDER BY seq), 'no rows')
+				FROM isp_audit.events))`, nil, &s)
+		return s
+	}
+	const warning = `"msg":"old sessions could not be removed","reason":"missing_privileges"`
+	waitUntil := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("no %s: %s; the log:\n%s", what, state(), logs.String())
+			}
+		}
+	}
+	waitUntil("warning", func() bool { return strings.Contains(logs.String(), warning) })
+	if got := state(); got != "1 no rows" {
+		t.Errorf("after a round without the audit: %s", got)
+	}
+	db.Exec("GRANT EXECUTE ON FUNCTION " + appendFunction + " TO api_identity")
+	waitUntil("row", func() bool { return state() != "1 no rows" })
+	if got := state(); got != "0 session_expired idle fictional.ada" {
+		t.Errorf("after a round with the audit: %s", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the rounds did not stop with their context")
 	}
 }
