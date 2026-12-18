@@ -1,6 +1,6 @@
-# Handoff: Phase 2, part 2.4c2 (the check before every handler and the authorization matrix); next 2.5 (audit) after the owner's "go"
+# Handoff: Phase 2, part 2.5a1 (the audit table and its Go package); next 2.5a2 (`isp-api audit verify`), without a stop
 
-## Exact state (17 Dec 2026)
+## Exact state (18 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -772,8 +772,9 @@
         package yet, so the static binaries are the same and the forward suite, the pipeline gate, the crash and
         outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. Nothing in
         the UI calls the API yet; the UI seed uses the owner's container name locally, and CI's UI job runs it.
-  - **2.4c2 (this part):** with it 2.4c is complete. Details in ADR 0031, "Built so far", `openapi.yaml` and
-    `docs/runbooks/accounts.md`, section 7.
+  - **2.4c2 (`68a396c`; its CI run 50080750874 failed in the forward suite, as below; fixed in `225fb92`, CI run
+    50304834078: every job green, gate and not-gate):** with it 2.4c is complete. Details in ADR 0031, "Built so
+    far", `openapi.yaml` and `docs/runbooks/accounts.md`, section 7.
     - **Every route declares its permission:** `Public` (the login and logout), `AnySession` (the session's answer
       and the password change, also for a session that must change its password) or `Allow` with a permission of
       the role table; `server.New` refuses a route without one, and `openapi.yaml` gives each as
@@ -850,12 +851,77 @@
         - **Not run, not affected:** `make test-integration`, the deploy test, `make test-rpm`, the fuzz smoke
           and the UI tests. No code, config, schema or UI changed, and the deploy and RPM harnesses use this
           module's helpers but neither `Stack` nor an `apache/kafka` container.
+- **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026), in four sub-parts,** each pushed, without a stop between
+  them (2.5a split in two at its start): 2.5a1 the audit table and its Go package; 2.5a2 `isp-api audit verify`;
+  2.5b a row for every action that exists; 2.5c the auditor's view (prompt's 2.5; ADR 0031 decision 12). Search,
+  export, live-log and admin rows come with 2.6, 2.7 and 2.9.
+  - **2.5a1 (this part):** details in ADR 0031, "Built so far".
+    - **Migration 20:** `isp_audit.events` with decision 12's columns; a SHA-256 chain that only
+      `isp_audit.append` (`SECURITY DEFINER`) writes, under the chain's advisory lock (7464321006), with a unique
+      `prev_hash` so that no snapshot can fork it; triggers refusing `UPDATE`, `DELETE` and `TRUNCATE` to everyone,
+      the owner included while they are on (SQLSTATE `ISA02`); `api_identity` may only call `append`; a new group role
+      `audit_reader` only reads; `search_audit`'s grants removed. Request and export ids are text with the request
+      ids' rule, since they are not UUIDs.
+    - **`internal/audit`:** `Append` in the caller's transaction; `Verify` checks every link and hash itself and
+      reports the rows, the head, the number of breaks and the first.
+    - **The chain's limit is wider than decision 12 says (found in 2.5a1):** it cannot show the newest rows
+      removed, nor a row changed with every later hash recomputed. The chain has no key, so whoever can write the
+      table directly (its owner, which may turn the triggers off, or a superuser) can do either. The chain head kept
+      in the journal (2.5b) and the backup report shows both. A keyed chain would close the second: for the owner,
+      below.
+    - **Tests:**
+      - **unit:** the 20 actions; a name clipped by characters to valid UTF-8 without NUL; an unknown action, a
+        malformed outcome and criteria that are not JSON refused before the database; every value sent, an empty
+        one as NULL, an address unmapped and without its zone; one row's encoding written out by hand.
+      - **against PostgreSQL:** one row with every column; the table's actions the package's; 17 malformed values
+        refused; 8 writers of 25 appends each making one chain; a stale snapshot refused instead of forking; a
+        rolled-back append leaving no row; the time the append's own, not its transaction's; only `append`
+        writing (the writer and the reader refused, the owner stopped by the triggers); 13 changes each found at
+        its row, and the newest row removed verifying, as decided; Go's encoding the database's, byte for byte;
+        an empty chain; `Verify` needing `audit_reader`.
+      - **catalog (Rust):** migration 20 applied by the non-superuser owner, its appends verifying and the
+        owner's change refused; `api_identity`'s and `audit_reader`'s exact privileges; what each role is refused.
+    - **Deliberate breaks: 32, all caught:**
+      - the migration: no chain lock; the newest hash read, or `seq` taken, before the lock (each caught 3 times
+        in 3); `prev_hash` not unique; the hash without `prev_hash`; the encoding without the outcome, with NULL
+        as an empty text, or the time in milliseconds; the transaction's time; no `UPDATE`/`DELETE` trigger, or no
+        `TRUNCATE` trigger; the writer allowed to read; anyone allowed to append; the reader without the schema;
+        an action missing from the table; a network taken as an address; `search_audit` keeping its grants;
+        `audit_reader` also allowed to insert;
+      - `Verify`: without the link check, or the hash check; linking to the recomputed hash; the last break kept
+        as the first; the first row named the head;
+      - the Go encoding: lengths little-endian; NULL as an empty text; the time in milliseconds;
+      - `Append`: empty values sent as text; a name clipped by bytes; NUL kept; a mapped address kept; the
+        outcome, or the action, not checked.
+    - **Local tests before the push (18 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - `make test-integration`: 119 of 119 (63 Rust, and `isp-api`'s 56, 12 of them new). Its first run failed on
+        a stale local build: the break helper had put the migration back with its old modification time, so cargo
+        kept a test binary with the last break in it. With the files touched, `make check` and `make
+        test-integration` were run again and passed;
+      - the static binaries rebuilt in the pinned container, and `make test-rpm`;
+      - the pipeline gate: 18 of 18;
+      - the crash and outage scenarios: 3 of 3, each 50,000 records, 0 copies, 0 discards, 0 unexplained, no stall;
+      - the deploy test: 18 of 18 in 40 minutes, with migration 20 applied by the non-superuser migrator;
+      - the leak scan: no hits.
+      - **After the Docker suites,** migration 20's header comment was corrected (the chain's wider limit). Its text
+        is checksummed once applied, so it had to be right before the push. Comments only, so the Docker suites were
+        not run again; `make check` and `make test-integration` were, on the final text.
+      - **Not run, not affected:** the forward suite (no PostgreSQL in its path), the fuzz smoke (no parser change)
+        and the UI tests (no UI change; the UI seed, which applies migration 20 too, uses the owner's container
+        name locally, and CI's UI job runs it).
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
   pushed. Each job builds its own binaries. Path filters stay a proposal.
 - **Open for the owner:**
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
+  - Whether the audit chain should have a key (found in 2.5a1): today whoever can write `isp_audit.events`
+    directly (its owner, with the triggers off, or a database superuser) can change a row and recompute every later
+    hash, and the chain still verifies; only the chain head kept in the journal and the backup report shows it. An
+    HMAC whose key `isp-api` keeps outside the database would make such a chain fail, at the cost of keeping and
+    backing up that key. Not needed for 2.5 to go on.
   - Whether `platform_admin` may search and export (found in 2.4c1): the role table gives subscriber search,
     export, full usernames, NAT mappings and raw lines to the investigator only. To decide before 2.6.
   - `Referrer-Policy` (ADR 0029 against ADR 0031 decision 9, found in 2.4b4a): `same-origin` proposed in place of

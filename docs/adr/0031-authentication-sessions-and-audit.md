@@ -289,6 +289,46 @@
     - **Tested also:** each caller's tenants as the handler gets them, with a platform-wide permission only for an
       assignment for every tenant; the session, its state and the CSRF checks before the assignments; a role given
       and taken within one session; 503 without the assignments' table; every journal line and series.
+  - **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026)** is built in four parts, each pushed without a stop
+    between them: 2.5a1 the table and its Go package; 2.5a2 `isp-api audit verify`; 2.5b a row for every action
+    that exists; 2.5c the auditor's view. Search, export, live-log and admin rows come with 2.6, 2.7 and 2.9.
+  - **2.5a1 (18 Dec 2026), decision 12's table** (migration 20, `services/api-go/internal/audit`):
+    - **`isp_audit.events`:** decision 12's columns, with `request_id` and `export_id` as text under the request
+      ids' rule (1 to 64 characters of A-Z a-z 0-9 . _ : -), because nginx's and `isp-api`'s ids are not UUIDs.
+      `user_id` refers to an account; the address must be a host's (/32 or /128); `outcome` is a short lower-case
+      word; the name, reason, reference and criteria have ceilings (128, 1,000 and 200 characters, 16 KiB).
+      Indexes for the auditor's filters: time, account, action and tenant.
+    - **The chain:** `hash = SHA-256(prev_hash || encoding)`, with 32 zero bytes before the first row. The encoding
+      is the tag `isp-audit-v1` and then every other column in table order, each as its text after the text's
+      length in bytes (4 bytes, big-endian; -1 for NULL): the time as microseconds since 1970, the rest as their
+      cast to text (the address with its /32 or /128, the criteria as jsonb's own normalised text).
+    - **`isp_audit.append`** (`SECURITY DEFINER`, its search path fixed) takes the chain's advisory lock
+      (7464321006), reads the newest hash, takes the next `seq`, sets the time (`clock_timestamp()`, the
+      append's own) and inserts. `prev_hash` is unique: an append from a repeatable-read snapshot older than the
+      newest row names an older predecessor, and fails (SQLSTATE 23505) instead of forking the chain. A
+      rolled-back append leaves a gap in `seq`, never in the chain.
+    - **Append-only:** triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` to everyone, the owner included (SQLSTATE
+      `ISA02`), while they are on: the owner (the migration role) may turn them off, as may a superuser. `api_identity`
+      may only execute `append`; the new group role `audit_reader` may only read the table
+      (the auditor's pages, `isp-api audit verify`, the hourly chain head). `isp_catalog.search_audit` keeps its
+      rows (none) and loses every grant.
+    - **`internal/audit`:** `Append` writes in the caller's transaction, so an action and its row commit
+      together; it checks the action and the outcome first, and clips a failed login's name to valid UTF-8
+      without NUL, at most 128 characters. `Verify` reads every row in one statement and checks each row's link,
+      then its hash, itself, without the database's functions. Each row is checked against the hash stored in the
+      row before it, so one changed row is one break. It reports the rows, the head (newest `seq` and hash), the
+      number of breaks and the first.
+    - **The limit, wider than decision 12 says:** the newest rows removed leave a shorter chain that verifies, and
+      so does a row changed with every later hash recomputed: the chain has no key, and whoever can write the table
+      directly (its owner, with the triggers off, or a superuser) can recompute it. The chain head kept elsewhere
+      (the journal from 2.5b, the backup report) shows both: the recorded head is then missing or has another hash.
+      A test shows the cut. A keyed chain (an HMAC whose key is kept outside the database) would make a recomputed
+      chain fail as well; that is the owner's choice (handoff).
+    - **Tests:** one row with every column; the table's actions the package's; malformed values refused; 8
+      concurrent writers making one chain; a stale snapshot refused; a rolled-back append leaving no row; the
+      append's own time; only `append` writing, and the owner stopped by the triggers; 13 changes each found at its
+      row; Go's encoding the database's, byte for byte, and one row's written out by hand; the roles' exact
+      privileges, and migration 20 applied by the non-superuser owner. 32 deliberate breaks, all caught.
 
 ## Context
 

@@ -236,7 +236,7 @@ fn migrations_are_idempotent_and_detect_tampering() {
     let db = TestDb::new("migrate");
     let mut admin = db.admin();
     let again = migrate(&mut admin).expect("second run");
-    assert_eq!((again.applied, again.version), (0, 19));
+    assert_eq!((again.applied, again.version), (0, 20));
 
     admin
         .batch_execute("UPDATE isp_catalog.schema_migrations SET sha256 = repeat('0', 64)")
@@ -275,8 +275,9 @@ fn migrations_run_as_a_non_superuser_database_owner() {
         .config_for(&name, "it_migrator")
         .connect()
         .and_then(|mut owner| migrate(&mut owner));
-    // Migration 18's function runs with its owner's rights: here a non-superuser, as the deploy's migrator is.
-    // Called by a login holding api_identity, it makes the first admin and refuses a second.
+    // Migrations 18 and 20's functions run with their owner's rights: here a non-superuser, as the deploy's
+    // migrator is. Called by a login holding api_identity, the first makes the first admin and refuses a second, and
+    // the audit's appends two linked rows.
     let calls = result.as_ref().ok().map(|_| {
         admin
             .batch_execute(&format!(
@@ -302,19 +303,52 @@ fn migrations_run_as_a_non_superuser_database_owner() {
             .map(|row| row.get::<_, String>(0));
         let second =
             api.batch_execute("SELECT isp_auth.bootstrap_admin('second.admin', sha256('other'))");
-        (first, second)
+        let appended = api.batch_execute(
+            "SELECT isp_audit.append('bootstrap', 'created', NULL, 'fictional.admin', NULL, NULL, NULL, NULL,
+                 NULL, NULL, NULL, NULL);
+             SELECT isp_audit.append('login', 'ok', NULL, 'fictional.admin', NULL, 'api-1', NULL, NULL, NULL,
+                 NULL, NULL, '192.0.2.10');",
+        );
+        let mut owner = db
+            .config_for(&name, "it_migrator")
+            .connect()
+            .expect("owner login");
+        let chain = owner
+            .query_one(
+                "SELECT count(*), bool_and(linked AND hashed) FROM (
+                     SELECT prev_hash = coalesce(lag(hash) OVER (ORDER BY seq), decode(repeat('00', 32), 'hex'))
+                                AS linked,
+                            hash = sha256(prev_hash || isp_audit.encode(e)) AS hashed
+                     FROM isp_audit.events AS e) AS rows",
+                &[],
+            )
+            .map(|row| (row.get::<_, i64>(0), row.get::<_, bool>(1)));
+        let changed = owner.batch_execute("UPDATE isp_audit.events SET outcome = 'changed'");
+        (first, second, appended, chain, changed)
     });
     admin
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .expect("drop");
     let report = result.expect("migrate as owner");
-    assert_eq!((report.applied, report.version), (19, 19));
-    let (first, second) = calls.expect("migrated");
+    assert_eq!((report.applied, report.version), (20, 20));
+    let (first, second, appended, chain, changed) = calls.expect("migrated");
     assert_eq!(first.expect("the first admin").len(), 36, "a user id");
     let error = second.expect_err("a second admin");
     assert_eq!(
         error.code().expect("database error").code(),
         "ISA01",
+        "{error}"
+    );
+    appended.expect("the audit's appends");
+    assert_eq!(
+        chain.expect("the chain"),
+        (2, true),
+        "two rows, each linked and hashed"
+    );
+    let error = changed.expect_err("the owner changing a row");
+    assert_eq!(
+        error.code().expect("database error").code(),
+        "ISA02",
         "{error}"
     );
 }
@@ -772,6 +806,10 @@ fn roles_have_least_privilege() {
         "SELECT * FROM isp_catalog.search_audit",
         "SELECT * FROM isp_catalog.users",
         "DELETE FROM isp_catalog.search_audit",
+        // Migration 20 took its INSERT away: the audit is isp-api's (isp_audit.events).
+        "INSERT INTO isp_catalog.search_audit (actor_user_id, tenant_id, request_id, criteria, outcome)
+             VALUES (gen_random_uuid(), 'other', gen_random_uuid(), '{}', 'success')",
+        "SELECT * FROM isp_audit.events",
     ] {
         denied(&mut reader, sql);
     }
@@ -794,12 +832,15 @@ fn roles_have_least_privilege() {
     for sql in [
         "SELECT * FROM isp_catalog.segments",
         "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('other')",
+        // Migration 20: the old audit table is nobody's now, and the new one is audit_reader's.
+        "SELECT * FROM isp_catalog.search_audit",
+        "SELECT * FROM isp_audit.events",
     ] {
         denied(&mut auditor, sql);
     }
 }
 
-/// Every privilege `role` holds in this database: on the database, the four schemas, each table, view and
+/// Every privilege `role` holds in this database: on the database, the five schemas, each table, view and
 /// sequence in them (whole-table, then any column privilege beyond it), and each function, plus its role
 /// attributes and the groups it is a member of. Through PUBLIC and membership too, as PostgreSQL checks them.
 fn privileges(db: &TestDb, role: &str) -> BTreeSet<String> {
@@ -808,31 +849,35 @@ fn privileges(db: &TestDb, role: &str) -> BTreeSet<String> {
             WHERE has_database_privilege($1, current_database(), p)
         UNION ALL
         SELECT 'schema ' || n || ':' || p
-            FROM unnest(ARRAY['isp_auth', 'isp_catalog', 'isp_monitor', 'public']) AS n, unnest(ARRAY['USAGE', 'CREATE']) AS p
+            FROM unnest(ARRAY['isp_audit', 'isp_auth', 'isp_catalog', 'isp_monitor', 'public']) AS n,
+                 unnest(ARRAY['USAGE', 'CREATE']) AS p
             WHERE has_schema_privilege($1, n, p)
         UNION ALL
         SELECT ns.nspname || '.' || c.relname || ':' || p
             FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace,
                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
-            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+            WHERE ns.nspname IN ('isp_audit', 'isp_auth', 'isp_catalog', 'isp_monitor', 'public')
+              AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
               AND has_table_privilege($1, c.oid, p)
         UNION ALL
         SELECT ns.nspname || '.' || c.relname || '.' || a.attname || ':' || p
             FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped,
                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
-            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public') AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+            WHERE ns.nspname IN ('isp_audit', 'isp_auth', 'isp_catalog', 'isp_monitor', 'public')
+              AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
               AND has_column_privilege($1, c.oid, a.attnum, p) AND NOT has_table_privilege($1, c.oid, p)
         UNION ALL
         SELECT ns.nspname || '.' || c.relname || ':' || p
             FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace,
                  unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p
-            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public') AND c.relkind = 'S'
+            WHERE ns.nspname IN ('isp_audit', 'isp_auth', 'isp_catalog', 'isp_monitor', 'public')
+              AND c.relkind = 'S'
               AND has_sequence_privilege($1, c.oid, p)
         UNION ALL
         SELECT ns.nspname || '.' || f.proname || '():EXECUTE'
             FROM pg_proc f JOIN pg_namespace ns ON ns.oid = f.pronamespace
-            WHERE ns.nspname IN ('isp_auth', 'isp_catalog', 'isp_monitor', 'public')
+            WHERE ns.nspname IN ('isp_audit', 'isp_auth', 'isp_catalog', 'isp_monitor', 'public')
               AND has_function_privilege($1, f.oid, 'EXECUTE')
         UNION ALL
         SELECT 'attribute:' || a FROM pg_roles r,
@@ -859,8 +904,8 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 #[test]
 #[ignore = "needs PostgreSQL: make test-integration"]
 fn the_api_roles_hold_exactly_their_privileges() {
-    // Parts 2.4a2a, 2.4b2 and 2.4b3a (ADR 0031, decision 11): migrations 17 to 19. Any later grant to these roles
-    // must change this test.
+    // Parts 2.4a2a, 2.4b2, 2.4b3a and 2.5a (ADR 0031, decisions 11 and 12): migrations 17 to 20. Any later grant to
+    // these roles must change this test.
     let db = TestDb::new("apigrants");
     assert_eq!(
         privileges(&db, "api_reader"),
@@ -912,6 +957,18 @@ fn the_api_roles_hold_exactly_their_privileges() {
             "isp_auth.sessions.ended_at:UPDATE",
             "isp_auth.sessions.idle_expires_at:UPDATE",
             "isp_auth.sessions.last_seen_at:UPDATE",
+            // Migration 20: the audit's one way in, and nothing else of it.
+            "schema isp_audit:USAGE",
+            "isp_audit.append():EXECUTE",
+        ])
+    );
+    // Migration 20: the audit, read and nothing more.
+    assert_eq!(
+        privileges(&db, "audit_reader"),
+        set(&[
+            "database:CONNECT",
+            "schema isp_audit:USAGE",
+            "isp_audit.events:SELECT",
         ])
     );
 }
@@ -1028,6 +1085,15 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "INSERT INTO isp_catalog.search_audit (actor_user_id, tenant_id, request_id, criteria, outcome)
              SELECT user_id, 'tenant-example', gen_random_uuid(), '{}', 'success' FROM isp_catalog.users",
         "SELECT * FROM isp_catalog.schema_migrations",
+        // The audit (migration 20): only isp_audit.append, which neither reads nor changes a row.
+        "SELECT * FROM isp_audit.events",
+        "INSERT INTO isp_audit.events (occurred_at, action, outcome, prev_hash, hash)
+             VALUES (now(), 'login', 'ok', sha256('a'), sha256('b'))",
+        "UPDATE isp_audit.events SET outcome = 'changed'",
+        "DELETE FROM isp_audit.events",
+        "TRUNCATE isp_audit.events",
+        "ALTER FUNCTION isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb, bigint, inet)
+             SECURITY INVOKER",
         // The inventory and the monitor's history, which it only reads.
         "INSERT INTO isp_catalog.tenants (tenant_id) VALUES ('other')",
         "UPDATE isp_catalog.tenants SET status = 'disabled'",
@@ -1039,6 +1105,7 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "DELETE FROM isp_monitor.open_alerts",
         "DELETE FROM isp_monitor.samples",
         // No new objects anywhere.
+        "CREATE TABLE isp_audit.x (id int)",
         "CREATE TABLE isp_auth.x (id int)",
         "CREATE TABLE isp_catalog.x (id int)",
         "CREATE TABLE isp_monitor.x (id int)",
@@ -1058,6 +1125,8 @@ fn the_api_login_reads_the_pages_data_and_changes_only_accounts() {
         "SELECT * FROM isp_auth.one_time_tokens",
         "SELECT * FROM isp_auth.sessions",
         "SELECT isp_auth.bootstrap_admin('ex-reader', sha256('x'))",
+        "SELECT isp_audit.append('login', 'ok', NULL, 'ex-reader', NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+             NULL)",
     ] {
         denied(&mut reader, sql);
     }
@@ -1560,7 +1629,7 @@ fn the_cli_runs_the_whole_flow() {
     };
     let migrated = run(&["migrate"]);
     assert!(migrated.status.success(), "{migrated:?}");
-    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=19 applied=0"));
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("schema_version=20 applied=0"));
     assert!(run(&["add-tenant", "--tenant", TENANT]).status.success());
 
     let report = run(&["reconcile"]);

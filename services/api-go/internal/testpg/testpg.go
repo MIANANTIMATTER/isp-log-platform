@@ -205,9 +205,9 @@ func (db *DB) Holds(text string) bool {
 	return err != nil
 }
 
-// Login makes user a login with a new random password and exactly the given group roles of migration 17 (roles are
-// shared by the whole server, so a role left from an earlier test is taken away first). It returns a 0600 password
-// file in the test's directory.
+// Login makes user a login with a new random password and exactly the given group roles of migrations 17 and 20
+// (roles are shared by the whole server, so a role left from an earlier test is taken away first). It returns a
+// 0600 password file in the test's directory.
 func (db *DB) Login(user string, groups ...string) string {
 	t := db.t
 	t.Helper()
@@ -222,7 +222,7 @@ func (db *DB) Login(user string, groups ...string) string {
 		END $$`, user, user),
 		fmt.Sprintf("ALTER ROLE %s PASSWORD '%s'", user, password),
 	}
-	for _, group := range []string{"api_reader", "api_identity"} {
+	for _, group := range []string{"api_reader", "api_identity", "audit_reader"} {
 		sqls = append(sqls, fmt.Sprintf(`DO $$ BEGIN
 			IF EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
 			           JOIN pg_roles r ON r.oid = m.member WHERE g.rolname = '%s' AND r.rolname = '%s')
