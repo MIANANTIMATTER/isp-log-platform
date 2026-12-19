@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -57,6 +58,8 @@ type Caller struct {
 	Session sessions.Session
 	Rights  roles.Rights
 	Scope   roles.Scope
+	// Client is the browser's address, for the request's audit row.
+	Client netip.Addr
 }
 
 // Public is a route that needs no session.
@@ -101,7 +104,7 @@ func (h *Handler) Allow(p roles.Permission, method, path string,
 				server.WriteError(w, r, "forbidden", notAllowed)
 				return
 			}
-			next(w, r, Caller{Session: s, Rights: rights, Scope: scope})
+			next(w, r, Caller{Session: s, Rights: rights, Scope: scope, Client: clientAddress(r)})
 		})}
 }
 

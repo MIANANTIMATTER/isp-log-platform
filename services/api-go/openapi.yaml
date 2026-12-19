@@ -1,9 +1,10 @@
 # isp-api's HTTP description (part 2.4a1; login, logout and the session from part 2.4b3b1, the password change from
-# 2.4b3b2, CSRF from 2.4b4a, the throttle from 2.4b4b, permissions from 2.4c2, the audit's rows from 2.5c1).
+# 2.4b3b2, CSRF from 2.4b4a, the throttle from 2.4b4b, permissions from 2.4c2, the audit's rows from 2.5c1 and its
+# check from 2.5c2).
 # TestOpenAPIMatchesTheServer fails when a route or monitoring path is added to the server without being described
 # here, or described here without being served, when an operation's x-isp-permission is not its route's, and when an
 # error code is missing from components.schemas.Error. internal/auditlog's TestTheDescriptionMatches does the same for
-# the fields, actions and columns of the audit's rows.
+# the fields, actions and columns of the audit's rows, and for a check's answer.
 openapi: 3.1.0
 info:
   title: isp-api
@@ -114,6 +115,48 @@ paths:
           headers:
             X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
             Retry-After: {description: "Whole seconds, with `busy` only.", schema: {type: integer, const: 1}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}
+  /api/v1/audit/verify:
+    post:
+      operationId: auditVerify
+      x-isp-permission: audit.view
+      summary: Check the audit's whole hash chain, as `isp-api audit verify` does on the server.
+      description: >-
+        Part 2.5c2. Each row's link and hash are recomputed, and the chain must still hold every head this isp-api has
+        written to the system log since it started (the command can look for all that are kept there). The check is
+        itself an audit row, `audit_verified` with the account, and a line in the system log with the chain's head. A
+        broken chain is a 200 with `intact` false. A check that was made is answered even when it could not be
+        recorded: `recorded_seq` is then null, or `in_system_log` false. One check runs at a time; another is 503
+        `busy` at once. A check takes about 5 s for a million rows. One that cannot be done within 45 s is 503
+        `unavailable`, and its message names the command, which may take an hour; so is one that isp-api's stop ends,
+        and one without the system log, which is not begun.
+      parameters:
+        - {$ref: "#/components/parameters/SecFetchSite"}
+        - {$ref: "#/components/parameters/Origin"}
+        - {$ref: "#/components/parameters/X-CSRF-Token"}
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                csrf_token: {type: string, description: "As for a password change. With the header, the form is empty."}
+      responses:
+        "200":
+          description: The check was made.
+          headers: {X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}}
+          content: {application/json: {schema: {$ref: "#/components/schemas/AuditCheck"}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+        "503":
+          description: Another check is running (`busy`), or this one could not be made (`unavailable`).
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/X-Request-Id"}
+            Retry-After: {description: "Whole seconds, with `busy` only.", schema: {type: integer, const: 5}}
           content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}
   /api/v1/auth/login:
     post:
@@ -398,6 +441,71 @@ components:
       enum: [login, login_failed, logout, session_expired, password_changed, search, search_refused, export,
         export_downloaded, export_expired, user_changed, role_changed, device_changed, alert_acknowledged,
         alert_silenced, live_started, live_stopped, csrf_failed, bootstrap, audit_verified]
+    AuditCheck:
+      type: object
+      additionalProperties: false
+      description: What a check of the audit's chain found, and how it was recorded (docs/runbooks/audit.md, section 9).
+      required: [intact, rows, head, breaks, first_break, kept_heads, recorded_seq, in_system_log]
+      properties:
+        intact: {type: boolean, description: "No row breaks the chain, and it holds every kept head."}
+        rows: {type: integer, minimum: 0, description: "The rows checked, which were all there were."}
+        head:
+          oneOf: [{$ref: "#/components/schemas/AuditHead"}, {type: "null"}]
+          description: The newest row checked; null when the audit is empty.
+        breaks: {type: integer, minimum: 0, description: "How many rows break the chain."}
+        first_break:
+          oneOf: [{$ref: "#/components/schemas/AuditBreak"}, {type: "null"}]
+          description: The first of them; null for none.
+        kept_heads:
+          oneOf: [{$ref: "#/components/schemas/AuditKeptHeads"}, {type: "null"}]
+          description: >-
+            What the chain holds of the heads this isp-api has written to the system log since it started, one an
+            hour; null when it has written none.
+        recorded_seq:
+          type: [integer, "null"]
+          description: The check's own row in the audit; null when it could not be written.
+        in_system_log: {type: boolean, description: "Whether the system log took the check's line."}
+    AuditHead:
+      type: object
+      additionalProperties: false
+      required: [seq, hash]
+      properties:
+        seq: {type: integer, minimum: 1}
+        hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+    AuditBreak:
+      type: object
+      additionalProperties: false
+      required: [seq, reason]
+      properties:
+        seq: {type: integer, minimum: 1}
+        reason:
+          enum: [link, hash]
+          description: >-
+            `link`: a row before it was removed or added, or its link was changed; `hash`: the row or its hash was
+            changed.
+    AuditKeptHeads:
+      type: object
+      additionalProperties: false
+      required: [given, newest, not_held, first_not_held]
+      properties:
+        given: {type: integer, minimum: 1, description: "How many different heads were looked for."}
+        newest: {type: integer, minimum: 1, description: "The newest `seq` among them."}
+        not_held: {type: integer, minimum: 0, description: "How many of them the chain does not hold."}
+        first_not_held:
+          oneOf: [{$ref: "#/components/schemas/AuditHeadNotHeld"}, {type: "null"}]
+          description: The first of those by `seq`; null for none.
+    AuditHeadNotHeld:
+      type: object
+      additionalProperties: false
+      required: [seq, hash, state]
+      properties:
+        seq: {type: integer, minimum: 1}
+        hash: {type: string, pattern: "^[0-9a-f]{64}$", description: "As it was written."}
+        state:
+          enum: [missing, changed]
+          description: >-
+            `missing`: no row has this `seq`, so the newest rows were cut off, or the row was removed; `changed`: the
+            row has another hash, so the chain was rewritten up to it.
     Error:
       type: object
       additionalProperties: false
@@ -413,13 +521,13 @@ components:
               type: string
               description: |
                 invalid_request 400, not_found 404, method_not_allowed 405 (with Allow), request_too_large 413
-                (over api.max_request_bytes), busy 503 (api.max_connections open, or too many searches of the audit
-                at once; Retry-After), internal 500;
+                (over api.max_request_bytes), busy 503 (api.max_connections open, or too many searches or checks of
+                the audit at once; Retry-After), internal 500;
                 login_failed 401 (every failed login), unauthenticated 401 (no session), session_expired 401
                 (the session ended or expired), password_change_required 403, sessions_full 503
-                (api.sessions_max), unavailable 503 (the database cannot be used, or a search of the audit took too
-                long); wrong_password 403 (the current password at a change), password_rejected 400 (a new password
-                the rules refuse);
+                (api.sessions_max), unavailable 503 (the database cannot be used, or a search or a check of the audit
+                could not be done); wrong_password 403 (the current password at a change), password_rejected 400 (a
+                new password the rules refuse);
                 csrf_failed 403 (a request that may change state did not come from the platform's own pages, or
                 did not send its session's CSRF token); too_many_attempts 429 (too many failed passwords for the
                 username or from the address; Retry-After); forbidden 403 (the account's roles do not grant the

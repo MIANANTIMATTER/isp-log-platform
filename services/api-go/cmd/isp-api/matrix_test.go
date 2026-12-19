@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/auditlog"
 	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/catalog"
@@ -48,6 +49,7 @@ var matrix = []row{
 	{"GET /api/v1/auth/session", "session", "- Y Y Y Y Y Y Y"},
 	{"POST /api/v1/auth/password", "session", "- Y Y Y Y Y Y Y"},
 	{"POST /api/v1/audit/events", "audit.view", "- - - - - - - Y"},
+	{"POST /api/v1/audit/verify", "audit.view", "- - - - - - - Y"},
 }
 
 // gaps are what keeps rows from being exactly the routes: a route without a row, a row without a route or with a
@@ -142,11 +144,13 @@ func newMatrixEnv(t *testing.T, extra func(*auth.Handler) []server.Route) *matri
 	if err != nil {
 		t.Fatal(err)
 	}
+	auditor := auditlog.New(c.Pool(), logger, func() (auditlog.SystemLog, error) { return &fakeJournal{}, nil },
+		func() []audit.Head { return nil })
 	loop := netip.MustParseAddrPort("127.0.0.1:0")
 	srv, err := server.New(config.Settings{Listen: loop, MetricsListen: loop, MaxConnections: 32,
 		MaxRequestBytes: 65536, MaxHeaderBytes: 8192, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second, LogLevel: "info"},
-		logger, build(), append(apiRoutes(h, auditlog.New(c.Pool(), logger)), extra(h)...))
+		logger, build(), append(apiRoutes(h, auditor), extra(h)...))
 	if err != nil {
 		t.Fatal(err)
 	}

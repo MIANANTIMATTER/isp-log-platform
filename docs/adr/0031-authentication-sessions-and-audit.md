@@ -533,6 +533,28 @@
       rule and its refusal, which repeats nothing sent; the two turns, given back after a failure and a panic too;
       `openapi.yaml`'s fields, actions and columns held to the code's. 108 deliberate breaks, all caught; three first
       survived and got tests, the worst a form whose unreadable field was dropped instead of refused.
+  - **2.5c2 (19 Dec 2026), the chain checked on request: `POST /api/v1/audit/verify`**
+    (`services/api-go/internal/auditlog`, `audit.VerifyWithin`; `docs/runbooks/audit.md`, section 9):
+    - **Who:** `audit.view`, so the `auditor` alone, who need not have access to the server.
+    - **One check, two ways to ask for it:** the read (read-only, its one statement given a limit of its own) and the
+      system log's line are the same code as `isp-api audit verify`'s. Each check is an `audit_verified` row, here with
+      the account, the request and the address, and a line with the chain's head and the account's id. Without the
+      system log nothing is checked.
+    - **The heads it looks for** are the hourly ones this `isp-api` has written to the system log since it started,
+      which it keeps in memory: a cut or a rewrite since then shows to an auditor who cannot read that log. The command
+      still looks for every head kept there (2.5b4b).
+    - **Bounds:** one check at a time, another is 503 `busy` at once, since each reads the whole table and holds a
+      connection. The read gets 45 s and the recording 10 s, below the 60 s an answer may take; past that the answer
+      names the command, whose read may take an hour. A client that goes away, or a stop of `isp-api`, ends the check,
+      and PostgreSQL's statement with it.
+    - **A check that was made is always answered,** and recorded even when its client has gone: a break must not stay
+      unknown because the database or the system log refuses its record. The answer says which of the two is missing.
+    - **Tests:** against PostgreSQL, an empty chain, one with rows and heads held, one whose newest row was cut off,
+      and one with a changed row too: the answer byte for byte, its row, its line and the journal's; the row, the line
+      or both not written; `audit_reader` taken away; a client that leaves, whose statement PostgreSQL ends (a search's
+      too); the built binary checking the chain with the head it wrote at its start, and a SIGTERM during a check.
+      Without it: the limits, one check at a time, a stop, the recording without its client, what is refused, and
+      `openapi.yaml` held to the code. 97 deliberate breaks, all caught.
 
 ## Context
 

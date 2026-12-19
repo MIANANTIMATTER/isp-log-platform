@@ -15,6 +15,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"isp-log-platform/services/api-go/internal/audit"
+	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/server"
 )
 
@@ -94,8 +95,8 @@ func TestParseReadsEachField(t *testing.T) {
 	}
 }
 
-// TestTheDescriptionMatches: openapi.yaml has the form's fields, the audit's actions and an answer's columns, each
-// required, and no others.
+// TestTheDescriptionMatches: openapi.yaml has the forms' fields, the audit's actions, the words a check finds, and each
+// answer's columns, all required, and no others.
 func TestTheDescriptionMatches(t *testing.T) {
 	data, err := os.ReadFile("../../openapi.yaml")
 	if err != nil {
@@ -119,9 +120,11 @@ func TestTheDescriptionMatches(t *testing.T) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	form := doc.Paths[EventsPath].Post.RequestBody.Content[server.FormType].Schema.Properties
-	if got, want := slices.Sorted(maps.Keys(form)), slices.Sorted(slices.Values(fields)); !slices.Equal(got, want) {
-		t.Errorf("the form's fields: %v, want %v", got, want)
+	for path, want := range map[string][]string{EventsPath: fields, VerifyPath: {auth.CSRFField}} {
+		form := doc.Paths[path].Post.RequestBody.Content[server.FormType].Schema.Properties
+		if got := slices.Sorted(maps.Keys(form)); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+			t.Errorf("%s: the form's fields: %v, want %v", path, got, want)
+		}
 	}
 	var actions []string
 	for _, a := range audit.Actions() {
@@ -130,7 +133,20 @@ func TestTheDescriptionMatches(t *testing.T) {
 	if got := doc.Components.Schemas["AuditAction"].Enum; !slices.Equal(got, actions) {
 		t.Errorf("the actions: %v, want %v", got, actions)
 	}
-	for name, v := range map[string]any{"AuditEvents": page{}, "AuditEvent": event{}} {
+	for _, c := range []struct {
+		schema, column string
+		want           []any
+	}{
+		{"AuditBreak", "reason", []any{audit.BrokenLink, audit.BrokenHash}},
+		{"AuditHeadNotHeld", "state", []any{audit.HeadMissing, audit.HeadChanged}},
+	} {
+		column, _ := doc.Components.Schemas[c.schema].Properties[c.column].(map[string]any)
+		if got, _ := column["enum"].([]any); !slices.Equal(got, c.want) {
+			t.Errorf("%s's %s: %v, want %v", c.schema, c.column, got, c.want)
+		}
+	}
+	for name, v := range map[string]any{"AuditEvents": page{}, "AuditEvent": event{}, "AuditCheck": result{},
+		"AuditHead": rowAt{}, "AuditBreak": brokenAt{}, "AuditKeptHeads": keptHeads{}, "AuditHeadNotHeld": notHeld{}} {
 		answer, err := json.Marshal(v)
 		var columns map[string]any
 		if err != nil || json.Unmarshal(answer, &columns) != nil {

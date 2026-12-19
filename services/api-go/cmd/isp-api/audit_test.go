@@ -9,8 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-
-	"github.com/jackc/pgx/v5"
+	"time"
 
 	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/testpg"
@@ -217,20 +216,12 @@ func TestIntegrationAuditVerifyRecordsEachCheck(t *testing.T) {
 	config := adminConfig(t, db, "it_go_cmd_audit", "api_identity", "audit_reader")
 	j := &fakeJournal{}
 	useJournal(t, j, false)
-	var inside []string
+	var limits []time.Duration
 	real := verifyChain
-	verifyChain = func(ctx context.Context, r audit.Reader, given []audit.Head) (audit.Report, error) {
-		rows, err := r.Query(ctx, `SELECT current_setting('statement_timeout') || ' '
-			|| current_setting('transaction_read_only')`)
-		if err != nil {
-			return audit.Report{}, err
-		}
-		setting, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[string])
-		if err != nil {
-			return audit.Report{}, err
-		}
-		inside = append(inside, setting)
-		return real(ctx, r, given)
+	verifyChain = func(ctx context.Context, db audit.Beginner, limit time.Duration, given []audit.Head) (audit.Report,
+		error) {
+		limits = append(limits, limit)
+		return real(ctx, db, limit, given)
 	}
 	t.Cleanup(func() { verifyChain = real })
 	const nobody = " | no user | no name | no tenant | no request | no address | "
@@ -260,8 +251,8 @@ func TestIntegrationAuditVerifyRecordsEachCheck(t *testing.T) {
 	}
 	checkLines(t, j, "notice: audit verify: intact: 0 rows; head none; recorded as seq 1",
 		"notice: audit verify: intact: 4 rows; head seq 4 hash "+head+"; recorded as seq 5")
-	if strings.Join(inside, ", ") != "1h on, 1h on" {
-		t.Errorf("the read's statement_timeout and read-only setting: %v", inside)
+	if !slices.Equal(limits, []time.Duration{time.Hour, time.Hour}) {
+		t.Errorf("the reads may run for %v", limits)
 	}
 
 	// One row is the singular.
@@ -442,9 +433,10 @@ func TestIntegrationAuditVerifyFailures(t *testing.T) {
 	j := &fakeJournal{}
 	useJournal(t, j, false)
 	reads, real := 0, verifyChain
-	verifyChain = func(ctx context.Context, r audit.Reader, given []audit.Head) (audit.Report, error) {
+	verifyChain = func(ctx context.Context, db audit.Beginner, limit time.Duration, given []audit.Head) (audit.Report,
+		error) {
 		reads++
-		return real(ctx, r, given)
+		return real(ctx, db, limit, given)
 	}
 	t.Cleanup(func() { verifyChain = real })
 
@@ -492,7 +484,7 @@ func TestIntegrationAuditVerifyFailures(t *testing.T) {
 	}
 
 	// A signal stops the read: interrupted, and nothing recorded.
-	verifyChain = func(ctx context.Context, _ audit.Reader, _ []audit.Head) (audit.Report, error) {
+	verifyChain = func(ctx context.Context, _ audit.Beginner, _ time.Duration, _ []audit.Head) (audit.Report, error) {
 		if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
 			return audit.Report{}, err
 		}

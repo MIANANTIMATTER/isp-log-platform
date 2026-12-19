@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,12 +25,22 @@ const (
 )
 
 // heads writes the audit chain's head to the system log, facility auth, as bootstrap-admin and audit verify do, so
-// that api.log_level cannot turn it off. Reading the head needs audit_reader, which /ready checks.
+// that api.log_level cannot turn it off. Reading the head needs audit_reader, which /ready checks. It also keeps the
+// heads it has written, which an auditor's check (internal/auditlog) looks for in the chain: one an hour.
 type heads struct {
 	db      audit.Reader
 	logger  *slog.Logger
 	written atomic.Uint64
 	failed  atomic.Uint64
+	mu      sync.Mutex
+	kept    []audit.Head
+}
+
+// all are the heads written so far.
+func (h *heads) all() []audit.Head {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.kept)
 }
 
 // run writes the head at once, then every `every` until ctx ends; after a failure it tries again after retry.
@@ -74,6 +86,11 @@ func (h *heads) write(ctx context.Context) bool {
 		h.failed.Add(1)
 		h.logger.Warn("audit head not written: the system log did not take it")
 		return false
+	}
+	if !head.Empty() {
+		h.mu.Lock()
+		h.kept = append(h.kept, head)
+		h.mu.Unlock()
 	}
 	h.written.Add(1)
 	return true

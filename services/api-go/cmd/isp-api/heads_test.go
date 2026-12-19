@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
 	"isp-log-platform/services/api-go/internal/testpg"
@@ -34,9 +36,9 @@ func headSeries(h *heads) string {
 	return b.String()
 }
 
-// TestIntegrationTheAuditHeadGoesToTheSystemLog: an empty chain's head, then one with rows, each a notice; a
+// TestIntegrationTheAuditHeadGoesToTheSystemLog: an empty chain's head, then two with rows, each a notice; a
 // system log that cannot be opened, or takes no line, and a login without audit_reader, each a failure logged with
-// its cause and counted (part 2.5b4a).
+// its cause and counted (part 2.5b4a); and the heads written are kept (part 2.5c2).
 func TestIntegrationTheAuditHeadGoesToTheSystemLog(t *testing.T) {
 	db := testpg.New(t, true)
 	h, logs := headsOn(t, db, "it_go_cmd_heads", "audit_reader")
@@ -51,6 +53,11 @@ func TestIntegrationTheAuditHeadGoesToTheSystemLog(t *testing.T) {
 		t.Fatalf("a chain's head: %s", logs.String())
 	}
 	checkLines(t, j, "notice: audit head: none", "notice: audit head: seq 3 hash "+hashOf(db, seq))
+	if appendRows(db, 1); !h.write(ctx) {
+		t.Fatalf("the next head: %s", logs.String())
+	}
+	checkLines(t, j, "notice: audit head: none", "notice: audit head: seq 3 hash "+hashOf(db, seq),
+		"notice: audit head: seq 4 hash "+hashOf(db, 4))
 
 	useJournal(t, &fakeJournal{fail: true}, false)
 	if h.write(ctx) {
@@ -65,7 +72,7 @@ func TestIntegrationTheAuditHeadGoesToTheSystemLog(t *testing.T) {
 	if other.write(ctx) {
 		t.Error("without audit_reader: written")
 	}
-	if len(j.lines) != 2 {
+	if len(j.lines) != 3 {
 		t.Errorf("the system log:\n%s", strings.Join(j.lines, "\n"))
 	}
 	want := `"msg":"audit head not written: the system log did not take it"`
@@ -76,9 +83,24 @@ func TestIntegrationTheAuditHeadGoesToTheSystemLog(t *testing.T) {
 	if !strings.Contains(otherLogs.String(), want) {
 		t.Errorf("the warning without audit_reader:\n%s", otherLogs.String())
 	}
-	if got := headSeries(h); got != "isp_api_audit_heads_total{result=\"written\"} 2\n"+
+	if got := headSeries(h); got != "isp_api_audit_heads_total{result=\"written\"} 3\n"+
 		"isp_api_audit_heads_total{result=\"failed\"} 2\n" {
 		t.Errorf("the series:\n%s", got)
+	}
+	// The heads written are kept for the auditor's check, an empty chain's and those that failed not among them.
+	kept := func() string {
+		var all []string
+		for _, head := range h.all() {
+			all = append(all, fmt.Sprintf("%d:%x", head.Seq, head.Hash))
+		}
+		return strings.Join(all, " ")
+	}
+	want = "3:" + hashOf(db, 3) + " 4:" + hashOf(db, 4)
+	if got := kept(); got != want || other.all() != nil {
+		t.Errorf("the heads kept: %s, want %s; without audit_reader: %v", got, want, other.all())
+	}
+	if h.all()[0] = (audit.Head{}); kept() != want {
+		t.Error("the heads kept can be changed from outside")
 	}
 	if got := headSeries(other); !strings.Contains(got, "isp_api_audit_heads_total{result=\"failed\"} 1\n") {
 		t.Errorf("the series without audit_reader:\n%s", got)

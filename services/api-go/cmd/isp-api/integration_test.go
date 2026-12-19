@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"isp-log-platform/services/api-go/internal/accounts"
+	"isp-log-platform/services/api-go/internal/auditlog"
 	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
@@ -141,6 +142,88 @@ func TestIntegrationTheBinaryIsReadyWithTheCatalog(t *testing.T) {
 	}
 	if secret := strings.TrimSpace(string(password)); strings.Contains(s.logs.String(), secret) || strings.Contains(text, secret) {
 		t.Error("the password reached the log or /metrics")
+	}
+}
+
+// TestIntegrationTheBinaryChecksTheChain: an auditor has the running isp-api check the chain, which must still hold the
+// head isp-api wrote at its start; and SIGTERM ends a check that is running, here one that waits for a lock, and it is
+// answered before isp-api exits (part 2.5c2).
+func TestIntegrationTheBinaryChecksTheChain(t *testing.T) {
+	db := testpg.New(t, true)
+	const login = "it_go_cmd_check"
+	file := db.Login(login, "api_reader", "api_identity", "audit_reader")
+	const id = "00000000-0000-4000-8000-000000000001"
+	db.Exec("INSERT INTO isp_catalog.users (user_id, username) VALUES ('"+id+"', 'fictional.auditor')",
+		"INSERT INTO isp_catalog.user_roles (user_id, role_name) VALUES ('"+id+"', 'auditor')")
+	appendRows(db, 1)
+	dir := t.TempDir()
+	apiPort, monPort := freePort(t), freePort(t)
+	s := start(t, buildBinary(t, dir), exampleConfig(t, dir, apiPort, monPort, map[string]string{
+		examplePasswordFile:           "password_file: " + file,
+		"  user: isp_api ":            "  user: " + login + " ",
+		exampleCatalogPort:            fmt.Sprintf("  port: %d\n", db.Port),
+		"  database: isp_log_catalog": "  database: " + db.Name,
+	}))
+	waitUntil := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("no %s: %s", what, s.logs.String())
+			}
+		}
+	}
+	s.waitFor(t, fmt.Sprintf("http://127.0.0.1:%d/ready", monPort), 200, "ready\n")
+	waitUntil("head in the system log", func() bool {
+		_, text := get(t, fmt.Sprintf("http://127.0.0.1:%d/metrics", monPort))
+		return strings.Contains(text, "\nisp_api_audit_heads_total{result=\"written\"} 1\n")
+	})
+
+	c, err := catalog.Open(config.Catalog{Host: "127.0.0.1", Port: db.Port, Database: db.Name, User: login,
+		PasswordFile: file, MaxConnections: 2}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	store, err := sessions.New(c.Pool(), sessions.Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &matrixEnv{store: store, host: fmt.Sprintf("127.0.0.1:%d", apiPort), users: map[string]string{"auditor": id}}
+	cookie, csrf := m.as(t, "auditor")
+	check := func() string {
+		req, _ := http.NewRequest("POST", "http://"+m.host+auditlog.VerifyPath, strings.NewReader(""))
+		for name, value := range map[string]string{"Content-Type": "application/x-www-form-urlencoded",
+			"Sec-Fetch-Site": "same-origin", "Origin": "https://" + m.host, "X-Request-Id": "nginx-1",
+			"Cookie": auth.CookieName + "=" + cookie, auth.CSRFHeader: csrf} {
+			req.Header.Set(name, value)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err.Error()
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Sprintf("%d %s", resp.StatusCode, body)
+	}
+	if got, want := check(), `200 {"intact":true,"rows":1,"head":{"seq":1,"hash":"`+hashOf(db, 1)+`"},"breaks":0,`+
+		`"first_break":null,"kept_heads":{"given":1,"newest":1,"not_held":0,"first_not_held":null},"recorded_seq":2,`+
+		`"in_system_log":true}`+"\n"; got != want {
+		t.Errorf("the check: %s\nwant %s", got, want)
+	}
+
+	release := db.Hold("LOCK TABLE isp_audit.events IN ACCESS EXCLUSIVE MODE")
+	answer := make(chan string, 1)
+	go func() { answer <- check() }()
+	waitUntil("check that waits", func() bool { return db.Waiting(login, "FROM isp_audit.events ORDER BY seq") == 1 })
+	logged := s.stop(t)
+	if got := <-answer; got != `503 {"request_id":"nginx-1","error":{"code":"unavailable","message":"isp-api is `+
+		`stopping, so the audit was not checked: try again shortly"}}`+"\n" {
+		t.Errorf("a check at a stop: %s", got)
+	}
+	release()
+	if !strings.Contains(logged, "audit checked") || !strings.Contains(logged, "audit check failed") ||
+		!strings.HasSuffix(logged, "isp-api stopped") || eventCount(db) != 2 {
+		t.Errorf("log lines: %s; %d rows", logged, eventCount(db))
 	}
 }
 

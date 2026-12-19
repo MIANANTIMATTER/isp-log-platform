@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5c1 (the auditor reads the audit); next 2.5c2 (the chain checked on request), without a
-# stop, then a stop for the owner's "go" before 2.6
+# Handoff: Phase 2, part 2.5c2 (the chain checked on request), the last of 2.5; next a stop for the owner's "go",
+# then 2.6
 
 ## Exact state (19 Dec 2026)
 
@@ -1264,8 +1264,9 @@
         description in the schema, which nothing evaluates. So the forward suite, the pipeline gate, the crash and
         outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. The UI does not
         call `isp-api` yet.
-  - **2.5c1 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 8. 2.5c was split
-    in two at its start, as the two together are more than 40 minutes.
+  - **2.5c1 (`6ee9611`; CI run 50508106535: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/audit.md`, section 8. 2.5c was split in two at its start, as the two together are more than
+    40 minutes.
     - **What it is:** `POST /api/v1/audit/events`, for the `auditor` alone (`audit.view`): the audit's rows filtered by
       time, actions, outcome, account, exact name, tenant, request, export, case reference and client address or
       network; newest first; pages of at most 200 cut by `seq`, so that none repeats or misses a row. No migration, no
@@ -1311,6 +1312,56 @@
         checks once more after the last edit of a Go file;
       - `make govulncheck`: no vulnerability;
       - the integration tests: 144 of 144 (56 Rust, and `isp-api`'s 88, 8 of them new), as `make
+        test-integration`'s own PostgreSQL steps, run one by one;
+      - the leak scan: no hits.
+      - **Not run here: the 7 `kafka-io` tests of `make test-integration`:** the dev Kafka still cannot start (port
+        59092, below, open for the owner). This part changes no Rust or Kafka code, and CI runs them.
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are the
+        same: the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test, `make test-rpm`
+        and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
+  - **2.5c2 (this part), the last of 2.5:** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`,
+    section 9.
+    - **What it is:** `POST /api/v1/audit/verify`, for the `auditor` alone: the whole chain checked on request, as
+      `isp-api audit verify` does it on the server, and that it still holds the hourly heads this `isp-api` has written
+      to the system log since it started. No migration, no setting, no new module.
+    - **Recorded as the command's checks are:** an `audit_verified` row, here with the account, the request and the
+      address, and a line in the system log with the chain's head and the account's id; without the system log nothing
+      is checked. A check that was made is answered even when neither could be written, and recorded even when its
+      client has gone.
+    - **Bounds:** one check at a time, another is 503 `busy`; 45 s for the read, and past that the answer names the
+      command. A client that goes away, or a stop of `isp-api`, ends the check and its statement in PostgreSQL.
+    - **Moved:** the read's transaction and the system log's line, from the command to `internal/audit` (`VerifyWithin`,
+      `Report.Line`), so that both checks are the same code.
+    - **To know on the server:** after a restore of the database (D-23), restart `isp-api`; until then each check asked
+      of it finds that the heads it wrote before the restore are missing (runbook, section 4).
+    - **Tests:**
+      - **against PostgreSQL:** an empty chain, one with rows and heads held, one whose newest row was cut off (which
+        only a kept head shows), and one with a changed row as well, each with its answer byte for byte, its row, its
+        system log line and the journal's; the row, the line or both not written; `audit_reader` taken away; a client
+        that leaves during a check or a search, whose statement PostgreSQL then ends; the heads kept, and not those that
+        were not written; the built binary checking the chain with the head it wrote at its start, and a SIGTERM that
+        ends a check and answers it; the authorization matrix's new row; the command's tests as before;
+      - **unit:** each failure's answer and journal line, without the database's words; one check at a time, its turn
+        given back after a failure and a panic; the client's leaving, a stop and the limits; the recording without its
+        client; what the form may have; the system log's line for each finding; `openapi.yaml` held to the code.
+    - **Deliberate breaks: 97, all caught.** Six did not compile at first and were rewritten. Listing them showed two
+      gaps, which got tests before the run: a head not held without any break, and a second check answered at once.
+      - the read: not read-only, without its limit or with another, its transaction left open, the heads not looked for;
+      - the check: two at once, a second one waiting, its turn never given back; not ended by its client, its limit or a
+        stop; made without the system log;
+      - the record: without the account, the name, the request or the address; ended with its client; not bounded; a
+        failure to record not told, not logged, or answered in place of the result;
+      - what is said: a break or a missing head called intact, a notice, or no error in the journal; each part of the
+        answer and of the line wrong or left out; the database's words logged or answered;
+      - the heads: none kept, only the newest, an empty chain's, one that was not written, or given away to be changed;
+      - the route: another permission, a GET, not served; the matrix without its row, or letting an admin check; the
+        description without a field, a column or a word;
+      - `main` and the command: a stop that ends no check; no heads for it; the command's read with another limit or
+        without its heads.
+    - **Local tests before the push (19 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - the integration tests: 150 of 150 (56 Rust, and `isp-api`'s 94, 6 of them new), as `make
         test-integration`'s own PostgreSQL steps, run one by one;
       - the leak scan: no hits.
       - **Not run here: the 7 `kafka-io` tests of `make test-integration`:** the dev Kafka still cannot start (port

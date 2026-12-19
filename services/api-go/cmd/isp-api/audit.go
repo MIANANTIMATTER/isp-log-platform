@@ -17,9 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"isp-log-platform/services/api-go/internal/audit"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
@@ -61,11 +58,8 @@ var breakWords = map[string]string{
 	audit.BrokenHash: "its hash does not match its contents, so the row or its hash was changed",
 }
 
-// liftTimeout lets the read's one statement run for verifyTimeout, past the pool's statement_timeout.
-var liftTimeout = fmt.Sprintf("SET LOCAL statement_timeout = %d", verifyTimeout.Milliseconds())
-
-// verifyChain checks the chain; tests wrap it to look inside the read's transaction.
-var verifyChain = audit.Verify
+// verifyChain checks the chain; tests wrap it.
+var verifyChain = audit.VerifyWithin
 
 // headPattern is a head as isp-api writes one: "seq N hash HEX" in an audit head or audit verify line of the system
 // log, or "seq N, hash HEX" as audit verify prints it.
@@ -196,7 +190,7 @@ func auditVerify(args []string, stdout, stderr io.Writer) int {
 		return describeWith(texts, otherwise, err)
 	}
 
-	report, err := readChain(ctx, cat.Pool(), given)
+	report, err := verifyChain(ctx, cat.Pool(), verifyTimeout, given)
 	if err != nil {
 		failure := explain(readFailures, "the read failed", err)
 		fmt.Fprintf(stderr, "isp-api: the chain could not be checked: %s\n", failure)
@@ -219,7 +213,7 @@ func auditVerify(args []string, stdout, stderr io.Writer) int {
 	} else {
 		recorded, last = fmt.Sprintf("recorded as seq %d", seq), fmt.Sprintf("This check is audit row seq %d.", seq)
 	}
-	if !note(record, "audit verify: "+finding(report)+"; "+headOf(report)+"; "+recorded, stderr) && code == 0 {
+	if !note(record, report.Line()+"; "+recorded, stderr) && code == 0 {
 		code = 1
 	}
 
@@ -227,13 +221,14 @@ func auditVerify(args []string, stdout, stderr io.Writer) int {
 	switch {
 	case report.Breaks > 0:
 		fmt.Fprintf(&out, "isp-api: the audit chain is broken at %d of %s.\nThe first is seq %d: %s.\n",
-			report.Breaks, rowCount(report.Rows), report.First.Seq, breakWords[report.First.Reason])
+			report.Breaks, audit.RowCount(report.Rows), report.First.Seq, breakWords[report.First.Reason])
 	case report.Intact():
-		fmt.Fprintf(&out, "isp-api: the audit chain is intact: %s.\n", rowCount(report.Rows))
+		fmt.Fprintf(&out, "isp-api: the audit chain is intact: %s.\n", audit.RowCount(report.Rows))
 	case report.Heads.Given == 1:
-		fmt.Fprintf(&out, "isp-api: the audit chain does not hold the head given: %s.\n", rowCount(report.Rows))
+		fmt.Fprintf(&out, "isp-api: the audit chain does not hold the head given: %s.\n", audit.RowCount(report.Rows))
 	default:
-		fmt.Fprintf(&out, "isp-api: the audit chain does not hold every head given: %s.\n", rowCount(report.Rows))
+		fmt.Fprintf(&out, "isp-api: the audit chain does not hold every head given: %s.\n",
+			audit.RowCount(report.Rows))
 	}
 	if report.Heads != nil {
 		out.WriteString(headsWords(report.Heads, report.HeadSeq))
@@ -276,54 +271,4 @@ func headsWords(h *audit.Heads, newest int64) string {
 	}
 	return fmt.Sprintf("%d of the %d heads given %s not in the chain as given. The first, seq %d, %s.\n", h.NotHeld,
 		h.Given, verb, h.First.Seq, why)
-}
-
-// readChain checks the chain, and the heads given (none for no check), in a read-only transaction whose one
-// statement may run for verifyTimeout.
-func readChain(ctx context.Context, pool *pgxpool.Pool, given []audit.Head) (audit.Report, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return audit.Report{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, liftTimeout); err != nil {
-		return audit.Report{}, err
-	}
-	return verifyChain(ctx, tx, given)
-}
-
-// finding is the system log's words for what a check found.
-func finding(r audit.Report) string {
-	var s string
-	switch {
-	case r.Breaks > 0:
-		s = fmt.Sprintf("broken at %d of %s, the first seq %d (%s)", r.Breaks, rowCount(r.Rows), r.First.Seq,
-			r.First.Reason)
-	case r.Intact():
-		s = "intact: " + rowCount(r.Rows)
-	default:
-		s = "broken: " + rowCount(r.Rows)
-	}
-	if h := r.Heads; h != nil {
-		s += fmt.Sprintf("; heads given %d, not held %d", h.Given, h.NotHeld)
-		if h.First != nil {
-			s += fmt.Sprintf(", the first seq %d (%s)", h.First.Seq, h.First.State)
-		}
-	}
-	return s
-}
-
-// headOf is the system log's words for the chain's head.
-func headOf(r audit.Report) string {
-	if r.Rows == 0 {
-		return "head none"
-	}
-	return fmt.Sprintf("head seq %d hash %s", r.HeadSeq, hex.EncodeToString(r.HeadHash))
-}
-
-func rowCount(n int64) string {
-	if n == 1 {
-		return "1 row"
-	}
-	return fmt.Sprintf("%d rows", n)
 }

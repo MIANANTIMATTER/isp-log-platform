@@ -1,9 +1,11 @@
 # Runbook: the audit chain and its check
 
 **Purpose:** check that nobody has changed the audit (`isp_audit.events`, ADR 0031 decision 12), and what to do when
-someone has. Section 7 lists what is recorded, and section 8 how an auditor reads it.
+someone has. Section 7 lists what is recorded, section 8 how an auditor reads it, and section 9 how an auditor has it
+checked.
 
-**Who:** root on the server that runs `isp-api`, as for `bootstrap-admin`: the check reads `api.password_file`.
+**Who:** root on the server that runs `isp-api`, as for `bootstrap-admin`: the check reads `api.password_file`. An
+auditor, who may have no access to the server, uses section 9.
 **Safety:** the check only reads the chain, then adds one row of its own. Never change the table: a break is
 evidence.
 
@@ -78,6 +80,7 @@ Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'
   error line, `broken: <n> rows; heads given ...`.
 - **An empty chain** has `head none`.
 - **A check not recorded:** `not recorded: <reason>` replaces `recorded as seq <seq>`.
+- **A check an auditor asked for** (section 9) has `; asked by user <user id>` before how it was recorded.
 - **No system log:** if it cannot be opened, nothing is checked.
 - **A line not taken:** if the system log did not take the line, the check was made and recorded, but the run exits
   1. Write the printed head in the change log.
@@ -112,7 +115,8 @@ Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'
     the lowest seq. Each exits 3: treat it as a break (section 5).
   - **First rule out the input.** Heads from another server's log, or mistyped, give the same answer. After a
     restore of the database (D-23), the heads written after the backup are missing by design: give only those up
-    to the restored chain's head, which the backup report is to carry.
+    to the restored chain's head, which the backup report is to carry. Restart `isp-api` as well, or every check
+    asked of it (section 9) says the same.
 - **The hourly heads** (`journalctl -t isp-api --facility=auth --grep 'audit head'`), notices written by `isp-api
   run` whatever `api.log_level` says:
 
@@ -178,7 +182,7 @@ refusal (a failed login, a refused password change) has its row even when the cl
 | `csrf_failed` (2.5b2) | `fetch_site`, `origin`, `token` | gathered (below): the account for `token`; criteria `route`, the method and path refused |
 | `bootstrap` (2.5b3) | `created`, `recovered`, `refused` | a run of `isp-api bootstrap-admin` (`docs/runbooks/accounts.md`): the account for `created` and `recovered`; for `refused`, the username given and criteria `reason` (`admin_exists`, `username_taken`, `no_such_user`, `not_admin`) and `recover` (true for `--recover`). No request id and no address: the command runs on the server |
 | `session_expired` (2.5b3) | `idle`, `absolute` | the account and the address the session started from; criteria `state` (`active` or `password_change`), `started_at`, `last_seen_at` and `expired_at`. Written a day after the expiry (below) |
-| `audit_verified` (2.5a2) | `intact`, `broken` | no account; the head and the first break in criteria, the rows checked as the result count |
+| `audit_verified` (2.5a2, 2.5c2) | `intact`, `broken` | the head, the first break and what was found of the heads given in criteria, the rows checked as the result count; the account of the auditor who asked (section 9), none for the command |
 
 - **Every row** of a request has its request id (`X-Request-Id`, also in the journal's lines) and the client's
   address. No row holds a password or a token.
@@ -237,3 +241,43 @@ refusal (a failed login, a refused password change) has its row even when the cl
   |---|---|---|
   | `audit read` | info | `request_id`, `user_id`, `rows` |
   | `audit log: the audit cannot be read` | error | `request_id`, `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5): `timeout` for a search over 15 s, `missing_privileges` when `isp_api` lost `audit_reader` |
+
+## 9. Checking the chain on request (part 2.5c2)
+
+- **Who:** the `auditor`, as for section 8, without access to the server.
+- **How:** `POST /api/v1/audit/verify` with an empty form (`services/api-go/openapi.yaml`). The auditor's page comes in
+  part 2.8c.
+- **What it checks:** what the command checks (section 2), in the same way: every row's link and hash, and that the
+  chain still holds the heads kept. Here those are the ones this `isp-api` has written to the system log since it
+  started, one an hour. For every head the system log has, run the command with `--heads`.
+- **The answer** is 200 for every check that was made, also of a broken chain:
+
+  | Field | Meaning |
+  |---|---|
+  | `intact` | No row breaks the chain, and it holds every kept head. `false`: section 5 |
+  | `rows`, `head` | The rows checked, and the newest one's `seq` and hash: note them, as a copy outside the server |
+  | `breaks`, `first_break` | How many rows break the chain, and the first: its `seq`, and why (`link` or `hash`, section 5) |
+  | `kept_heads` | How many different heads were looked for (`given`), the newest `seq` among them (`newest`), how many the chain does not hold (`not_held`), and the first of those (`first_not_held`: `missing` or `changed`, section 4); null when `isp-api` has written none yet |
+  | `recorded_seq` | The check's own row; null when it could not be written |
+  | `in_system_log` | Whether the system log took the check's line |
+
+- **A check that was made is answered, and recorded, whatever happens next:** its row is written even when its client
+  has gone, and a break is told even when neither the row nor the line could be written. The answer then says so, and
+  `isp-api`'s journal why.
+- **How long:** as the command, about 5 seconds per million rows. The read may take 45 s; a longer one is answered 503
+  `unavailable`, `the audit could not be checked in time here: isp-api audit verify checks it on the server`, where it
+  may take an hour. The read and the row (10 s at most) fit in `api.write_timeout_seconds` as shipped (60): with a
+  shorter setting, a check that takes longer is recorded, but its answer is lost.
+- **One check at a time:** it reads the whole table and holds a database connection, so another gets 503 `busy` at
+  once.
+- **It ends early,** PostgreSQL's statement too, when its client goes away or `isp-api` stops. Nothing is recorded then.
+- **Without the system log** nothing is checked, as for the command: 503 `unavailable`.
+- **`isp-api`'s journal:**
+
+  | Message | Level | Fields |
+  |---|---|---|
+  | `audit checked` | info, or error for a broken chain | `request_id`, `user_id`, `intact`, `rows` |
+  | `audit check not recorded` | error | `request_id`, `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5) |
+  | `audit check: the system log did not take its line` | error | `request_id` |
+  | `audit check failed` | error | `request_id`, `user_id`, `reason`: as in `/ready`, or `system_log` (it could not be opened) or `stopping` (`isp-api` was stopped) |
+  | `audit check ended: the client went away` | info | `request_id`, `user_id` |

@@ -1,5 +1,6 @@
-// Package auditlog serves the auditor's view of the audit (ADR 0031 decision 12, part 2.5c1): its rows, filtered and
-// a page at a time, newest first, for the accounts whose role grants audit.view (internal/roles: the auditor's).
+// Package auditlog serves the auditor's view of the audit (ADR 0031 decision 12), for the accounts whose role grants
+// audit.view (internal/roles: the auditor's): its rows, filtered and a page at a time, newest first (part 2.5c1), and
+// the check of its chain (part 2.5c2, verify.go).
 //
 // The filters are fields of a POST's form, never part of an address: a row's username may be a password typed in the
 // wrong field, and addresses end up in logs and browser histories. A field this endpoint does not know, or cannot
@@ -45,22 +46,35 @@ const (
 	turnWait = 10 * time.Second
 )
 
+// DB is the pool, whose login holds audit_reader, to read the audit, and api_identity, to record a check of it.
+type DB interface {
+	audit.Reader
+	audit.Beginner
+	audit.Querier
+}
+
 // Handler serves the auditor's endpoints.
 type Handler struct {
-	db     audit.Reader
+	db     DB
 	logger *slog.Logger
 	turns  chan struct{}
 	wait   time.Duration
+	check
 }
 
-// New returns a Handler that reads through db, a login holding audit_reader.
-func New(db audit.Reader, logger *slog.Logger) *Handler {
-	return &Handler{db: db, logger: logger, turns: make(chan struct{}, searchesAtOnce), wait: turnWait}
+// New returns a Handler. openLog opens the system log, where a check's line goes, and kept gives the heads of the chain
+// that isp-api has written there since it started, which the chain must still hold.
+func New(db DB, logger *slog.Logger, openLog func() (SystemLog, error), kept func() []audit.Head) *Handler {
+	return &Handler{db: db, logger: logger, turns: make(chan struct{}, searchesAtOnce), wait: turnWait,
+		check: newCheck(openLog, kept)}
 }
 
 // Routes are the endpoints, for main's route table. Both may be nil when only the table is needed.
 func Routes(a *auth.Handler, h *Handler) []server.Route {
-	return []server.Route{a.Allow(roles.ViewAudit, http.MethodPost, EventsPath, h.events)}
+	return []server.Route{
+		a.Allow(roles.ViewAudit, http.MethodPost, EventsPath, h.events),
+		a.Allow(roles.ViewAudit, http.MethodPost, VerifyPath, h.verify),
+	}
 }
 
 // event is one row of an answer; a null is NULL.

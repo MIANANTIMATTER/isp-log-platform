@@ -21,8 +21,8 @@
 // From part 2.4b3b1, run serves the login, logout and session endpoints (internal/auth) with sessions in the
 // catalog (internal/sessions), and removes old session rows every 10 minutes. From part 2.4c2 every route declares
 // who may use it (internal/auth's Public, AnySession and Allow, with internal/roles), and the authorization matrix
-// (matrix_test.go) checks every route against every kind of caller. From part 2.5c1 an auditor reads the audit's rows
-// there too (internal/auditlog).
+// (matrix_test.go) checks every route against every kind of caller. From parts 2.5c1 and 2.5c2 an auditor reads the
+// audit's rows there too, and has its chain checked (internal/auditlog).
 //
 // audit verify (part 2.5a2) checks the whole audit chain, records the check as an audit row and writes it with the
 // chain's head to the system log; with --heads, the chain must also still hold every head kept elsewhere (part
@@ -146,7 +146,9 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
 	}
-	srv, err := server.New(settings, logger, build(), apiRoutes(handler, auditlog.New(cat.Pool(), logger)))
+	chain := &heads{db: cat.Pool(), logger: logger}
+	auditor := auditlog.New(cat.Pool(), logger, func() (auditlog.SystemLog, error) { return openJournal() }, chain.all)
+	srv, err := server.New(settings, logger, build(), apiRoutes(handler, auditor))
 	if err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
@@ -155,7 +157,6 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	srv.Report(hasher)
 	srv.Report(store)
 	srv.Report(handler)
-	chain := &heads{db: cat.Pool(), logger: logger}
 	srv.Report(chain)
 	if err := srv.Start(); err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
@@ -185,6 +186,7 @@ func serve(settings config.Settings, stderr io.Writer) int {
 	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	defer context.AfterFunc(ctx, auditor.Stop)()
 	err = srv.Serve(ctx)
 	stopChecks()
 	<-checking

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -168,6 +169,28 @@ func (db *DB) Try(sqls ...string) error {
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// Hold runs sql as the superuser in a transaction that stays open, with its locks, until release or the test's end.
+func (db *DB) Hold(sql string) (release func()) {
+	t := db.t
+	t.Helper()
+	conn := connect(t, db.Name)
+	release = sync.OnceFunc(func() { _ = conn.Close(context.Background()) })
+	t.Cleanup(release)
+	if _, err := conn.Exec(context.Background(), "BEGIN; "+sql); err != nil {
+		t.Fatalf("%.80s: %v", sql, err)
+	}
+	return release
+}
+
+// Waiting is how many of user's connections to this database wait for a lock in a statement that contains text.
+func (db *DB) Waiting(user, text string) int {
+	db.t.Helper()
+	var n int
+	db.Scan(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = $1
+		AND wait_event_type = 'Lock' AND strpos(query, $2) > 0`, []any{user, text}, &n)
+	return n
 }
 
 // Scan reads one row as the superuser into dest.

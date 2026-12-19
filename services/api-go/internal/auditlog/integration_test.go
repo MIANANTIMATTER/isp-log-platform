@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +58,8 @@ type env struct {
 	db           *testpg.DB
 	catalog      *catalog.Catalog
 	log          *journal
+	system       *systemLog
+	kept         atomic.Pointer[[]audit.Head] // the heads isp-api has written since it started
 	host         string
 	auditor      string // the account's id
 	cookie, csrf string
@@ -63,7 +67,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, db: testpg.New(t, true), log: &journal{}}
+	e := &env{t: t, db: testpg.New(t, true), log: &journal{}, system: &systemLog{}}
 	file := e.db.Login(login, "api_reader", "api_identity", "audit_reader")
 	logger := slog.New(slog.NewTextHandler(e.log, nil))
 	var err error
@@ -80,12 +84,18 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	kept := func() []audit.Head {
+		if heads := e.kept.Load(); heads != nil {
+			return *heads
+		}
+		return nil
+	}
 	loop := netip.MustParseAddrPort("127.0.0.1:0")
 	srv, err := server.New(config.Settings{Listen: loop, MetricsListen: loop, MaxConnections: 32,
 		MaxRequestBytes: 65536, MaxHeaderBytes: 8192, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 10 * time.Second,
 		ShutdownTimeout: 5 * time.Second, LogLevel: "info"}, logger, server.BuildInfo{},
-		append(auth.Routes(a), Routes(a, New(e.catalog.Pool(), logger))...))
+		append(auth.Routes(a), Routes(a, New(e.catalog.Pool(), logger, e.system.dial, kept))...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,10 +131,10 @@ func newEnv(t *testing.T) *env {
 	return e
 }
 
-// send sends one request with the auditor's session, as the platform's own pages do.
-func (e *env) send(method, path string, form url.Values) (int, http.Header, []byte) {
+// request is one request with the auditor's session, as the platform's own pages send it.
+func (e *env) request(ctx context.Context, method, path string, form url.Values) *http.Request {
 	e.t.Helper()
-	req, err := http.NewRequest(method, "http://"+e.host+path, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+e.host+path, strings.NewReader(form.Encode()))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -139,7 +149,13 @@ func (e *env) send(method, path string, form url.Values) (int, http.Header, []by
 	if e.csrf != "" && form.Get("csrf_token") == "" {
 		req.Header.Set(auth.CSRFHeader, e.csrf)
 	}
-	resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(req)
+	return req
+}
+
+// send sends a request and answers its status, headers and body.
+func (e *env) send(method, path string, form url.Values) (int, http.Header, []byte) {
+	e.t.Helper()
+	resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(e.request(context.Background(), method, path, form))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -343,6 +359,229 @@ func TestIntegrationWhatTheEndpointRefuses(t *testing.T) {
 	log := e.log.String()
 	if !strings.Contains(log, `level=ERROR msg="audit log: the audit cannot be read" request_id=nginx-1 `+
 		"reason=missing_privileges\n") || strings.Contains(log, "fictional.typed") {
+		t.Errorf("the journal:\n%s", log)
+	}
+}
+
+// checks asks for a check of the chain and compares its whole answer, for status 200.
+func (e *env) checks(name string, form url.Values, want string) {
+	e.t.Helper()
+	status, header, body := e.send(http.MethodPost, VerifyPath, form)
+	if status != http.StatusOK || string(body) != want+"\n" {
+		e.t.Errorf("%s: %d %s\nwant %s", name, status, body, want)
+	}
+	if header.Get("Content-Type") != "application/json" || header.Get("Cache-Control") != "no-store" ||
+		header.Get("X-Request-Id") != "nginx-1" {
+		e.t.Errorf("%s: headers %v", name, header)
+	}
+}
+
+// hash is row seq's hash, in hex.
+func (e *env) hash(seq int64) string {
+	e.t.Helper()
+	var hash string
+	e.db.Scan("SELECT encode(hash, 'hex') FROM isp_audit.events WHERE seq = $1", []any{seq}, &hash)
+	return hash
+}
+
+// keep makes the rows' heads, as they are now, the ones isp-api has written since it started.
+func (e *env) keep(seqs ...int64) {
+	e.t.Helper()
+	heads := make([]audit.Head, len(seqs))
+	for i, seq := range seqs {
+		hash, err := hex.DecodeString(e.hash(seq))
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		heads[i] = audit.Head{Seq: seq, Hash: hash}
+	}
+	e.kept.Store(&heads)
+}
+
+// checkRow is row seq as text: what the check found, and who asked for it.
+func (e *env) checkRow(seq int64) string {
+	e.t.Helper()
+	var row string
+	e.db.Scan(`SELECT concat_ws(' | ', action, outcome, result_count, criteria::text, user_id, username, request_id,
+		host(client_addr)) FROM isp_audit.events WHERE seq = $1`, []any{seq}, &row)
+	return row
+}
+
+// rows is the number of rows in the chain.
+func (e *env) rows() int {
+	e.t.Helper()
+	var n int
+	e.db.Scan("SELECT count(*) FROM isp_audit.events", nil, &n)
+	return n
+}
+
+// TestIntegrationAnAuditorChecksTheChain: an empty chain, then one with rows and heads kept: the answer byte for byte,
+// the check's own row with the account, the request and the address, its line in the system log, and the journal's.
+func TestIntegrationAnAuditorChecksTheChain(t *testing.T) {
+	e := newEnv(t)
+	who := " | " + e.auditor + " | fictional.auditor | nginx-1 | 198.51.100.30"
+	e.checks("an empty chain", url.Values{}, `{"intact":true,"rows":0,"head":null,"breaks":0,"first_break":null,`+
+		`"kept_heads":null,"recorded_seq":1,"in_system_log":true}`)
+	if got, want := e.checkRow(1), `audit_verified | intact | 0 | {"breaks": 0, "head_seq": null, "head_hash": `+
+		`null, "first_break_seq": null, "first_break_reason": null}`+who; got != want {
+		t.Errorf("the first check's row:\n%s\nwant:\n%s", got, want)
+	}
+
+	e.add(audit.Event{Action: audit.Login, Outcome: "ok"})
+	e.add(audit.Event{Action: audit.Logout, Outcome: "ok"})
+	e.keep(1, 3, 3)
+	three := e.hash(3)
+	e.checks("rows and heads, the token in the form", url.Values{"csrf_token": {e.csrf}}, `{"intact":true,"rows":3,`+
+		`"head":{"seq":3,"hash":"`+three+`"},"breaks":0,"first_break":null,"kept_heads":{"given":2,"newest":3,`+
+		`"not_held":0,"first_not_held":null},"recorded_seq":4,"in_system_log":true}`)
+	if got, want := e.checkRow(4), `audit_verified | intact | 3 | {"heads": {"given": 2, "newest": 3, "not_held": `+
+		`0, "first_not_held": null, "first_not_held_seq": null, "first_not_held_hash": null}, "breaks": 0, `+
+		`"head_seq": 3, "head_hash": "`+three+`", "first_break_seq": null, "first_break_reason": null}`+
+		who; got != want {
+		t.Errorf("the second check's row:\n%s\nwant:\n%s", got, want)
+	}
+	asked := "; asked by user " + e.auditor + "; recorded as seq "
+	e.system.has(t, "notice: audit verify: intact: 0 rows; head none"+asked+"1",
+		"notice: audit verify: intact: 3 rows; heads given 2, not held 0; head seq 3 hash "+three+asked+"4")
+	log := e.log.String()
+	for _, rows := range []string{"0", "3"} {
+		line := `level=INFO msg="audit checked" request_id=nginx-1 user_id=` + e.auditor + " intact=true rows=" + rows
+		if strings.Count(log, line+"\n") != 1 {
+			t.Errorf("not one line %s:\n%s", line, log)
+		}
+	}
+	if strings.Contains(log, "fictional") || strings.Contains(log, "level=ERROR") {
+		t.Errorf("the journal:\n%s", log)
+	}
+}
+
+// TestIntegrationACheckFindsABreak: the newest row cut off, which only a head kept shows, then a changed row too: each
+// answered with 200, recorded as broken, and an error in the system log and the journal.
+func TestIntegrationACheckFindsABreak(t *testing.T) {
+	e := newEnv(t)
+	for range 4 {
+		e.add(audit.Event{Action: audit.Login, Outcome: "ok"})
+	}
+	e.keep(2, 4)
+	three, four := e.hash(3), e.hash(4)
+	tamper := func(change string) {
+		e.db.Exec("ALTER TABLE isp_audit.events DISABLE TRIGGER USER", change,
+			"ALTER TABLE isp_audit.events ENABLE TRIGGER USER")
+	}
+	const cut = `"kept_heads":{"given":2,"newest":4,"not_held":1,"first_not_held":{"seq":4,"hash":"`
+	tamper("DELETE FROM isp_audit.events WHERE seq = 4")
+	e.checks("a cut", url.Values{}, `{"intact":false,"rows":3,"head":{"seq":3,"hash":"`+three+`"},"breaks":0,`+
+		`"first_break":null,`+cut+four+`","state":"missing"}},"recorded_seq":5,"in_system_log":true}`)
+	five := e.hash(5)
+	tamper("UPDATE isp_audit.events SET outcome = 'other' WHERE seq = 2")
+	e.checks("a cut and a change", url.Values{}, `{"intact":false,"rows":4,"head":{"seq":5,"hash":"`+five+`"},`+
+		`"breaks":1,"first_break":{"seq":2,"reason":"hash"},`+cut+four+`","state":"missing"}},"recorded_seq":6,`+
+		`"in_system_log":true}`)
+	asked := "; asked by user " + e.auditor + "; recorded as seq "
+	const heads = "heads given 2, not held 1, the first seq 4 (missing)"
+	e.system.has(t, "err: audit verify: broken: 3 rows; "+heads+"; head seq 3 hash "+three+asked+"5",
+		"err: audit verify: broken at 1 of 4 rows, the first seq 2 (hash); "+heads+"; head seq 5 hash "+five+asked+"6")
+	log := e.log.String()
+	for seq, rows := range map[int64]string{5: "3", 6: "4"} {
+		row := e.checkRow(seq)
+		if !strings.HasPrefix(row, "audit_verified | broken | "+rows+` | {"heads": {"given": 2, `) ||
+			!strings.Contains(row, " | "+e.auditor+" | ") {
+			t.Errorf("the check's row: %s", row)
+		}
+		line := `level=ERROR msg="audit checked" request_id=nginx-1 user_id=` + e.auditor + " intact=false rows=" + rows
+		if strings.Count(log, line+"\n") != 1 {
+			t.Errorf("not one line %s:\n%s", line, log)
+		}
+	}
+}
+
+// TestIntegrationACheckNotRecorded: a check that was made is answered even when its audit row, its system log line or
+// both could not be written, and the answer and the journal say so; one that could not be made is 503, without either.
+func TestIntegrationACheckNotRecorded(t *testing.T) {
+	e := newEnv(t)
+	e.add(audit.Event{Action: audit.Login, Outcome: "ok"})
+	one := e.hash(1)
+	answer := func(seq, inLog string) string {
+		return `{"intact":true,"rows":1,"head":{"seq":1,"hash":"` + one + `"},"breaks":0,"first_break":null,` +
+			`"kept_heads":null,"recorded_seq":` + seq + `,"in_system_log":` + inLog + `}`
+	}
+	const call = "EXECUTE ON FUNCTION " +
+		"isp_audit.append(text, text, uuid, text, text, text, text, text, text, jsonb, bigint, inet)"
+	e.db.Exec("REVOKE " + call + " FROM api_identity")
+	e.checks("no row", url.Values{}, answer("null", "true"))
+	e.system.set(false, true)
+	e.checks("no row and no line", url.Values{}, answer("null", "false"))
+	if n := e.rows(); n != 1 {
+		t.Errorf("%d rows", n)
+	}
+	e.db.Exec("GRANT " + call + " TO api_identity")
+	e.checks("no line", url.Values{}, answer("2", "false"))
+	e.system.has(t, "notice: audit verify: intact: 1 row; head seq 1 hash "+one+"; asked by user "+e.auditor+
+		"; not recorded: missing_privileges")
+	log := e.log.String()
+	for _, line := range []string{
+		`level=ERROR msg="audit check not recorded" request_id=nginx-1 reason=missing_privileges` + "\n",
+		`level=ERROR msg="audit check: the system log did not take its line" request_id=nginx-1` + "\n",
+	} {
+		if strings.Count(log, line) != 2 {
+			t.Errorf("not two lines %s:\n%s", line, log)
+		}
+	}
+
+	e.system.set(false, false)
+	e.db.Exec("REVOKE audit_reader FROM " + login)
+	status, _, body := e.send(http.MethodPost, VerifyPath, url.Values{})
+	if status != http.StatusServiceUnavailable || string(body) != `{"request_id":"nginx-1","error":{"code":`+
+		`"unavailable","message":"the audit cannot be read now: try again later"}}`+"\n" || e.rows() != 2 {
+		t.Errorf("without audit_reader: %d %s, %d rows", status, body, e.rows())
+	}
+	line := `level=ERROR msg="audit check failed" request_id=nginx-1 user_id=` + e.auditor +
+		" reason=missing_privileges\n"
+	if len(e.system.lines) != 1 || !strings.Contains(e.log.String(), line) {
+		t.Errorf("without audit_reader: %d lines in the system log, the journal:\n%s", len(e.system.lines), e.log)
+	}
+}
+
+// TestIntegrationALeavingClientEndsTheStatement: when the client of a search or a check goes away, PostgreSQL stops
+// its statement, here one that waits for a lock, long before the lock's own timeout (5 s).
+func TestIntegrationALeavingClientEndsTheStatement(t *testing.T) {
+	e := newEnv(t)
+	release := e.db.Hold("LOCK TABLE isp_audit.events IN ACCESS EXCLUSIVE MODE")
+	reaches := func(want int, within time.Duration) bool {
+		for deadline := time.Now().Add(within); e.db.Waiting(login, "FROM isp_audit.events") != want; {
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return true
+	}
+	for _, path := range []string{EventsPath, VerifyPath} {
+		ctx, leave := context.WithCancel(context.Background())
+		gone := make(chan error, 1)
+		go func() {
+			resp, err := http.DefaultClient.Do(e.request(ctx, http.MethodPost, path, url.Values{}))
+			if err == nil {
+				resp.Body.Close()
+			}
+			gone <- err
+		}()
+		if !reaches(1, 4*time.Second) {
+			t.Fatalf("%s: no statement waits", path)
+		}
+		leave()
+		if err := <-gone; !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", path, err)
+		}
+		if !reaches(0, 2*time.Second) {
+			t.Errorf("%s: the statement still runs", path)
+		}
+	}
+	release()
+	e.checks("the next check", url.Values{}, `{"intact":true,"rows":0,"head":null,"breaks":0,"first_break":null,`+
+		`"kept_heads":null,"recorded_seq":1,"in_system_log":true}`)
+	line := `level=INFO msg="audit check ended: the client went away" request_id=nginx-1 user_id=` + e.auditor + "\n"
+	if log := e.log.String(); strings.Count(log, line) != 1 || strings.Contains(log, "level=ERROR") {
 		t.Errorf("the journal:\n%s", log)
 	}
 }

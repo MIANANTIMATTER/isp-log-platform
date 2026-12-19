@@ -18,12 +18,19 @@ import (
 	"isp-log-platform/services/api-go/internal/server"
 )
 
-// reader is an audit.Reader whose query is the test's own.
+// reader is a DB whose query is the test's own, and which does nothing else.
 type reader func(ctx context.Context, sql string) error
 
 func (f reader) Query(ctx context.Context, sql string, _ ...any) (pgx.Rows, error) {
 	return nil, f(ctx, sql)
 }
+
+func (reader) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) { panic("not used") }
+
+func (reader) QueryRow(context.Context, string, ...any) pgx.Row { panic("not used") }
+
+// over is a Handler on db, without a system log or heads.
+func over(db DB, logger *slog.Logger) *Handler { return New(db, logger, nil, nil) }
 
 // ask sends one form to the endpoint's handler, as Allow calls it.
 func ask(ctx context.Context, h *Handler, form string) *httptest.ResponseRecorder {
@@ -38,7 +45,7 @@ func ask(ctx context.Context, h *Handler, form string) *httptest.ResponseRecorde
 // here none. Only an assignment for every tenant grants audit.view today (roles), so no request can show this.
 func TestTheCallersTenantsReachTheQuery(t *testing.T) {
 	var sent string
-	h := New(reader(func(_ context.Context, sql string) error {
+	h := over(reader(func(_ context.Context, sql string) error {
 		sent = sql
 		return errors.New("no more is needed")
 	}), slog.New(slog.DiscardHandler))
@@ -71,7 +78,7 @@ func TestAFailedSearch(t *testing.T) {
 	} {
 		var log bytes.Buffer
 		failing := reader(func(context.Context, string) error { return c.err })
-		h := New(failing, slog.New(slog.NewTextHandler(&log, nil)))
+		h := over(failing, slog.New(slog.NewTextHandler(&log, nil)))
 		w := ask(context.Background(), h, "username=fictional.user")
 		want := `{"request_id":"","error":{"code":"` + c.code + `","message":"` + c.answer + `"}}` + "\n"
 		if w.Code != http.StatusServiceUnavailable || w.Body.String() != want || w.Header().Get("Retry-After") != "" {
@@ -90,7 +97,7 @@ func TestAFailedSearch(t *testing.T) {
 func TestSearchesAtOnce(t *testing.T) {
 	var log bytes.Buffer
 	started, end := make(chan struct{}, 8), make(chan struct{})
-	h := New(reader(func(context.Context, string) error {
+	h := over(reader(func(context.Context, string) error {
 		started <- struct{}{}
 		<-end
 		return errors.New("ended")

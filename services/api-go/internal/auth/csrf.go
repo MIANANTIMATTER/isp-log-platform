@@ -21,10 +21,10 @@ import (
 	"isp-log-platform/services/api-go/internal/sessions"
 )
 
-// CSRFHeader carries a session's CSRF token on HTMX requests; a plain form sends it as the field csrfField.
+// CSRFHeader carries a session's CSRF token on HTMX requests; a plain form sends it as the field CSRFField.
 const (
 	CSRFHeader = "X-CSRF-Token"
-	csrfField  = "csrf_token"
+	CSRFField  = "csrf_token"
 	// csrfLength is a token's length: a 32-byte mask and the 32-byte secret masked with it, as unpadded URL-safe
 	// Base64.
 	csrfLength = 86
@@ -116,7 +116,7 @@ func sentToken(w http.ResponseWriter, r *http.Request) (text string, ok bool) {
 	if err != nil {
 		return "", true // a malformed form has no token
 	}
-	text, _ = single(form, csrfField)
+	text, _ = single(form, CSRFField)
 	return text, true
 }
 
