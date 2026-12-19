@@ -76,7 +76,8 @@ func reasonOf(err error) string {
 // decision 3; internal/accounts). It logs in as api.user, as isp-api does. The one-time token is written to stdout
 // only, once; every outcome is a line in the system log, and without the system log nothing is changed. A run that
 // makes or recovers an admin writes its bootstrap audit row in the change's transaction, so without the row nothing
-// is changed; a refused run writes one too, outcome refused, and a failed run only its line (part 2.5b3).
+// is changed; a refused run writes one too, outcome refused, and a failed run only its line (part 2.5b3). A recovery
+// is also emailed, once made and before its token is shown (recovery.go, part 2.5b5).
 func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("bootstrap-admin", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -95,6 +96,13 @@ func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "isp-api: %v\n", err)
 		return 2
+	}
+	var notice config.Notice
+	if *recovering {
+		if notice, err = config.LoadNotice(*path); err != nil {
+			fmt.Fprintf(stderr, "isp-api: %v\n", err)
+			return 2
+		}
 	}
 	cat, err := catalog.Open(settings.Catalog, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -115,7 +123,7 @@ func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	what, record, act, outcome := "bootstrap-admin", sysLog.Notice, accounts.BootstrapWith, "created"
 	if *recovering {
-		// A recovery is meant to be noticed: a warning and an audit row.
+		// A recovery is meant to be noticed: a warning, an audit row and an alert email.
 		what, record, act, outcome = "bootstrap-admin --recover", sysLog.Warning, accounts.RecoverWith, "recovered"
 	}
 	var seq int64
@@ -156,6 +164,12 @@ func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 	}
 	recorded := note(record, fmt.Sprintf("%s: %s; a one-time token is valid until %s; recorded as audit row seq %d",
 		what, done, expires, seq), stderr)
+	told := true
+	if *recovering {
+		// Before the token is shown, so that nobody has the token and no email on its way.
+		told = tellOfRecovery(notice, recovery{username: *username, userID: tok.UserID, at: time.Now(),
+			expires: tok.ExpiresAt, seq: seq}, what, sysLog, stderr)
+	}
 	_, err = fmt.Fprintf(stdout, "isp-api: %s.\n\nOne-time token, shown only now and valid until %s:\n\n    %s\n\n"+
 		"Log in once as %q with this token in place of a password, then set a new password. Only the token's\n"+
 		"SHA-256 is kept: if it is lost or runs out, run isp-api bootstrap-admin --recover for this account.\n",
@@ -164,7 +178,7 @@ func bootstrapAdmin(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "isp-api: the token could not be written; run isp-api bootstrap-admin --recover for this account")
 		return 1
 	}
-	if !recorded {
+	if !recorded || !told {
 		return 1
 	}
 	return 0

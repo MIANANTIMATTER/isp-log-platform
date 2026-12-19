@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"isp-log-platform/services/api-go/internal/testpg"
+	"isp-log-platform/services/api-go/internal/testsmtp"
 )
 
 // fakeJournal records the lines bootstrap-admin, audit verify and isp-api's heads write to the system log.
@@ -103,8 +105,8 @@ func admin(config string, args ...string) (int, string, string) {
 	return code, out.String(), errs.String()
 }
 
-// TestBootstrapAdminChecksItsArgumentsFirst: usage, a bad username, the config and the password file all exit 2
-// before the system log or the catalog is opened.
+// TestBootstrapAdminChecksItsArgumentsFirst: usage, a bad username, the config, a recovery's email settings and the
+// password file all exit 2 before the system log or the catalog is opened.
 func TestBootstrapAdminChecksItsArgumentsFirst(t *testing.T) {
 	j := &fakeJournal{}
 	useJournal(t, j, false)
@@ -139,6 +141,18 @@ func TestBootstrapAdminChecksItsArgumentsFirst(t *testing.T) {
 			if code != 2 || out != "" || !strings.Contains(errs, c.want) {
 				t.Errorf("%s, --recover %t: exit %d, stdout %q, stderr %q", c.name, recovering, code, out, errs)
 			}
+		}
+	}
+	// Wrong email settings stop a recovery, which could tell nobody, before the password file is read; a bootstrap
+	// does not read them.
+	wrong := changed(t, unsafe, t.TempDir(), map[string]string{noRelay: "smtp: 192.0.2.25:25 "})
+	for want, args := range map[string][]string{
+		"isp-api: monitor.email.smtp must be a loopback address (127.0.0.1 or [::1])\n": {"--recover"},
+		"must not be accessible to other users\n":                                       nil,
+	} {
+		code, out, errs := admin(wrong, append([]string{"--username", "fictional.admin"}, args...)...)
+		if code != 2 || out != "" || !strings.HasSuffix(errs, want) {
+			t.Errorf("wrong email settings, %q: exit %d, stdout %q, stderr %q", args, code, out, errs)
 		}
 	}
 	if j.opened != 0 {
@@ -177,6 +191,13 @@ func adminConfig(t *testing.T, db *testpg.DB, login string, groups ...string) st
 	})
 }
 
+// emailing is a config made by adminConfig with relay as its mail relay, and both of the example's groups told.
+func emailing(t *testing.T, config string, relay netip.AddrPort) string {
+	t.Helper()
+	return changed(t, config, t.TempDir(), map[string]string{noRelay: "smtp: " + relay.String() + " ",
+		"start_notify: [noc] ": "start_notify: [noc, management] "})
+}
+
 var (
 	tokenLine = regexp.MustCompile(`(?m)^    ([A-Za-z0-9_-]{43})$`)
 	userID    = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
@@ -195,10 +216,11 @@ func printedToken(t *testing.T, out string) string {
 
 // TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun: a bootstrap refused for a taken name, the
 // bootstrap, a refused second one, a recovery and two refused recoveries, with their exit codes, output, system log
-// lines and audit rows; a token only ever on stdout.
+// lines and audit rows; a token only ever on stdout, and one email in all, the recovery's.
 func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T) {
 	db := testpg.New(t, true)
-	config := adminConfig(t, db, "it_go_cmd_admin", "api_reader", "api_identity")
+	relay := testsmtp.New(t, testsmtp.OK)
+	config := emailing(t, adminConfig(t, db, "it_go_cmd_admin", "api_reader", "api_identity"), relay.Addr)
 	j := &fakeJournal{}
 	useJournal(t, j, false)
 	live := func(token, purpose string) bool {
@@ -273,6 +295,7 @@ func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T
 		`warning: bootstrap-admin --recover: recovered platform_admin "fictional.admin" \(user ` + userID +
 			`\): the account is active, its password is cleared and its earlier one-time tokens have ended; ` +
 			`a one-time token is valid until ` + utc + `; recorded as audit row seq 4`,
+		`notice: bootstrap-admin --recover: alert email handed to the relay for 2 addresses \(noc, management\)`,
 		`warning: bootstrap-admin --recover: refused: no account has this username; recorded as audit row seq 5`,
 		`warning: bootstrap-admin --recover: refused: this account is not a platform_admin; ` +
 			`recorded as audit row seq 6`,
@@ -285,10 +308,14 @@ func TestIntegrationBootstrapAdminPrintsATokenOnceAndRecordsEachRun(t *testing.T
 			t.Errorf("system log line %d: %s", i+1, line)
 		}
 	}
+	mails := relay.Mails()
+	if len(mails) != 1 {
+		t.Fatalf("the relay took %d emails", len(mails))
+	}
 	for _, token := range []string{first, second} {
 		if strings.Contains(stderr.String(), token) || strings.Contains(strings.Join(j.lines, "\n"), token) ||
-			db.Holds(token) {
-			t.Error("a token reached stderr, the system log or the database")
+			strings.Contains(mails[0].Data, token) || db.Holds(token) {
+			t.Error("a token reached stderr, the system log, the email or the database")
 		}
 	}
 	var admin string

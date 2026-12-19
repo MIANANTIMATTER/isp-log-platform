@@ -33,14 +33,39 @@ func TestUsageAndConfigErrorsExit2(t *testing.T) {
 	}
 }
 
-func TestCheckConfigAndVersion(t *testing.T) {
+func TestVersion(t *testing.T) {
 	var out, errs bytes.Buffer
-	if code := run([]string{"check-config", "--config", example}, &out, &errs); code != 0 {
-		t.Fatalf("check-config on the example: exit %d: %s", code, errs.String())
-	}
-	out.Reset()
 	if code := run([]string{"version"}, &out, &errs); code != 0 || !strings.HasPrefix(out.String(), "isp-api 0.1.0 (go1.") {
 		t.Errorf("version: exit %d, %q", code, out.String())
+	}
+}
+
+// TestCheckConfig: the api section, and who a recovery's alert email goes to (part 2.5b5); wrong email settings are
+// an error.
+func TestCheckConfig(t *testing.T) {
+	const valid = "isp-api: the api section is valid\nisp-api: the alert email of a recovered admin goes to "
+	for _, c := range []struct {
+		name, old, replacement string
+		code                   int
+		out, errs              string
+	}{
+		{"the example", "", "", 0, valid + "1 address (noc)\n", ""},
+		{"two groups", "start_notify: [noc]", "start_notify: [noc, management]", 0,
+			valid + "2 addresses (noc, management)\n", ""},
+		{"no email settings", "  email: ", "  no_email: ", 0, valid + "nobody: monitor.email is not set\n", ""},
+		{"no group", "start_notify: [noc]", "start_notify: []", 0,
+			valid + "nobody: monitor.email.start_notify names no group\n", ""},
+		{"a relay off loopback", exampleRelay, "smtp: 192.0.2.25:25 ", 2, "",
+			"isp-api: monitor.email.smtp must be a loopback address (127.0.0.1 or [::1])\n"},
+		{"a wrong api section", "listen: 127.0.0.1:9660", "listen: 192.0.2.1:9660", 2, "",
+			"isp-api: api.listen must be a loopback address (127.0.0.1 or [::1])\n"},
+	} {
+		path := changed(t, example, t.TempDir(), map[string]string{c.old: c.replacement})
+		var out, errs bytes.Buffer
+		code := run([]string{"check-config", "--config", path}, &out, &errs)
+		if code != c.code || out.String() != c.out || errs.String() != c.errs {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", c.name, code, out.String(), errs.String())
+		}
 	}
 }
 
@@ -71,6 +96,10 @@ const fictionalPassword = "fictional-api-secret-7f3a"
 const (
 	examplePasswordFile = "password_file: /etc/isp-log-platform/secrets/api-password"
 	exampleCatalogPort  = "  port: 5432\n"
+	exampleRelay        = "smtp: 127.0.0.1:25 "
+	// noRelay is every test config's mail relay unless a test gives one: nothing listens there, so no test hands an
+	// email to this machine's own relay.
+	noRelay = "smtp: 127.0.0.1:1 "
 )
 
 // fictionalSecret writes fictionalPassword to a file in dir with the given mode.
@@ -89,16 +118,23 @@ func fictionalSecret(t *testing.T, dir string, mode os.FileMode) string {
 // exampleConfig writes the example config with the given listener ports and each replacement made once.
 func exampleConfig(t *testing.T, dir string, apiPort, monPort int, replace map[string]string) string {
 	t.Helper()
-	text, err := os.ReadFile(example)
+	replace["listen: 127.0.0.1:9660"] = fmt.Sprintf("listen: 127.0.0.1:%d", apiPort)
+	replace["metrics_listen: 127.0.0.1:9650"] = fmt.Sprintf("metrics_listen: 127.0.0.1:%d", monPort)
+	replace[exampleRelay] = noRelay
+	return changed(t, example, dir, replace)
+}
+
+// changed writes the config at from to dir with each replacement made once.
+func changed(t *testing.T, from, dir string, replace map[string]string) string {
+	t.Helper()
+	text, err := os.ReadFile(from)
 	if err != nil {
 		t.Fatal(err)
 	}
-	replace["listen: 127.0.0.1:9660"] = fmt.Sprintf("listen: 127.0.0.1:%d", apiPort)
-	replace["metrics_listen: 127.0.0.1:9650"] = fmt.Sprintf("metrics_listen: 127.0.0.1:%d", monPort)
 	cfg := string(text)
 	for old, replacement := range replace {
 		if !strings.Contains(cfg, old) {
-			t.Fatalf("the example config has no %q", old)
+			t.Fatalf("%s has no %q", from, old)
 		}
 		cfg = strings.Replace(cfg, old, replacement, 1)
 	}
@@ -236,8 +272,9 @@ func TestAnUnsafePasswordFileStopsTheStart(t *testing.T) {
 }
 
 // TestTheBinaryStopsCleanlyOnSIGTERM builds isp-api and runs it on the example config with free ports and no
-// PostgreSQL. It serves, says why it is not ready, logs JSON lines, and exits 0 on SIGTERM. The catalog itself is
-// tested against PostgreSQL in the integration tests (make test-integration).
+// PostgreSQL, and with wrong email settings, which only a recovery reads. It serves, says why it is not ready, logs
+// JSON lines, and exits 0 on SIGTERM. The catalog itself is tested against PostgreSQL in the integration tests (make
+// test-integration).
 func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the binary")
@@ -245,7 +282,8 @@ func TestTheBinaryStopsCleanlyOnSIGTERM(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildBinary(t, dir)
 	apiPort, monPort := freePort(t), freePort(t)
-	s := start(t, bin, exampleConfig(t, dir, apiPort, monPort, noCatalog(t, dir, 0o600)))
+	config := exampleConfig(t, dir, apiPort, monPort, noCatalog(t, dir, 0o600))
+	s := start(t, bin, changed(t, config, t.TempDir(), map[string]string{noRelay: "smtp: 192.0.2.25:25 "}))
 
 	// Started, and the first check found nothing listening where the catalog should be.
 	s.waitFor(t, fmt.Sprintf("http://127.0.0.1:%d/ready", monPort), 503, "catalog unavailable: PostgreSQL does not answer\n")

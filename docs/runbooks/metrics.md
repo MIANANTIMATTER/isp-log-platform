@@ -228,7 +228,8 @@ curl -s http://127.0.0.1:9620/api/alerts                         # the same list
   bounded (scrapes, PostgreSQL, and a 15 s email budget), so a healthy poll stays far below 120 s.
 - **"isp-monitor started" email:** every start sends one to `monitor.email.start_notify`, with the host, the
   version, the rules and the open alerts taken back. A crash or a watchdog restart is therefore noticed. A
-  reload sends nothing.
+  reload sends nothing. The same groups get the alert email of a recovered admin, which `isp-api bootstrap-admin
+  --recover` sends itself through the same relay (`docs/runbooks/accounts.md`, section 3).
 - **Reload:** `systemctl reload isp-monitor` sends SIGHUP, which is a controlled reload.
 - **Operators:** add NOC operators to the group `isp-monitor-ops`. The control socket
   `/run/isp-monitor/control.sock` is mode 0660 with that group. The password file belongs to `isp-monitor`,

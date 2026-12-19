@@ -186,7 +186,7 @@ refusal (a failed login, a refused password change) has its row even when the cl
   so without the row nothing is made or changed, and the run fails as for any other database failure. A refused
   run writes its row on its own; if that row cannot be written, the refusal stands and its journal line ends `not
   recorded in the audit: <failure>`. A run that failed (the database could not be used) has only its journal line.
-  Each journal line names its row: `recorded as audit row seq <n>`.
+  Each journal line names its row: `recorded as audit row seq <n>`. A recovery's alert email names it too (2.5b5).
 - **Session expiry (2.5b3):** a session that expired without being ended gets one `session_expired` row when
   `isp-api`'s cleanup removes its row, which happens every 10 minutes for the sessions that expired more than a day
   ago. The row is written in the transaction that removes the session, so each expiry has exactly one row; its own
@@ -202,8 +202,7 @@ refusal (a failed login, a refused password change) has its row even when the cl
   403) never waits for the row. If the database refuses the write, the refusals are kept and tried again the next
   minute (`audit: refusals not recorded yet, tried again in a minute`); at a stop, `isp-api` writes what it holds,
   and what it cannot is counted as lost (`audit: refusals lost at stop`, with their number).
-- **Still to come:** the alert email of a recovery (2.5b5); searches, exports, live logs and admin changes with
-  their parts (2.6, 2.7, 2.9).
+- **Still to come:** searches, exports, live logs and admin changes, with their parts (2.6, 2.7, 2.9).
 - **`isp-api`'s 503s while the audit is down:** its journal says `login: the account database cannot be used` (or
   `logout:`, `password change:`) with a `reason`: `missing_privileges` when `isp_api` lost `api_identity` or its
   grant on `isp_audit.append`, `schema_not_ready` when migration 20 is missing. `/ready` says the same.

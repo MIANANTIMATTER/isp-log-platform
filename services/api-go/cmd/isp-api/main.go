@@ -10,11 +10,13 @@
 // chain is broken.
 //
 // From part 2.4a2b, isp-api logs in to the catalog's PostgreSQL as api.user, and /ready is 503 until it can use
-// it (internal/catalog). check-config checks the config file only, not the password file.
+// it (internal/catalog). check-config checks the config file only, not the password file; from part 2.5b5 also the
+// monitor's email settings, which a recovery's alert email needs and run never reads.
 //
 // bootstrap-admin (part 2.4b2) makes the first platform_admin, and is refused while an active one exists; with
-// --recover it gives an existing platform_admin who cannot log in a new one-time token. It is run as root, as the
-// password file needs, and prints the token once (bootstrap.go, docs/runbooks/accounts.md).
+// --recover it gives an existing platform_admin who cannot log in a new one-time token, and from part 2.5b5 sends an
+// alert email about it (recovery.go). It is run as root, as the password file needs, and prints the token once
+// (bootstrap.go, docs/runbooks/accounts.md).
 //
 // From part 2.4b3b1, run serves the login, logout and session endpoints (internal/auth) with sessions in the
 // catalog (internal/sessions), and removes old session rows every 10 minutes. From part 2.4c2 every route declares
@@ -103,7 +105,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if args[0] == "check-config" {
-		fmt.Fprintln(stdout, "isp-api: the api section is valid")
+		notice, err := config.LoadNotice(*path)
+		if err != nil {
+			fmt.Fprintf(stderr, "isp-api: %v\n", err)
+			return 2
+		}
+		fmt.Fprintf(stdout, "isp-api: the api section is valid\nisp-api: the alert email of a recovered admin goes to %s\n",
+			whom(notice))
 		return 0
 	}
 	return serve(settings, stderr)

@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5b4b (`isp-api audit verify --heads`, the chain checked against every head kept);
-# next 2.5b5 (the recovery's alert email), without a stop
+# Handoff: Phase 2, part 2.5b5 (the alert email of a recovered admin); next 2.5c (the auditor's view), without a
+# stop
 
 ## Exact state (19 Dec 2026)
 
@@ -1155,7 +1155,8 @@
         comment on `api.user`, so the static binaries are the same, and the forward suite, the pipeline gate, the
         crash and outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. The
         UI does not call `isp-api` yet.
-  - **2.5b4b (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, sections 2 to 4.
+  - **2.5b4b (`f5cb73f`; CI run 50500994457: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/audit.md`, sections 2 to 4.
     - **`--heads FILE`, not `--head SEQ:HASH`:** a head shows what was done, after it was written, to the rows up to
       it, and the heads written after a cut or a rewrite describe the changed chain. Checking the newest head alone
       misses every cut or rewrite made before it was written, and one read per head costs about 5 s per million
@@ -1199,11 +1200,69 @@
       - **Not run here: the 7 `kafka-io` tests of `make test-integration`.** After a restart of the development
         machine, Windows had reserved TCP ports 59016 to 59115, so Docker could not publish the dev Kafka's 59092
         (`make dev-up`: `ports are not available`). This part changes no Rust or Kafka code, they passed in the
-        night's full run on the same Rust code, and CI runs them on Linux. Freeing the port needs a Windows
-        administrator (below, open for the owner).
+        night's full run on the same Rust code, and all 7 passed in this part's CI run. Freeing the port needs a
+        Windows administrator (below, open for the owner).
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
+  - **2.5b5 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/accounts.md`, sections 3 to 5.
+    - **The email:** `isp-api bootstrap-admin --recover` sends it itself, as `isp-monitor` watches metrics and cannot
+      see a command that runs once. It goes out once the recovery is committed and in the system log, and before the
+      token is shown, through the monitor's relay on loopback. It names the account, the time, the server and the
+      audit row, and says what to do if nobody on the team ran the command. The code that writes it is never given
+      the token.
+    - **To whom:** the groups in `monitor.email.start_notify`, the people told at each start of `isp-monitor`. No new
+      setting (below, open for the owner). `isp-api check-config` now says who gets it.
+    - **When the relay does not take it,** or there are no email settings: the recovery stands and the token is
+      shown, the run exits 1, and stderr and an error line in the system log say why. It takes at most 20 s, and ^C
+      does not stop it.
+    - **Wrong email settings** stop a recovery before it changes anything (exit 2). `isp-api run` never reads them.
+      For 2.10a: `isp-api`'s unit must not run `check-config` before its start (no unit does), or a mistake in the
+      monitor's email settings would stop the API.
+    - **New packages:** `internal/mail` (one email to a loopback relay, Go's own `net/smtp`, bounded in time and in
+      what it reads, failures in fixed words) and `internal/testsmtp` (a fictional relay, for tests only);
+      `internal/config` gains `Notice`. No new module.
+    - **Found on the way:** Go's `net/smtp` asks for SMTPUTF8 whenever the relay offers it, as Postfix does, and a
+      server further on without it may then refuse the message. `internal/mail` sends `MAIL FROM` without it: the
+      headers and addresses are all ASCII.
+    - **Tests:**
+      - **unit:** the email word for word, in the configured zone and for an unknown one; what each outcome writes to
+        the system log and stderr; a silent relay ended by the 20 s bound (shortened in the test); `check-config`'s
+        answers; wrong email settings stopping a recovery before the password file is read, and not a bootstrap; the
+        built binary starting with them;
+      - **`internal/mail`,** against the fictional relay: the whole conversation and message; a refusal, a hang-up
+        and a silence at each step; one address refused, or all; a relay without EHLO; endless answers; a relay that
+        cannot be reached; each read and write bounded; headers with a line break or beyond ASCII refused;
+      - **`internal/config`:** the example's groups; nobody to tell; each wrong setting, which `isp-api run` still
+        takes; the checks held to the schema's rules;
+      - **against PostgreSQL:** when the relay is reached, the recovery is committed with its row and in the system
+        log and nothing is shown yet, and a ^C then stops nothing; with no relay, a refused address or no email
+        settings, the recovery stands, its token is live and shown, and the run exits 1; a bootstrap, a recovery and
+        four refused runs send one email, the recovery's, without a token in it.
+    - **Deliberate breaks: 76, all caught.**
+      - the settings: each check left out or moved by one; no reason for nobody; an address told twice or unsorted;
+        milliseconds read as seconds;
+      - the conversation: reads, writes, connecting or the whole without their bound; endless answers; a refusal
+        stopping the others, or not told; the relay's last word not read; headers not checked; the relay's words
+        told; a silence called a hang-up, and the reverse; SMTPUTF8 asked for; 8BITMIME not said, or said to a relay
+        without it;
+      - the email: stopped by ^C; without its bound; not logged, logged as a notice, or not on stderr; a failure
+        taken as told; the zone, the times or the server's name wrong;
+      - the command: the token before the email; the email before its line or before the commit; a bootstrap
+        emailed; a recovery not emailed, or exiting 0 without its email; the token in the email;
+      - `check-config` taking wrong settings, and `run` reading them.
+    - **Local tests before the push (19 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - the integration tests: 136 of 136 (56 Rust, and `isp-api`'s 80, 2 of them new), as `make
+        test-integration`'s own PostgreSQL steps, run one by one;
+      - the leak scan: no hits.
+      - **Not run here: the 7 `kafka-io` tests of `make test-integration`:** the dev Kafka still cannot start (port
+        59092, below, open for the owner). This part changes no Rust or Kafka code, and CI runs them.
+      - **Not run, not affected:** no Rust code or migration changed; only a comment in the example config and a
+        description in the schema, which nothing evaluates. So the forward suite, the pipeline gate, the crash and
+        outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. The UI does not
+        call `isp-api` yet.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
@@ -1214,6 +1273,8 @@
     the dev Kafka does not start and `make test-integration` stops at `make dev-up`. `netsh interface ipv4 show
     excludedportrange protocol=tcp` shows the ranges. Restarting Windows' NAT service as an administrator (`net stop
     winnat`, then `net start winnat`) should free it; not tried, as it changes the host.
+  - Who gets a recovery's alert email (chosen in 2.5b5): the groups in `monitor.email.start_notify`, since a setting
+    of its own needs a schema change. Not needed for 2.5 to go on.
   - Whether the audit chain should have a key (found in 2.5a1): today whoever can write `isp_audit.events`
     directly (its owner, with the triggers off, or a database superuser) can change a row and recompute every later
     hash, and the chain still verifies; only the heads kept in the journal and the backup report show it (checked

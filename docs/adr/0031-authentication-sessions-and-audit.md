@@ -426,7 +426,8 @@
     - **In batches:** the cleanup deletes at most 500 rows a transaction, the first to expire first, until none is
       left: each expiry's row holds the chain's lock until its transaction ends, so a backlog goes in short
       transactions.
-    - **Not built:** the recovery's alert email (decision 3), left out of the split at 2.5's start; part 2.5b5.
+    - **Not built here:** the recovery's alert email (decision 3), left out of the split at 2.5's start; built in
+      2.5b5.
     - **Tests:** against PostgreSQL, the command's six kinds of run with their exit codes, stderr, journal lines and
       rows; without `append`, a bootstrap that makes nothing, a recovery that changes nothing and a refusal whose
       line says it was not recorded; without the audit's schema, migration 20 named; `also` run last in the change,
@@ -473,6 +474,38 @@
       input, an empty `--heads` among them. 47 deliberate breaks, all caught; one first survived (the printed
       `seq <n>, hash` form not taken), since the test's line for it shared its head with another line; it now has a
       head of its own.
+  - **2.5b5 (19 Dec 2026), the alert email of `bootstrap-admin --recover`** (`services/api-go/cmd/isp-api/recovery.go`,
+    `internal/mail`, `internal/config/notice.go`; `docs/runbooks/accounts.md`, sections 3 to 5):
+    - **The command sends it itself:** `isp-monitor` watches the services' metrics and cannot see a command that runs
+      once.
+    - **To whom:** the groups in `monitor.email.start_notify`, the people told at each start of `isp-monitor`, through
+      the monitor's relay and as its sender. No new setting; a list of its own would need a schema change, and the
+      owner may want one.
+    - **When:** once the recovery is committed with its audit row and is in the system log, and before the token is
+      shown. A run stopped in between leaves no one with the token, and the recovery is still in both records. A
+      signal (^C) does not stop the email. It takes at most 20 s, each step at most `monitor.email.timeout_ms`, so a
+      relay that hangs cannot keep the token back for longer.
+    - **What it says:** the account and its id, the time in the configured zone and in UTC, the server, the audit
+      row's seq, what the recovery did, until when the token is valid and that it is not in the email, and what to do
+      if nobody on the team ran the command. The code that writes it is never given the token.
+    - **When the relay does not take it** (no answer, a refusal, a refused address, no email settings), the recovery
+      stands and the token is shown, because the admin must get in. The run exits 1, and stderr and an error line in
+      the system log say why. A refused address does not keep the email from the others. "Handed to the relay" is all
+      the command can know: the relay sends it on.
+    - **Wrong email settings** (as against none) stop a recovery before anything is changed, exit 2. `isp-api
+      check-config` finds them, and says who gets the email. `isp-api run` never reads them, so a mistake in the
+      monitor's settings cannot stop the API.
+    - **Plain SMTP on loopback** without TLS or a login, as for `isp-monitor` until D-26, with Go's own `net/smtp`: no
+      new module. Failures are named in fixed words, since a relay's own may hold an address, and at most 64 KiB of
+      its answers are read. SMTPUTF8 is not asked for, though Go's client would where the relay offers it: a server
+      further on without it may then refuse the message, and the headers and addresses are all ASCII.
+    - **Tests:** the email word for word; a fictional relay that refuses, hangs up or falls silent at each step, never
+      stops answering, refuses one address or all, or is older than EHLO; a relay that cannot be reached; the checks
+      of the settings held to the schema's. Against PostgreSQL: at the moment the relay is reached, the recovery
+      committed, its line in the system log, nothing shown yet, and then a ^C that stops nothing; the recovery
+      standing and its token live when the relay is down, refuses an address or is not set; one email for a bootstrap,
+      a recovery and four refused runs together; no token in it; the built binary starting with wrong email settings.
+      76 deliberate breaks, all caught.
 
 ## Context
 

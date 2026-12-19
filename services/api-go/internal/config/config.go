@@ -10,6 +10,8 @@
 // From part 2.4a2b it also reads the catalog section's host, port, database and sslmode: isp-api logs in to the same
 // PostgreSQL as its own role (api.user, a member of api_reader and api_identity, migration 17, and of audit_reader,
 // migration 20), never as the writer.
+//
+// From part 2.5b5 Notice reads isp-monitor's email settings too, for the alert email of a recovered admin.
 package config
 
 import (
@@ -150,19 +152,28 @@ type catalogDoc struct {
 
 // Load reads path and returns the api section's settings.
 func Load(path string) (Settings, error) {
+	data, err := read(path)
+	if err != nil {
+		return Settings{}, err
+	}
+	return Parse(data)
+}
+
+// read returns the platform config's bytes, at most MaxFileBytes of them.
+func read(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return Settings{}, fmt.Errorf("cannot open the platform config: %w", err)
+		return nil, fmt.Errorf("cannot open the platform config: %w", err)
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
 	if err != nil {
-		return Settings{}, fmt.Errorf("cannot read the platform config: %w", err)
+		return nil, fmt.Errorf("cannot read the platform config: %w", err)
 	}
 	if len(data) > MaxFileBytes {
-		return Settings{}, fmt.Errorf("the platform config is larger than %d bytes", MaxFileBytes)
+		return nil, fmt.Errorf("the platform config is larger than %d bytes", MaxFileBytes)
 	}
-	return Parse(data)
+	return data, nil
 }
 
 // Parse reads a platform.yaml document and returns the api section's settings.

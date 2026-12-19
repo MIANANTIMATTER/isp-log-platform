@@ -15,7 +15,8 @@ deploy (2.10) creates the `isp_api` login and its password file.
   logout, password change and run of `bootstrap-admin` writes an audit row (`docs/runbooks/audit.md`).
 - The login `api.user` (`isp_api`) exists and is a member of `api_identity` (`isp-api run` needs `api_reader` and
   `audit_reader` as well); its password is in `api.password_file`.
-- `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes.
+- `isp-api check-config --config /etc/isp-log-platform/platform.yaml` passes. Its second line says who gets the alert
+  email of a recovered admin (section 3): `nobody` means that a recovery exits 1.
 
 ## 2. The first admin
 
@@ -45,17 +46,29 @@ sudo isp-api bootstrap-admin --recover --config /etc/isp-log-platform/platform.y
   `session_expired` row is written a day later (part 2.5b3).
 - **Only for an account that holds `platform_admin`.** Any other account is refused: an admin resets other users'
   passwords (later parts).
-- **It is meant to be noticed:** a warning in the system log and a `bootstrap` audit row (`recovered`), written with
-  the change: without the row, nothing changes (part 2.5b3). The alert email that ADR 0031 adds comes in part
-  2.5b5.
+- **It is meant to be noticed:** a warning in the system log, a `bootstrap` audit row (`recovered`) written with the
+  change, so without the row nothing changes (part 2.5b3), and an alert email (part 2.5b5).
+- **The alert email** goes to the groups in `monitor.email.start_notify`, the people told at each start of
+  `isp-monitor`, through the monitor's relay. It names the account, the time, the server and the audit row. It never
+  holds the token. It is sent once the recovery is made and before the token is shown, so the token may take up to
+  20 s to appear; ^C does not stop it.
+- **If the email cannot be sent,** the recovery stands and the token is shown, but the run exits 1, and stderr and the
+  system log say why (section 5). Tell the NOC and the other admins yourself.
+- **An alert email that nobody on your team can explain** is a security incident: someone else can act as root on the
+  server.
+  - Tell whoever handles security incidents.
+  - Read the run's lines on the server: `journalctl -t isp-api --facility=auth --since -1h`.
+  - Recover the account yourself (the command above): it ends the other token and every session of the account. Root
+    can do it again, so this only gains time.
+  - Check the audit against the heads kept elsewhere (`docs/runbooks/audit.md`, sections 2 and 4).
 
 ## 4. Exit codes and the system log
 
 | Exit | Meaning |
 |---|---|
 | 0 | Done: the token is on stdout |
-| 1 | Refused (an active admin exists, the username is taken, no such account, not an admin); the catalog cannot be used, or the change's audit row could not be written; or the system log cannot be opened or did not take the line |
-| 2 | Bad usage or username, the config, or the password file |
+| 1 | Refused (an active admin exists, the username is taken, no such account, not an admin); the catalog cannot be used, or the change's audit row could not be written; the system log cannot be opened or did not take the line; or a recovery's alert email was not handed to the relay for every address (the recovery stands, and the token is on stdout) |
+| 2 | Bad usage or username, the config (with `--recover`, the monitor's email settings too), or the password file |
 
 Read the lines with `journalctl -t isp-api --facility=auth`:
 
@@ -63,6 +76,8 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 |---|---|
 | notice | `bootstrap-admin: created platform_admin "<name>" (user <id>); a one-time token is valid until <UTC time>; recorded as audit row seq <n>` |
 | warning | `bootstrap-admin --recover: recovered platform_admin "<name>" (user <id>): the account is active, its password is cleared and its earlier one-time tokens have ended; a one-time token is valid until <UTC time>; recorded as audit row seq <n>` |
+| notice | `bootstrap-admin --recover: alert email handed to the relay for <n> addresses (<groups>)`: the relay sends it on |
+| err | `bootstrap-admin --recover: alert email not sent: <reason>`, or `alert email handed to the relay for only <k> of <n> addresses (<groups>): <reason>` |
 | notice or warning | `bootstrap-admin: refused: <reason>; recorded as audit row seq <n>` (or `--recover`), without the account; `not recorded in the audit: <failure>` in place of the row when it could not be written |
 | err | `bootstrap-admin: failed: <reason>` |
 
@@ -81,6 +96,11 @@ Read the lines with `journalctl -t isp-api --facility=auth`:
 | `the login lacks a privilege of api_identity (SQLSTATE 42501)` | `GRANT api_identity TO isp_api;` as the catalog's owner |
 | `the database, schema or function is missing (migration 20 is needed)` | Run `isp-catalog migrate` |
 | `the refusal could not be recorded in the audit: <failure>` | The run was refused all the same. Fix the failure as in the rows above; the journal's line has the refusal |
+| `its alert email was not sent: the relay <address> does not answer` | Check the server's mail relay (`monitor.email.smtp`, such as Postfix). `isp-monitor` sends through it too, so no alert email goes out |
+| `its alert email was not sent: the relay answered <code> to <step>`, `gave no answer to <step> in time` or `broke off at <step>` | Read the relay's own log |
+| `the relay refused an address (<code>)` | The relay's own log names the address. The others have the email when the message says `for only <k> of <n>` |
+| `its alert email was not sent: monitor.email is not set`, `... start_notify names no group` or `... have no address` | Set them in `platform.yaml`; `isp-api check-config` says who then gets the email |
+| `monitor.email...` or `monitoring.notify_groups...` with exit 2 | That setting is wrong, and nothing was changed. Correct it, check with `isp-api check-config`, then run the recovery again |
 | `PostgreSQL does not answer` | Check PostgreSQL and `catalog.host` and `catalog.port` |
 | `no answer in time` | Check the database's load and locks, then run it again. If the first run's account was made after all, the second is refused and `--recover` gives its token |
 
