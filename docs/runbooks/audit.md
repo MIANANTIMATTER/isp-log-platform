@@ -1,7 +1,7 @@
 # Runbook: the audit chain and its check
 
 **Purpose:** check that nobody has changed the audit (`isp_audit.events`, ADR 0031 decision 12), and what to do when
-someone has.
+someone has. Section 7 lists what is recorded, and section 8 how an auditor reads it.
 
 **Who:** root on the server that runs `isp-api`, as for `bootstrap-admin`: the check reads `api.password_file`.
 **Safety:** the check only reads the chain, then adds one row of its own. Never change the table: a break is
@@ -206,3 +206,34 @@ refusal (a failed login, a refused password change) has its row even when the cl
 - **`isp-api`'s 503s while the audit is down:** its journal says `login: the account database cannot be used` (or
   `logout:`, `password change:`) with a `reason`: `missing_privileges` when `isp_api` lost `api_identity` or its
   grant on `isp_audit.append`, `schema_not_ready` when migration 20 is missing. `/ready` says the same.
+
+## 8. Reading the audit (part 2.5c1)
+
+- **Who:** an account with the `auditor` role, which is given for every tenant. Nobody else reads a row, not even a
+  `platform_admin`: the answer is 403 `forbidden`.
+- **How:** `POST /api/v1/audit/events`, with a form (`services/api-go/openapi.yaml` has every field). The auditor's
+  page comes in part 2.8c.
+- **The answer:** the rows with every column and their hash, newest first, 50 at a time or as many as `limit` says
+  (at most 200). The next page is the same form with `before` set to the answer's `next_before`, which is null on
+  the last page. Rows added meanwhile neither repeat a row nor hide one.
+- **The filters:** the time (`from`, `to`), one or more actions (`action`), the outcome, the account (`user_id`), the
+  exact name in the row (`username`), the tenant, the request, the export, the case reference, and the client's
+  address or network (`client`). A row must meet all that are given. A field that is not known, or not readable, is
+  refused with 400, never passed over: the rows would not be the ones asked for.
+- **Find an account's rows by `user_id`.** A failed login's `username` is whatever was typed, which may be a password
+  typed in the wrong field. For the same reason the filters go in the request's body, never in an address, and the
+  journal never holds them.
+- **How long:** on 1,000,000 fictional rows over a year (629 MB, the development machine, 19 Dec 2026):
+  - by account, action or tenant, from a recent time, or without a filter: under 15 ms;
+  - by any other filter, or a time that ended long ago: 0.1 to 0.3 s, up to 2.5 s when the rows are not in memory,
+    and more as the audit grows. Adding the account, the action or a short time makes it fast.
+- **Limits:** two searches run at once, so that slow ones cannot take the database connections that logins need. One
+  more waits up to 10 s, then gets 503 `busy`. A search that takes longer than 15 s gets 503 `unavailable`, whose
+  message says to narrow it.
+- **What is recorded:** reading the audit is not itself a row of the audit. `isp-api`'s journal has who read it, and
+  how many rows, without the filters (as long as `api.log_level` is `info` or `debug`):
+
+  | Message | Level | Fields |
+  |---|---|---|
+  | `audit read` | info | `request_id`, `user_id`, `rows` |
+  | `audit log: the audit cannot be read` | error | `request_id`, `reason`, as in `/ready` (`docs/runbooks/metrics.md`, section 5): `timeout` for a search over 15 s, `missing_privileges` when `isp_api` lost `audit_reader` |

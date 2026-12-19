@@ -1,5 +1,5 @@
-# Handoff: Phase 2, part 2.5b5 (the alert email of a recovered admin); next 2.5c (the auditor's view), without a
-# stop
+# Handoff: Phase 2, part 2.5c1 (the auditor reads the audit); next 2.5c2 (the chain checked on request), without a
+# stop, then a stop for the owner's "go" before 2.6
 
 ## Exact state (19 Dec 2026)
 
@@ -1205,7 +1205,8 @@
       - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
         the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
         `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
-  - **2.5b5 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/accounts.md`, sections 3 to 5.
+  - **2.5b5 (`d134f13`; CI run 50504526437: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/accounts.md`, sections 3 to 5.
     - **The email:** `isp-api bootstrap-admin --recover` sends it itself, as `isp-monitor` watches metrics and cannot
       see a command that runs once. It goes out once the recovery is committed and in the system log, and before the
       token is shown, through the monitor's relay on loopback. It names the account, the time, the server and the
@@ -1263,6 +1264,60 @@
         description in the schema, which nothing evaluates. So the forward suite, the pipeline gate, the crash and
         outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. The UI does not
         call `isp-api` yet.
+  - **2.5c1 (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 8. 2.5c was split
+    in two at its start, as the two together are more than 40 minutes.
+    - **What it is:** `POST /api/v1/audit/events`, for the `auditor` alone (`audit.view`): the audit's rows filtered by
+      time, actions, outcome, account, exact name, tenant, request, export, case reference and client address or
+      network; newest first; pages of at most 200 cut by `seq`, so that none repeats or misses a row. No migration, no
+      setting, no new module.
+    - **A POST that changes nothing:** a failed login's name may be a mistyped password, so no filter is part of an
+      address. None is logged, and no error repeats one. A field that is unknown or not readable is refused.
+    - **Two searches at once;** one more waits up to 10 s for its turn, then 503 `busy`. Each holds a connection of the
+      pool that logins and `/ready` need, for up to 15 s.
+    - **Measured** on 1,000,000 fictional rows over a year (629 MB): under 15 ms by account, action, tenant or recent
+      time; 0.1 to 0.3 s by any other filter or a time that ended long ago, up to 2.5 s when not in memory.
+    - **Found by measuring:** `pgx` keeps statements prepared, and after five runs PostgreSQL may plan one for any
+      value: an action without rows then took 588 ms, the whole table, where its index answers in 0.7 ms. `audit.Page`
+      sends its statement without keeping it, and a test holds it to that.
+    - **Found while writing the runbook:** nothing said who had read the audit. `isp-api`'s journal now has an `audit
+      read` line with the account and the number of rows, without the filters. A row of the audit for it would need a
+      migration (below, open for the owner).
+    - **Found by the tests:** an IPv6 address with a zone was taken and its zone dropped; it is now refused.
+    - **Moved:** the reading of a form from `internal/auth` to `internal/server` (`ReadForm`), for both.
+    - **Tests:**
+      - **against PostgreSQL:** each filter's rows, alone and together, and a scope of one tenant; pages while rows are
+        added and with the server's clock set back; every column; no statement kept prepared; an answer byte for byte,
+        with the token in the header and in the form; every page followed to the end; each field of the form changed to
+        a value the row does not have; what is refused; `audit_reader` taken away; nothing of the form or the rows in
+        the journal; the authorization matrix's new row;
+      - **unit:** each field read and each refused, in words that repeat nothing sent; what each failure answers and
+        logs; two searches at once, the third waiting, and a turn given back after a failure and a panic; the caller's
+        tenants in the query; `openapi.yaml`'s fields, actions and columns held to the code's.
+    - **Deliberate breaks: 108, all caught.** Three first survived, and got tests: an unreadable field of a form
+      dropped instead of refused, which would have searched wider than asked; the wait for a turn bounding the search as
+      well; the wording of a search's error before it reached the database. Seven did not compile and were rewritten.
+      - the rows: each filter left out or its bound moved by one; the scope left out; the order, the page's end and its
+        next page wrong; columns swapped or left out; a statement kept prepared;
+      - the form: each rule taken away or moved by one; an unknown field, a field given twice or an unreadable value
+        passed over; `from` and `to` swapped, or in the wrong order taken; another body type or charset taken;
+      - the searches: one, three, or no bound on the wait; a turn never given back, or not after a panic; a client that
+        has gone waited for or answered;
+      - what is said: the form or the database's words logged or answered; a timeout not named; a failure, or who
+        read the audit, not logged;
+      - the route: another permission, one declared and not checked, a GET, or not served; the description without a
+        field, an action or a column.
+    - **Local tests before the push (19 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected); the Go
+        checks once more after the last edit of a Go file;
+      - `make govulncheck`: no vulnerability;
+      - the integration tests: 144 of 144 (56 Rust, and `isp-api`'s 88, 8 of them new), as `make
+        test-integration`'s own PostgreSQL steps, run one by one;
+      - the leak scan: no hits.
+      - **Not run here: the 7 `kafka-io` tests of `make test-integration`:** the dev Kafka still cannot start (port
+        59092, below, open for the owner). This part changes no Rust or Kafka code, and CI runs them.
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are the
+        same: the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test, `make test-rpm`
+        and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
@@ -1275,6 +1330,9 @@
     winnat`, then `net start winnat`) should free it; not tried, as it changes the host.
   - Who gets a recovery's alert email (chosen in 2.5b5): the groups in `monitor.email.start_notify`, since a setting
     of its own needs a schema change. Not needed for 2.5 to go on.
+  - Whether reading the audit should itself be a row of the audit (found in 2.5c1): the spec's list of actions has none
+    for it, and one needs a migration. Today `isp-api`'s journal has each read, with the account and the number of
+    rows. Not needed for 2.5 to go on.
   - Whether the audit chain should have a key (found in 2.5a1): today whoever can write `isp_audit.events`
     directly (its owner, with the triggers off, or a database superuser) can change a row and recompute every later
     hash, and the chain still verifies; only the heads kept in the journal and the backup report show it (checked

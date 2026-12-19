@@ -17,6 +17,7 @@ import (
 
 	"isp-log-platform/services/api-go/internal/password"
 	"isp-log-platform/services/api-go/internal/roles"
+	"isp-log-platform/services/api-go/internal/server"
 	"isp-log-platform/services/api-go/internal/sessions"
 )
 
@@ -156,14 +157,14 @@ func TestALoginIsOneForm(t *testing.T) {
 		{"JSON", "application/json", `{"username":"a","password":"b"}`},
 		{"a form sent as text", "text/plain", "username=a&password=b"},
 		{"multipart", "multipart/form-data; boundary=x", "--x--"},
-		{"another charset", formType + "; charset=iso-8859-1", "username=a&password=b"},
-		{"a malformed type", formType + "; charset", "username=a&password=b"},
-		{"a malformed form", formType, "username=%zz&password=b"},
-		{"no password", formType, "username=a"},
-		{"no username", formType, "password=b"},
-		{"two usernames", formType, "username=a&username=c&password=b"},
-		{"two passwords", formType, "username=a&password=b&password=c"},
-		{"empty", formType, ""},
+		{"another charset", server.FormType + "; charset=iso-8859-1", "username=a&password=b"},
+		{"a malformed type", server.FormType + "; charset", "username=a&password=b"},
+		{"a malformed form", server.FormType, "username=%zz&password=b"},
+		{"no password", server.FormType, "username=a"},
+		{"no username", server.FormType, "password=b"},
+		{"two usernames", server.FormType, "username=a&username=c&password=b"},
+		{"two passwords", server.FormType, "username=a&password=b&password=c"},
+		{"empty", server.FormType, ""},
 	}
 	for _, c := range cases {
 		r := fromHere(httptest.NewRequest("POST", LoginPath, strings.NewReader(c.body)))
@@ -180,7 +181,7 @@ func TestALoginIsOneForm(t *testing.T) {
 		}
 	}
 	// A charset that is UTF-8, in any case, is a form.
-	if _, ok := readForm(httptest.NewRecorder(), formRequest(formType+"; charset=UTF-8", "a=1")); !ok {
+	if _, ok := server.ReadForm(httptest.NewRecorder(), formRequest(server.FormType+"; charset=UTF-8", "a=1")); !ok {
 		t.Error("charset=UTF-8 refused")
 	}
 }

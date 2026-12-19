@@ -295,7 +295,8 @@
     logins and CSRF refusals, with a limit per network; 2.5b3 bootstrap, recovery and session expiry; 2.5b4 the
     hourly chain head, `audit verify --heads` and `/ready` needing `audit_reader`), and a fifth added in 2.5b3
     (2.5b5 the recovery's alert email, which decision 3 and the 2.4b2 entry put in 2.5 and the split had left out);
-    2.5c the auditor's view.
+    2.5c the auditor's view, in two parts split at its start (2.5c1 reading the rows, 2.5c2 the chain's check on
+    request).
     Search, export, live-log and admin rows come with 2.6, 2.7 and 2.9.
   - **2.5a1 (18 Dec 2026), decision 12's table** (migration 20, `services/api-go/internal/audit`):
     - **`isp_audit.events`:** decision 12's columns, with `request_id` and `export_id` as text under the request
@@ -506,6 +507,32 @@
       standing and its token live when the relay is down, refuses an address or is not set; one email for a bootstrap,
       a recovery and four refused runs together; no token in it; the built binary starting with wrong email settings.
       76 deliberate breaks, all caught.
+  - **2.5c1 (19 Dec 2026), the auditor reads the audit: `POST /api/v1/audit/events`**
+    (`services/api-go/internal/auditlog`, `audit.Page`; `docs/runbooks/audit.md`, section 8):
+    - **Who:** `audit.view`, so the `auditor` alone; the authorization matrix has its row. The rows are limited to the
+      tenants the permission is granted for, as every query will be, though only an assignment for every tenant grants
+      it today.
+    - **A POST that changes nothing:** a failed login's name may be a password typed in the wrong field, and the spec
+      wants no sensitive data in URLs, so the filters are a form's fields. They are never logged, and no error repeats
+      one. Being a POST, it also needs the session's CSRF token.
+    - **The filters:** time, actions, outcome, account, exact name, tenant, request, export, case reference, client
+      address or network. A row must meet all of them. A field that is unknown, given twice or not readable is refused:
+      a search wider than the auditor asked for, or an empty one, would mislead.
+    - **Pages** are cut by `seq` (`before`), newest first, at most 200 rows: rows are only ever added, each with a
+      greater `seq`, so no page repeats or misses a row, also when the server's clock was set back.
+    - **Two searches at once:** each holds a connection of the pool that the logins and `/ready` need, for up to the
+      pool's 15 s. One more waits up to 10 s without one, then gets 503 `busy`.
+    - **Planned for its own values each time, found by measuring:** a statement kept prepared, as `pgx` does by default,
+      may get one plan for any value after five runs, and PostgreSQL then read all 1,000,000 rows for an action that has
+      none (588 ms, against 0.7 ms through its index). `audit.Page` sends its statement without keeping it.
+    - **Reading is not a row of the audit:** the spec's list of actions has none for it, and adding one needs a
+      migration (for the owner to say). The journal has the account, the request and the number of rows read.
+    - **Tests:** against PostgreSQL, each filter's rows, alone and together, and each field of the form changed to a
+      value the row does not have; every column; pages while rows are added and with the clock set back; an answer byte
+      for byte; nothing of the form or the rows in the journal; `audit_reader` taken away. Without it: each field's
+      rule and its refusal, which repeats nothing sent; the two turns, given back after a failure and a panic too;
+      `openapi.yaml`'s fields, actions and columns held to the code's. 108 deliberate breaks, all caught; three first
+      survived and got tests, the worst a form whose unreadable field was dropped instead of refused.
 
 ## Context
 

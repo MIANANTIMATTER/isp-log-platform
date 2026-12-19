@@ -30,7 +30,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -62,9 +61,6 @@ const (
 	PasswordPath = "/api/v1/auth/password"
 )
 
-// formType is the only body a login takes: what an HTML form and HTMX send.
-const formType = "application/x-www-form-urlencoded"
-
 // The fixed answers of a failed login or a refused session. None repeats a value from the request.
 const (
 	loginFailed       = "the username or password is not right"
@@ -73,8 +69,6 @@ const (
 	mustChange        = "the password must be changed first"
 	sessionsFull      = "the platform has as many sessions as it allows: try again later"
 	catalogNotUsable  = "the account database cannot be used now: try again later"
-	notAForm          = "the body must be " + formType
-	formNotRead       = "the form cannot be read"
 	oneUsernamePasswd = "the form must have one username and one password"
 	passwordForm      = "the form must have one new_password, and one current_password for an active session"
 	wrongCurrent      = "the current password is not right"
@@ -179,7 +173,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		h.csrfFailed(w, r, why, "", "")
 		return
 	}
-	form, ok := readForm(w, r)
+	form, ok := server.ReadForm(w, r)
 	if !ok {
 		return
 	}
@@ -459,7 +453,7 @@ func (h *Handler) session(w http.ResponseWriter, _ *http.Request, s sessions.Ses
 // the rules (internal/password). Every session of the account then ends, as do its unused one-time tokens, and
 // the answer is a new session with a new cookie.
 func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request, s sessions.Session) {
-	form, ok := readForm(w, r)
+	form, ok := server.ReadForm(w, r)
 	if !ok {
 		return
 	}
@@ -619,26 +613,6 @@ func (h *Handler) WriteMetrics(w io.Writer) {
 		"isp_api_login_locks_total "+strconv.FormatUint(locks, 10)+"\n")
 	h.authz.writeMetrics(w)
 	h.refused.writeMetrics(w)
-}
-
-// readForm reads a form body: refused with 400 unless it is application/x-www-form-urlencoded (UTF-8) and can be
-// parsed; a body over api.max_request_bytes is refused with 413 by server.ReadBody.
-func readForm(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
-	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if charset, has := params["charset"]; err != nil || media != formType || (has && !strings.EqualFold(charset, "utf-8")) {
-		server.WriteError(w, r, "invalid_request", notAForm)
-		return nil, false
-	}
-	body, ok := server.ReadBody(w, r)
-	if !ok {
-		return nil, false
-	}
-	form, err := url.ParseQuery(string(body))
-	if err != nil {
-		server.WriteError(w, r, "invalid_request", formNotRead)
-		return nil, false
-	}
-	return form, true
 }
 
 // single is the form's one value of key; false when it is missing or given more than once.

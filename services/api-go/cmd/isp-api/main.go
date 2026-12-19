@@ -21,7 +21,8 @@
 // From part 2.4b3b1, run serves the login, logout and session endpoints (internal/auth) with sessions in the
 // catalog (internal/sessions), and removes old session rows every 10 minutes. From part 2.4c2 every route declares
 // who may use it (internal/auth's Public, AnySession and Allow, with internal/roles), and the authorization matrix
-// (matrix_test.go) checks every route against every kind of caller.
+// (matrix_test.go) checks every route against every kind of caller. From part 2.5c1 an auditor reads the audit's rows
+// there too (internal/auditlog).
 //
 // audit verify (part 2.5a2) checks the whole audit chain, records the check as an audit row and writes it with the
 // chain's head to the system log; with --heads, the chain must also still hold every head kept elsewhere (part
@@ -42,6 +43,7 @@ import (
 	"syscall"
 	"time"
 
+	"isp-log-platform/services/api-go/internal/auditlog"
 	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
@@ -64,7 +66,9 @@ const refusalsAtStop = 10 * time.Second
 
 // apiRoutes is the production route table; openapi.yaml must describe exactly these (TestOpenAPIMatchesTheServer),
 // and the authorization matrix must have a row for each (TestEveryEndpointHasAMatrixRow).
-func apiRoutes(a *auth.Handler) []server.Route { return auth.Routes(a) }
+func apiRoutes(a *auth.Handler, l *auditlog.Handler) []server.Route {
+	return append(auth.Routes(a), auditlog.Routes(a, l)...)
+}
 
 // Version is isp-api's release; packaging (part 2.10a) sets it with -ldflags "-X main.Version=...".
 var Version = "0.1.0"
@@ -110,8 +114,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "isp-api: %v\n", err)
 			return 2
 		}
-		fmt.Fprintf(stdout, "isp-api: the api section is valid\nisp-api: the alert email of a recovered admin goes to %s\n",
-			whom(notice))
+		fmt.Fprintln(stdout, "isp-api: the api section is valid")
+		fmt.Fprintf(stdout, "isp-api: the alert email of a recovered admin goes to %s\n", whom(notice))
 		return 0
 	}
 	return serve(settings, stderr)
@@ -142,7 +146,7 @@ func serve(settings config.Settings, stderr io.Writer) int {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1
 	}
-	srv, err := server.New(settings, logger, build(), apiRoutes(handler))
+	srv, err := server.New(settings, logger, build(), apiRoutes(handler, auditlog.New(cat.Pool(), logger)))
 	if err != nil {
 		logger.Error("isp-api cannot start", "error", err.Error())
 		return 1

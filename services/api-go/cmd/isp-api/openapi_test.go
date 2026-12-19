@@ -61,7 +61,7 @@ func TestOpenAPIMatchesTheServer(t *testing.T) {
 		}
 	}
 	served := map[string]bool{}
-	for _, r := range apiRoutes(nil) {
+	for _, r := range apiRoutes(nil, nil) {
 		key := "api " + r.Method + " " + r.Path
 		served[key] = true
 		if permissions[key] != r.Permission {

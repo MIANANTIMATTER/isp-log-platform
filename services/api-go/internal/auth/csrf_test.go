@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"isp-log-platform/services/api-go/internal/server"
 	"isp-log-platform/services/api-go/internal/sessions"
 )
 
@@ -148,16 +149,16 @@ func TestTheTokenSent(t *testing.T) {
 		want                    string
 	}{
 		{"in the header", "", "", []string{"from-header"}, "from-header"},
-		{"the header before the form", formType, "csrf_token=from-form", []string{"from-header"}, "from-header"},
+		{"the header before the form", server.FormType, "csrf_token=from-form", []string{"from-header"}, "from-header"},
 		{"the header twice", "", "", []string{"a", "b"}, ""},
-		{"the header twice and a form", formType, "csrf_token=from-form", []string{"a", "b"}, ""},
-		{"in the form", formType, "new_password=x&csrf_token=from-form", nil, "from-form"},
-		{"in a UTF-8 form", formType + "; charset=UTF-8", "csrf_token=from-form", nil, "from-form"},
-		{"twice in the form", formType, "csrf_token=a&csrf_token=b", nil, ""},
+		{"the header twice and a form", server.FormType, "csrf_token=from-form", []string{"a", "b"}, ""},
+		{"in the form", server.FormType, "new_password=x&csrf_token=from-form", nil, "from-form"},
+		{"in a UTF-8 form", server.FormType + "; charset=UTF-8", "csrf_token=from-form", nil, "from-form"},
+		{"twice in the form", server.FormType, "csrf_token=a&csrf_token=b", nil, ""},
 		{"in a body that is not a form", "application/json", `{"csrf_token":"from-json"}`, nil, ""},
 		{"a form without its type", "", "csrf_token=from-form", nil, ""},
-		{"a malformed form", formType, "csrf_token=from-form&%zz", nil, ""},
-		{"none", formType, "new_password=x", nil, ""},
+		{"a malformed form", server.FormType, "csrf_token=from-form&%zz", nil, ""},
+		{"none", server.FormType, "new_password=x", nil, ""},
 	} {
 		r := httptest.NewRequest("POST", PasswordPath, strings.NewReader(c.body))
 		if c.contentType != "" {
@@ -176,7 +177,7 @@ func TestTheTokenSent(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest("POST", PasswordPath, nil)
-	r.Header.Set("Content-Type", formType)
+	r.Header.Set("Content-Type", server.FormType)
 	r.Body = io.NopCloser(iotest.ErrReader(errors.New("the connection broke")))
 	rec := httptest.NewRecorder()
 	if _, ok := sentToken(rec, r); ok || rec.Code != 400 || errorCode(t, rec) != "invalid_request" {
@@ -191,7 +192,7 @@ func TestEveryChangeIsCheckedFirst(t *testing.T) {
 	checked := 0
 	for _, route := range Routes(h) {
 		r := httptest.NewRequest(route.Method, route.Path, strings.NewReader("csrf_token=x&new_password=y"))
-		r.Header.Set("Content-Type", formType)
+		r.Header.Set("Content-Type", server.FormType)
 		r.Header.Set("Cookie", CookieName+"="+strings.Repeat("A", 43))
 		r.Header.Set("X-Real-IP", "198.51.100.7")
 		r.Header.Set("Sec-Fetch-Site", "cross-site")

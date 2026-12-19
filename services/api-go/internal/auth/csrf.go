@@ -104,7 +104,7 @@ func sentToken(w http.ResponseWriter, r *http.Request) (text string, ok bool) {
 		}
 		return "", true
 	}
-	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != formType {
+	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != server.FormType {
 		return "", true
 	}
 	body, ok := server.ReadBody(w, r)

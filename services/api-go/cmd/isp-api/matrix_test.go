@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"isp-log-platform/services/api-go/internal/auditlog"
 	"isp-log-platform/services/api-go/internal/auth"
 	"isp-log-platform/services/api-go/internal/catalog"
 	"isp-log-platform/services/api-go/internal/config"
@@ -46,6 +47,7 @@ var matrix = []row{
 	{"POST /api/v1/auth/logout", "public", "Y Y Y Y Y Y Y Y"},
 	{"GET /api/v1/auth/session", "session", "- Y Y Y Y Y Y Y"},
 	{"POST /api/v1/auth/password", "session", "- Y Y Y Y Y Y Y"},
+	{"POST /api/v1/audit/events", "audit.view", "- - - - - - - Y"},
 }
 
 // gaps are what keeps rows from being exactly the routes: a route without a row, a row without a route or with a
@@ -84,11 +86,11 @@ func gaps(routes []server.Route, rows []row) []string {
 // TestEveryEndpointHasAMatrixRow: the matrix has a row for every route main serves, with its permission, and none
 // for anything else; and gaps finds each thing it is for.
 func TestEveryEndpointHasAMatrixRow(t *testing.T) {
-	if found := gaps(apiRoutes(nil), matrix); len(found) != 0 {
+	if found := gaps(apiRoutes(nil, nil), matrix); len(found) != 0 {
 		t.Errorf("the matrix is not the routes:\n%s", strings.Join(found, "\n"))
 	}
 	ok := func(http.ResponseWriter, *http.Request) {}
-	routes := append(apiRoutes(nil), server.Route{Method: "GET", Path: "/api/v1/new", Permission: "search", Handler: ok})
+	routes := append(apiRoutes(nil, nil), server.Route{Method: "GET", Path: "/api/v1/new", Permission: "search", Handler: ok})
 	rows := append(slices.Clone(matrix[1:]),
 		row{"POST /api/v1/auth/login", "session", "Y Y Y Y Y Y Y Y"},
 		row{"GET /api/v1/gone", "search", "- - - - Y - - -"},
@@ -124,7 +126,7 @@ const (
 func newMatrixEnv(t *testing.T, extra func(*auth.Handler) []server.Route) *matrixEnv {
 	t.Helper()
 	db := testpg.New(t, true)
-	file := db.Login("it_go_cmd_matrix", "api_reader", "api_identity")
+	file := db.Login("it_go_cmd_matrix", "api_reader", "api_identity", "audit_reader")
 	logger := slog.New(slog.DiscardHandler)
 	c, err := catalog.Open(config.Catalog{Host: "127.0.0.1", Port: db.Port, Database: db.Name, User: "it_go_cmd_matrix",
 		PasswordFile: file, MaxConnections: 8}, logger)
@@ -144,7 +146,7 @@ func newMatrixEnv(t *testing.T, extra func(*auth.Handler) []server.Route) *matri
 	srv, err := server.New(config.Settings{Listen: loop, MetricsListen: loop, MaxConnections: 32,
 		MaxRequestBytes: 65536, MaxHeaderBytes: 8192, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second, LogLevel: "info"},
-		logger, build(), append(apiRoutes(h), extra(h)...))
+		logger, build(), append(apiRoutes(h, auditlog.New(c.Pool(), logger)), extra(h)...))
 	if err != nil {
 		t.Fatal(err)
 	}

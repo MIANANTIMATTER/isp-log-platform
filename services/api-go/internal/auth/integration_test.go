@@ -272,7 +272,7 @@ func (e *env) send(t *testing.T, method, path, cookie string, form url.Values, h
 		t.Fatal(err)
 	}
 	if form != nil {
-		req.Header.Set("Content-Type", formType)
+		req.Header.Set("Content-Type", server.FormType)
 	}
 	if cookie != "" {
 		req.Header.Set("Cookie", CookieName+"="+cookie)
