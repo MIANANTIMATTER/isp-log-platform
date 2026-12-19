@@ -24,22 +24,34 @@ deploy (2.10) creates the `isp_api` login and its password file.
 sudo isp-api audit verify --config /etc/isp-log-platform/platform.yaml
 ```
 
+With the heads kept in the system log (section 4), which the chain must still hold:
+
+```bash
+journalctl -t isp-api --facility=auth --grep 'audit (head|verify)' -o cat |
+  sudo isp-api audit verify --config /etc/isp-log-platform/platform.yaml --heads -
+```
+
 - **What it does:** it reads every row in `seq` order, in one statement, and recomputes each row's link and hash
-  itself, without the database's functions.
+  itself, without the database's functions. With `--heads` (a file, or `-` for what is piped in) it also looks for
+  each head given in the same read.
 - **How long:** about 5 seconds per million rows (1,000,000 search rows, 698 MB, in 5.2 s on the development
   machine, 18 Dec 2026). The chain only grows, as nothing is removed (decision 12), so the read may run for up to an
   hour.
 - **What it writes:**
   - the result, the newest row's `seq` and hash, and the first break, if any, on stdout;
   - an `audit_verified` row without an account. Its criteria hold the head, the number of breaks and the first
-    break, and its result count the rows checked;
+    break, and its result count the rows checked. With `--heads`, criteria `heads` holds the number of different
+    heads given (`given`), the newest seq among them (`newest`), how many the chain does not hold (`not_held`), and
+    the first of those by seq (`first_not_held_seq`, `first_not_held_hash`, and `first_not_held`: `missing` or
+    `changed`);
   - one line in the system log (section 3).
 - **What it never writes:** any row's content, such as names or query values.
 
-An intact chain (the hash is fictional):
+An intact chain, with the heads given all held (the hashes are fictional):
 
 ```text
 isp-api: the audit chain is intact: 1234 rows.
+All 220 heads given, the newest seq 1229, are in the chain, with the same hash.
 The newest is seq 1234, hash 9f2c...e41a.
 This check is audit row seq 1235.
 ```
@@ -48,10 +60,10 @@ This check is audit row seq 1235.
 
 | Exit | Meaning |
 |---|---|
-| 0 | The chain is intact, and the check is recorded and in the system log |
+| 0 | The chain is intact and holds every head given, and the check is recorded and in the system log |
 | 1 | The check could not run; or it ran, but could not be recorded in the audit or in the system log (stderr says which) |
-| 2 | Bad usage, the config, or the password file |
-| 3 | The chain is broken, even if the check could not be recorded as well |
+| 2 | Bad usage, the config, the password file, or the heads given (stderr says which) |
+| 3 | The chain is broken, or does not hold a head given, even if the check could not be recorded as well |
 
 Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'`:
 
@@ -61,6 +73,9 @@ Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'
 | err | `audit verify: broken at <n> of <m> rows, the first seq <seq> (link or hash); head seq <seq> hash <hex>; recorded as seq <seq>` |
 | err | `audit verify: failed: <reason>` |
 
+- **With `--heads`:** `; heads given <g>, not held <k>` follows the finding, then `, the first seq <seq> (missing
+  or changed)` when some are not held. A chain whose rows all verify but that does not hold a head given is an
+  error line, `broken: <n> rows; heads given ...`.
 - **An empty chain** has `head none`.
 - **A check not recorded:** `not recorded: <reason>` replaces `recorded as seq <seq>`.
 - **No system log:** if it cannot be opened, nothing is checked.
@@ -74,14 +89,30 @@ Read the lines with `journalctl -t isp-api --facility=auth --grep 'audit verify'
   key, so whoever can write the table directly can do either: its owner (the migration role), which may turn the
   triggers off, or a database superuser. What remains still verifies.
 - **The heads kept elsewhere show both:** `isp-api run` writes the head to the system log at its start and every
-  hour (part 2.5b4a), and each check writes it too. The newest head found there must still be in the chain, with the
-  same hash. As a member of `audit_reader`:
+  hour (part 2.5b4a), and each check writes it too. Each head kept must still be in the chain, with the same hash:
+  give them all to the check (section 2), which looks for every one in its one read.
+  - **Every head, not only the newest.** A head shows what was done, after it was written, to the rows up to it.
+    The heads written after a cut or a rewrite describe the changed chain, so the newest can be held when an older
+    one is not. Rows newer than the newest head kept are covered by none.
+  - **What it reads:** every `seq <n> hash <64 hex digits>` in the lines (the `audit head` and `audit verify`
+    lines, and the check's own `The newest is seq <n>, hash <hex>.`), each different head once; the rest of each
+    line is skipped. Lines from rsyslog's files or a copy kept elsewhere work as well. Refused, with exit 2 and
+    nothing read from the database: no head at all, a seq of 0, a line over 1 MiB, more than 100,000 different
+    heads (a year of hourly heads is under 9,000; give fewer, such as with `journalctl --since`).
+  - **What it prints:**
 
-  ```sql
-  SELECT seq, encode(hash, 'hex') FROM isp_audit.events WHERE seq = <seq from the system log>;
-  ```
+    | Line | Meaning |
+    |---|---|
+    | `The head given, seq <n>, is in the chain, with the same hash.`, or `All <g> heads given, the newest seq <n>, are in the chain, with the same hash.` | The rows up to each head are as they were when it was written |
+    | `... is past the chain's newest row, so the newest rows were cut off.` | No row has its seq, and none is newer |
+    | `... is not in the chain, so its row was removed.` | No row has its seq, and newer rows were added since |
+    | `... has another hash in the chain, so the chain was rewritten up to it.` | A row at or before it was changed and every later hash recomputed, or rows were cut off and written again under the same seq |
 
-  No row, or another hash, means rows were cut off or changed: treat it as a break (section 5).
+    Several heads not held: `<k> of the <g> heads given are not in the chain as given. The first, seq <n>, ...`,
+    the lowest seq. Each exits 3: treat it as a break (section 5).
+  - **First rule out the input.** Heads from another server's log, or mistyped, give the same answer. After a
+    restore of the database (D-23), the heads written after the backup are missing by design: give only those up
+    to the restored chain's head, which the backup report is to carry.
 - **The hourly heads** (`journalctl -t isp-api --facility=auth --grep 'audit head'`), notices written by `isp-api
   run` whatever `api.log_level` says:
 

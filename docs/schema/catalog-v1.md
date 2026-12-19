@@ -131,7 +131,7 @@ Migration 20 (part 2.5a1, ADR 0031 decision 12) adds the schema `isp_audit` and 
 - **Never changed:** triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` for everyone, the owner included while they
   are on, and nothing removes rows.
 - **No key:** the table's owner, with the triggers off, or a superuser can change a row and recompute every later
-  hash, and the chain still verifies. The chain head kept elsewhere shows it (part 2.5b4).
+  hash, and the chain still verifies. The heads kept elsewhere show it: `isp-api audit verify --heads` (part 2.5b4b).
 - **Who may use it:** `api_identity` only calls `append`; `audit_reader` only reads `events`.
 
 ## Checkpoints

@@ -178,10 +178,35 @@ type Report struct {
 	// Breaks counts the rows that break the chain, and First is the first of them (nil when there is none).
 	Breaks int64
 	First  *Break
+	// Heads is what the chain holds of the heads kept elsewhere that Verify was given; nil when none was given.
+	Heads *Heads
 }
 
-// Intact says whether every row's hash and link are right.
-func (r Report) Intact() bool { return r.Breaks == 0 }
+// Intact says whether every row's hash and link are right and the chain holds every head given.
+func (r Report) Intact() bool { return r.Breaks == 0 && (r.Heads == nil || r.Heads.NotHeld == 0) }
+
+// What the chain holds at the seq of a head given to Verify that it does not hold (part 2.5b4b).
+const (
+	// HeadMissing is a head whose seq the chain has no row for: the newest rows were cut off, or its row removed.
+	HeadMissing = "missing"
+	// HeadChanged is a head whose seq has another hash in the chain: the chain was rewritten up to it.
+	HeadChanged = "changed"
+)
+
+// Heads is what Verify found of the heads given: how many different ones, the newest seq among them, how many the
+// chain does not hold, and the first of those by seq (nil when it holds them all).
+type Heads struct {
+	Given   int64
+	Newest  int64
+	NotHeld int64
+	First   *NotHeld
+}
+
+// NotHeld is a head given that the chain does not hold, and why: HeadMissing or HeadChanged.
+type NotHeld struct {
+	Head
+	State string
+}
 
 // Head is a chain head: a row's seq and hash, such as the newest row's. The zero Head is an empty chain's.
 type Head struct {
@@ -237,15 +262,35 @@ type row struct {
 
 // Verify reads the whole table in seq order, in one statement and so one snapshot, and checks every row: its link
 // to the row before, then its hash. Each row is checked against the hash stored in the row before it, so one
-// changed row is one break, not a break of every row after it. It cannot see the newest rows cut off (ADR 0031):
-// the chain head written elsewhere can.
-func Verify(ctx context.Context, r Reader) (Report, error) {
+// changed row is one break, not a break of every row after it. It cannot see the newest rows cut off, or the chain
+// rewritten (ADR 0031): the heads written elsewhere can. Each head given (none for no check) must still be in the
+// chain, with the same hash, in the same snapshot; a head shows what was done to the rows up to it after it was
+// written.
+func Verify(ctx context.Context, r Reader, heads []Head) (Report, error) {
+	// The heads given by seq, each different hash once.
+	given := map[int64][][]byte{}
+	var report Report
+	if len(heads) > 0 {
+		report.Heads = &Heads{}
+	}
+	for _, h := range heads {
+		if !slices.ContainsFunc(given[h.Seq], func(b []byte) bool { return bytes.Equal(b, h.Hash) }) {
+			given[h.Seq] = append(given[h.Seq], slices.Clone(h.Hash))
+			report.Heads.Given++
+			report.Heads.Newest = max(report.Heads.Newest, h.Seq)
+		}
+	}
+	notHeld := func(seq int64, hash []byte, state string) {
+		report.Heads.NotHeld++
+		if first := report.Heads.First; first == nil || seq < first.Seq {
+			report.Heads.First = &NotHeld{Head{Seq: seq, Hash: hash}, state}
+		}
+	}
 	rows, err := r.Query(ctx, verifySQL)
 	if err != nil {
 		return Report{}, fmt.Errorf("audit: verify: %w", err)
 	}
 	defer rows.Close()
-	var report Report
 	previous := make([]byte, sha256.Size)
 	for rows.Next() {
 		var x row
@@ -267,11 +312,23 @@ func Verify(ctx context.Context, r Reader) (Report, error) {
 				report.First = &Break{Seq: x.seq, Reason: reason}
 			}
 		}
+		for _, hash := range given[x.seq] {
+			if !bytes.Equal(hash, x.hash) {
+				notHeld(x.seq, hash, HeadChanged)
+			}
+		}
+		delete(given, x.seq)
 		previous = x.hash
 		report.HeadSeq, report.HeadHash = x.seq, x.hash
 	}
 	if err := rows.Err(); err != nil {
 		return Report{}, fmt.Errorf("audit: verify: %w", err)
+	}
+	// What is left was never seen.
+	for seq, hashes := range given {
+		for _, hash := range hashes {
+			notHeld(seq, hash, HeadMissing)
+		}
 	}
 	return report, nil
 }

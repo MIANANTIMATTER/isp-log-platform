@@ -62,7 +62,7 @@ func sqlState(err error) string {
 
 func verify(t *testing.T, r Reader) Report {
 	t.Helper()
-	report, err := Verify(context.Background(), r)
+	report, err := Verify(context.Background(), r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,6 +422,108 @@ func equalBreak(a, b *Break) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
+// rewrite changes row 3 and hashes it and every row after it again, each linked to the new hash before it: what
+// only a superuser or the owner could do, and a chain that verifies.
+const rewrite = `UPDATE isp_audit.events SET outcome = 'failed' WHERE seq = 3;
+	DO $$ BEGIN FOR s IN 3..5 LOOP
+		UPDATE isp_audit.events SET prev_hash = (SELECT p.hash FROM isp_audit.events AS p WHERE p.seq = s - 1)
+		WHERE seq = s;
+		UPDATE isp_audit.events AS e SET hash = sha256(e.prev_hash || isp_audit.encode(e)) WHERE seq = s;
+	END LOOP; END $$`
+
+// TestIntegrationVerifyChecksTheHeadsGiven: each head kept elsewhere is held while the chain has its seq with the
+// same hash; missing when the newest rows were cut off or its row removed; changed when the chain was rewritten up
+// to it, which the chain alone cannot show. A head covers the rows up to it only: one from before a rewrite of later
+// rows is still held. The heads are counted once each, and the first not held is the lowest seq.
+func TestIntegrationVerifyChecksTheHeadsGiven(t *testing.T) {
+	type head struct{ seq, of int64 } // a head given: its seq, with the hash row "of" had before the tamper
+	const cut = "DELETE FROM isp_audit.events WHERE seq >= 4"
+	for _, c := range []struct {
+		name    string
+		tamper  string
+		given   []head
+		rows    int64
+		breaks  int64
+		count   int64 // the different heads given
+		notHeld int64
+		first   head // the first not held, the zero head for none
+		state   string
+	}{
+		{"the newest row's", "", []head{{5, 5}}, 5, 0, 1, 0, head{}, ""},
+		{"every row's, twice", "", []head{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {3, 3}, {5, 5}}, 5, 0, 5, 0,
+			head{}, ""},
+		{"another row's hash", "", []head{{3, 4}}, 5, 0, 1, 1, head{3, 4}, HeadChanged},
+		{"one seq with two hashes", "", []head{{3, 3}, {3, 4}}, 5, 0, 2, 1, head{3, 4}, HeadChanged},
+		{"the newest rows cut off", cut, []head{{5, 5}}, 3, 0, 1, 1, head{5, 5}, HeadMissing},
+		{"some heads cut off", cut, []head{{5, 5}, {2, 2}, {4, 4}, {3, 3}}, 3, 0, 4, 2, head{4, 4}, HeadMissing},
+		{"its row removed", "DELETE FROM isp_audit.events WHERE seq = 3", []head{{3, 3}}, 4, 1, 1, 1, head{3, 3},
+			HeadMissing},
+		{"a removed row before a changed one", "DELETE FROM isp_audit.events WHERE seq = 2",
+			[]head{{4, 5}, {2, 2}}, 4, 1, 2, 2, head{2, 2}, HeadMissing},
+		{"the chain rewritten up to it", rewrite, []head{{4, 4}}, 5, 0, 1, 1, head{4, 4}, HeadChanged},
+		{"the chain rewritten from it", rewrite, []head{{3, 3}}, 5, 0, 1, 1, head{3, 3}, HeadChanged},
+		{"the chain rewritten after it", rewrite, []head{{2, 2}}, 5, 0, 1, 0, head{}, ""},
+		{"a rewrite, with older and newer heads", rewrite, []head{{5, 5}, {1, 1}, {4, 4}, {2, 2}, {3, 3}}, 5, 0, 5,
+			3, head{3, 3}, HeadChanged},
+		{"a changed row before it", "UPDATE isp_audit.events SET outcome = 'failed' WHERE seq = 3",
+			[]head{{5, 5}}, 5, 1, 1, 0, head{}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, writer, reader := open(t)
+			chain(t, writer)
+			hashes := map[int64][]byte{}
+			for seq := int64(1); seq <= 5; seq++ {
+				var hash []byte
+				db.Scan("SELECT hash FROM isp_audit.events WHERE seq = $1", []any{seq}, &hash)
+				hashes[seq] = hash
+			}
+			if c.tamper != "" {
+				db.Exec("ALTER TABLE isp_audit.events DISABLE TRIGGER USER", c.tamper,
+					"ALTER TABLE isp_audit.events ENABLE TRIGGER USER")
+			}
+			var given []Head
+			for _, h := range c.given {
+				given = append(given, Head{Seq: h.seq, Hash: slices.Clone(hashes[h.of])})
+			}
+			report, err := Verify(context.Background(), reader, given)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := report.Heads
+			if report.Rows != c.rows || report.Breaks != c.breaks || h == nil || h.Given != c.count ||
+				h.NotHeld != c.notHeld || h.Newest != slices.MaxFunc(c.given, func(a, b head) int {
+				return int(a.seq - b.seq)
+			}).seq {
+				t.Fatalf("rows %d, breaks %d, heads %+v; want %d, %d, %d given, %d not held", report.Rows,
+					report.Breaks, h, c.rows, c.breaks, c.count, c.notHeld)
+			}
+			if c.first == (head{}) {
+				if h.First != nil {
+					t.Fatalf("the first not held: %+v; want none", h.First)
+				}
+			} else if h.First == nil || h.First.Seq != c.first.seq || !bytes.Equal(h.First.Hash, hashes[c.first.of]) ||
+				h.First.State != c.state {
+				t.Fatalf("the first not held: %+v; want seq %d with row %d's hash, %s", h.First, c.first.seq,
+					c.first.of, c.state)
+			}
+			if report.Intact() != (c.breaks == 0 && c.notHeld == 0) {
+				t.Fatalf("intact %v with %d breaks and %d heads not held", report.Intact(), report.Breaks, h.NotHeld)
+			}
+			// The report holds copies: the heads given changed afterwards do not change it.
+			for _, g := range given {
+				g.Hash[0] ^= 1
+			}
+			if h.First != nil && !bytes.Equal(h.First.Hash, hashes[c.first.of]) {
+				t.Fatalf("the report follows the heads given: %+v", h.First)
+			}
+			// Without heads, the same chain has none, and only its breaks count.
+			if plain := verify(t, reader); plain.Heads != nil || plain.Intact() != (c.breaks == 0) {
+				t.Fatalf("without heads: %+v", plain)
+			}
+		})
+	}
+}
+
 // TestIntegrationVerifyEncodesAsTheDatabaseDoes: for values that are easy to print two ways (characters beyond
 // ASCII, both address families, JSON with nesting, escapes and numbers, NULL everywhere), Verify's encoding of
 // every row is byte for byte isp_audit.encode's, and the chain verifies.
@@ -489,12 +591,18 @@ func TestIntegrationAnEmptyChain(t *testing.T) {
 	if !report.Intact() || report.Rows != 0 || report.HeadSeq != 0 || report.HeadHash != nil || report.First != nil {
 		t.Fatalf("report %+v", report)
 	}
+	// A head given to an empty chain is missing: every row was cut off.
+	report, err := Verify(context.Background(), reader, []Head{{Seq: 1, Hash: make([]byte, sha256.Size)}})
+	if err != nil || report.Intact() || report.Rows != 0 || report.Heads == nil || report.Heads.NotHeld != 1 ||
+		report.Heads.First == nil || report.Heads.First.State != HeadMissing {
+		t.Fatalf("a head given: %+v, %v", report, err)
+	}
 }
 
 // TestIntegrationVerifyNeedsTheReader: without audit_reader the table cannot be read, and Verify says so.
 func TestIntegrationVerifyNeedsTheReader(t *testing.T) {
 	_, writer, _ := open(t)
-	_, err := Verify(context.Background(), writer)
+	_, err := Verify(context.Background(), writer, nil)
 	if sqlState(err) != "42501" || !strings.HasPrefix(err.Error(), "audit: verify: ") {
 		t.Fatalf("%v", err)
 	}

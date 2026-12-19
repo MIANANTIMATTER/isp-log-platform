@@ -1,7 +1,7 @@
-# Handoff: Phase 2, part 2.5b4a (the audit chain's head in the system log every hour, and `/ready` needing
-# `audit_reader`); next 2.5b4b (`audit verify --head`), without a stop
+# Handoff: Phase 2, part 2.5b4b (`isp-api audit verify --heads`, the chain checked against every head kept);
+# next 2.5b5 (the recovery's alert email), without a stop
 
-## Exact state (18 Dec 2026)
+## Exact state (19 Dec 2026)
 
 - **2.2a2b (`a313e05`):** CI green on every job (run 48346297457), reported in the conversation.
 - **2.2a3 (`fb90f68`):** CI green on every job (run 48352940486), reported in the conversation.
@@ -854,7 +854,7 @@
           module's helpers but neither `Stack` nor an `apache/kafka` container.
 - **2.5 (owner's "proceed 2.5 without asking", 18 Dec 2026), in sub-parts,** each pushed, without a stop between
   them (2.5a split in two and 2.5b in four at their starts): 2.5a1 the audit table and its Go package; 2.5a2
-  `isp-api audit verify`; 2.5b1 to 2.5b4 a row for every action that exists, the hourly head and `--head`; 2.5c the
+  `isp-api audit verify`; 2.5b1 to 2.5b4 a row for every action that exists, the hourly head and `--heads`; 2.5c the
   auditor's view (prompt's 2.5; ADR 0031 decision 12). Search, export, live-log and admin rows come with 2.6, 2.7
   and 2.9. After 2.5, a stop for the owner's "go" before 2.6.
   - **2.5a1 (`e0c5079`; CI run 50335160145: every job green, gate and not-gate):** details in ADR 0031, "Built so far".
@@ -931,7 +931,7 @@
       runbook). From 2.5b4 `isp-api run` needs it too, for the hourly head: `/ready` will check it, and the example
       config's comment on `api.user` will name it.
     - **Moved to 2.5b4:** `--head SEQ:HASH`, which compares the chain with a head kept elsewhere; until then the
-      runbook's section 4 does it by hand.
+      runbook's section 4 does it by hand. Built in 2.5b4b as `--heads FILE`, every head kept.
     - **Tests:**
       - **unit:** the arguments checked before anything is opened (seven usages, a missing config, an unsafe
         password file); PostgreSQL down, in fixed words and logged; no system log; `audit.Verified` for an empty,
@@ -968,7 +968,7 @@
       possible without a migration.
     - **2.5b4:** the chain head in the journal every hour; `audit verify --head SEQ:HASH`; `/ready` needing
       `audit_reader`, and the example config's comment on `api.user` naming it. Built in two parts (split at its
-      start): 2.5b4a the head and `/ready`; 2.5b4b `--head`.
+      start): 2.5b4a the head and `/ready`; 2.5b4b `--head` (built as `--heads`, every head kept).
     - **2.5b5 (added in 2.5b3):** the alert email of `bootstrap-admin --recover`. ADR 0031's decision 3 and its
       2.4b2 entry put it in 2.5; the split above had left it out. Alert emails come from `isp-monitor`, which
       watches services' metrics and cannot see a one-shot command, so its design is settled at its start.
@@ -1127,7 +1127,8 @@
         `make test-rpm` and the fuzz smoke cannot see the change. No suite outside `make test-integration` runs
         `bootstrap-admin` (the Rust catalog test calls its database function), and the UI does not call `isp-api`
         yet.
-  - **2.5b4a (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, section 4.
+  - **2.5b4a (`9c9d07a`; CI run 50365750325: every job green, gate and not-gate):** details in ADR 0031, "Built so
+    far", and `docs/runbooks/audit.md`, section 4.
     - **The head:** `isp-api run` writes `audit head: seq <n> hash <hex>` (or `audit head: none`) to the system log,
       a notice at facility auth like `bootstrap-admin`'s and `audit verify`'s lines, at its start and every hour.
       `api.log_level` cannot turn it off. A head not written (the audit not read, or the system log not taking the
@@ -1154,17 +1155,70 @@
         comment on `api.user`, so the static binaries are the same, and the forward suite, the pipeline gate, the
         crash and outage scenarios, the deploy test, `make test-rpm` and the fuzz smoke cannot see the change. The
         UI does not call `isp-api` yet.
+  - **2.5b4b (this part):** details in ADR 0031, "Built so far", and `docs/runbooks/audit.md`, sections 2 to 4.
+    - **`--heads FILE`, not `--head SEQ:HASH`:** a head shows what was done, after it was written, to the rows up to
+      it, and the heads written after a cut or a rewrite describe the changed chain. Checking the newest head alone
+      misses every cut or rewrite made before it was written, and one read per head costs about 5 s per million
+      rows each. So the check takes every head kept, from a file or piped in (`journalctl ... -o cat | sudo isp-api
+      audit verify --config ... --heads -`), and looks for all of them in its one read. Found while building it;
+      the part took longer than 40 minutes for it.
+    - **The input:** every `seq <n> hash <hex>` in the lines (the `audit head` and `audit verify` lines, and the
+      check's printed `seq <n>, hash <hex>`), each different head once, the rest skipped. Exit 2 before anything
+      opens for no head, a seq of 0, a line over 1 MiB or more than 100,000 different heads.
+    - **The result:** each head held, missing (past the newest: cut off; inside: removed) or changed (rewritten up
+      to it). One not held makes the check `broken`, exit 3: stdout gives the number and the first by seq, the
+      row's criteria `heads` (`given`, `newest`, `not_held`, the first's seq, hash and state), and the system log
+      line `; heads given <g>, not held <k>, the first seq <n> (missing|changed)`.
+    - **Tests:** against PostgreSQL, heads held, cut off, removed, and rewritten up to, from and after a head; two
+      hashes at one seq; a head given twice counted once; the first not held by seq; the report's own copies; the
+      command reading a file and its own system log lines piped in, each output, row and line exact; each refused
+      input, an empty `--heads` among them; the lines `readHeads` takes and skips.
+    - **Deliberate breaks: 47, all caught.** One first survived: dropping the printed `seq <n>, hash` form changed
+      nothing, as the test's line shared its head with another line; it now has a head of its own. One did not
+      compile and was rewritten.
+      - `Verify`: the heads ignored by `Intact`; a head held without its hash compared; each head given counted, not
+        each different one; the last head given as the newest; the first not held as the first met, or the highest;
+        missing heads not counted; seen seqs counted as missing too; `Heads` for no heads; the heads given not
+        copied; a changed head called missing;
+      - `audit.Verified`: the heads, or the first not held, left out of the criteria; the count as the newest;
+        heads not held recorded as intact;
+      - the input: a longer hash, a word ending in `seq`, or seq 0 taken; the printed form or an upper-case hash
+        not taken; a head taken twice; `seq 007` not seq 7; an upper-case hash another head; one head too many; a
+        longer line taken, or not said so; no head taken; `-` opened as a file; a bad heads file exiting 1; heads
+        read without `--heads`; an empty `--heads` taken as none;
+      - the command: the heads not read or not checked; a removed row called a cut, and the reverse; a missing head
+        called rewritten; the singular and plural swapped three ways; one head not held called every head; heads not
+        held printed or logged as intact; the heads, or the first not held, not printed or not logged; no advice;
+        exit 0.
+    - **Local tests before the push (19 Dec 2026):**
+      - `make check`: 430 Rust tests, the Go checks and the config validator (82 of 82 broken configs rejected);
+      - `make govulncheck`: no vulnerability;
+      - the integration tests: 134 of 134 (56 Rust, and `isp-api`'s 78, 2 of them new), as `make
+        test-integration`'s own PostgreSQL steps, run one by one;
+      - the leak scan: no hits.
+      - **Not run here: the 7 `kafka-io` tests of `make test-integration`.** After a restart of the development
+        machine, Windows had reserved TCP ports 59016 to 59115, so Docker could not publish the dev Kafka's 59092
+        (`make dev-up`: `ports are not available`). This part changes no Rust or Kafka code, they passed in the
+        night's full run on the same Rust code, and CI runs them on Linux. Freeing the port needs a Windows
+        administrator (below, open for the owner).
+      - **Not run, not affected:** no Rust code, migration, config or schema changed, so the static binaries are
+        the same, and the forward suite, the pipeline gate, the crash and outage scenarios, the deploy test,
+        `make test-rpm` and the fuzz smoke cannot see the change. The UI does not call `isp-api` yet.
 - **CI changes (in the B1 push, owner, 9 Dec 2026):** a newer push cancels the older run (already set, now
   commented), and the fuzz job caches cargo-fuzz. With the minutes back, the crash and outage job stays in `ci.yml`
   and runs on every push as before; the manual-dispatch workflow planned for it was dropped before it was ever
   pushed. Each job builds its own binaries. Path filters stay a proposal.
 - **Open for the owner:**
   - ADRs 0030, 0031 and 0032 are still marked Proposed.
+  - The development machine's port 59092 (found in 2.5b4b): Windows has reserved 59016 to 59115 since a restart, so
+    the dev Kafka does not start and `make test-integration` stops at `make dev-up`. `netsh interface ipv4 show
+    excludedportrange protocol=tcp` shows the ranges. Restarting Windows' NAT service as an administrator (`net stop
+    winnat`, then `net start winnat`) should free it; not tried, as it changes the host.
   - Whether the audit chain should have a key (found in 2.5a1): today whoever can write `isp_audit.events`
     directly (its owner, with the triggers off, or a database superuser) can change a row and recompute every later
-    hash, and the chain still verifies; only the chain head kept in the journal and the backup report shows it. An
-    HMAC whose key `isp-api` keeps outside the database would make such a chain fail, at the cost of keeping and
-    backing up that key. Not needed for 2.5 to go on.
+    hash, and the chain still verifies; only the heads kept in the journal and the backup report show it (checked
+    with `isp-api audit verify --heads`, 2.5b4b). An HMAC whose key `isp-api` keeps outside the database would make
+    such a chain fail, at the cost of keeping and backing up that key. Not needed for 2.5 to go on.
   - When a `session_expired` row is written (found in 2.5b3): a day after the expiry, at the cleanup that deletes the
     session's row, so no migration was needed; the row carries the expiry's own time. A row within 10 minutes of
     the expiry would need a mark on the session row, an `expired` end reason (a migration). Not needed for 2.5 to

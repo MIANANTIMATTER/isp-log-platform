@@ -293,9 +293,9 @@
     between them: 2.5a1 the table and its Go package; 2.5a2 `isp-api audit verify`; 2.5b a row for every action
     that exists, in four parts split at its start (2.5b1 logins, logouts and password changes; 2.5b2 throttled
     logins and CSRF refusals, with a limit per network; 2.5b3 bootstrap, recovery and session expiry; 2.5b4 the
-    hourly chain head, `audit verify --head` and `/ready` needing `audit_reader`), and a fifth added in 2.5b3 (2.5b5
-    the recovery's alert email, which decision 3 and the 2.4b2 entry put in 2.5 and the split had left out); 2.5c
-    the auditor's view.
+    hourly chain head, `audit verify --heads` and `/ready` needing `audit_reader`), and a fifth added in 2.5b3
+    (2.5b5 the recovery's alert email, which decision 3 and the 2.4b2 entry put in 2.5 and the split had left out);
+    2.5c the auditor's view.
     Search, export, live-log and admin rows come with 2.6, 2.7 and 2.9.
   - **2.5a1 (18 Dec 2026), decision 12's table** (migration 20, `services/api-go/internal/audit`):
     - **`isp_audit.events`:** decision 12's columns, with `request_id` and `export_id` as text under the request
@@ -347,7 +347,7 @@
       over a failure to record. Without the system log nothing is read, as for `bootstrap-admin`.
     - **Roles:** the read needs `audit_reader`, and the row `api_identity`; each failure names the one missing.
     - **Not yet:** comparing the chain with a head kept elsewhere is done by hand (the runbook's section 4) until
-      2.5b adds `--head SEQ:HASH` along with the hourly head.
+      2.5b adds `--head SEQ:HASH` along with the hourly head (built in 2.5b4b as `--heads FILE`, every head kept).
     - **Tests:** the arguments before anything opens; each check printed, recorded and logged with the head, for an
       empty chain and one with rows; the read's transaction; a changed and a removed row; each failure (a missing
       role, no system log or one that takes no line, a signal, PostgreSQL down, migration 20 missing) with its exit
@@ -438,7 +438,7 @@
       its commit then fails.
   - **2.5b4a (18 Dec 2026), the hourly chain head and `/ready` needing `audit_reader`**
     (`services/api-go/cmd/isp-api/heads.go`, `internal/audit`, `internal/catalog`; 2.5b4 is built in two parts,
-    2.5b4b being `audit verify --head`):
+    2.5b4b being `audit verify --heads`):
     - **The head:** `isp-api run` reads the newest row's seq and hash (`audit.ReadHead`, through the primary key) at
       its start and every hour, and writes `audit head: seq <n> hash <hex>`, or `audit head: none`, to the system
       log as a notice, facility auth, as `bootstrap-admin` and `audit verify` do, so `api.log_level` cannot turn it
@@ -452,6 +452,27 @@
       failed head tried again after the retry, a written one waiting its round, the rounds stopping with their
       context; `/ready` without `audit_reader`; the built binary's warning and series without PostgreSQL. 14
       deliberate breaks, all caught.
+  - **2.5b4b (19 Dec 2026), `isp-api audit verify --heads FILE`** (`services/api-go/cmd/isp-api/audit.go`,
+    `internal/audit`, `docs/runbooks/audit.md` sections 2 to 4):
+    - **Every head, not one:** a head shows what was done, after it was written, to the rows up to it, and the heads
+      written after a cut or a rewrite describe the changed chain. The newest head can therefore be held when an
+      older one is not, so the check takes every head kept, not the one `--head SEQ:HASH` first planned, and looks
+      for all of them in its one read.
+    - **The input:** a file, or `-` for what is piped in, such as `journalctl`'s lines: every `seq <n> hash <hex>`
+      in them (the `audit head` and `audit verify` lines, and `seq <n>, hash <hex>` as the check prints it), each
+      different head once, the rest of each line skipped. No head, a seq of 0, a line over 1 MiB, or more than
+      100,000 different heads (a year of hourly heads is under 9,000) exits 2 before anything opens.
+    - **The result:** each head is held (a row with its seq and the same hash), missing (no row with its seq: past
+      the newest when the newest rows were cut off, inside when its row was removed) or changed (another hash: the
+      chain was rewritten up to it). One head not held makes the check `broken`, exit 3, with the number not held
+      and the first by seq on stdout, in the row's criteria (`heads`: `given`, `newest`, `not_held` and the first
+      not held's seq, hash and state) and in the system log's line.
+    - **Tests:** against PostgreSQL, heads held, cut off, removed, and rewritten up to, from and after a head; two
+      hashes at one seq, a head given twice counted once, the first not held by seq, the report's own copies; the
+      command reading a file and its own system log lines piped in, each output, row and line exact; each refused
+      input, an empty `--heads` among them. 47 deliberate breaks, all caught; one first survived (the printed
+      `seq <n>, hash` form not taken), since the test's line for it shared its head with another line; it now has a
+      head of its own.
 
 ## Context
 
@@ -579,7 +600,8 @@ role change, alert action and live-log session.
     - **Limit of the chain:** it detects a changed or deleted row in the middle. It cannot detect the newest rows
       being cut off by a database superuser.
       - **Mitigation:** the chain head (seq and hash) is written to the journal every hour and into the backup
-        report, so a cut is visible against those copies.
+        report, so a cut is visible against those copies. `isp-api audit verify --heads` compares the chain with
+        every head kept, in its one read (2.5b4b).
     - **Retention (owner, 4 Dec 2026):** at least 365 days, and **nothing is deleted automatically** until legal
       decides (D-04). No removal job is built in Phase 2.
       - **If removal is approved later:** a maintenance command, with its own role, would delete whole old months.

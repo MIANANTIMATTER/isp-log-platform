@@ -3,7 +3,7 @@
 //	isp-api run --config /etc/isp-log-platform/platform.yaml
 //	isp-api check-config --config /etc/isp-log-platform/platform.yaml
 //	isp-api bootstrap-admin --config /etc/isp-log-platform/platform.yaml --username NAME [--recover]
-//	isp-api audit verify --config /etc/isp-log-platform/platform.yaml
+//	isp-api audit verify --config /etc/isp-log-platform/platform.yaml [--heads FILE]
 //	isp-api version
 //
 // Exit codes: 0 done, 1 failed or refused, 2 bad usage, config or password file, 3 (audit verify only) the audit
@@ -22,7 +22,8 @@
 // (matrix_test.go) checks every route against every kind of caller.
 //
 // audit verify (part 2.5a2) checks the whole audit chain, records the check as an audit row and writes it with the
-// chain's head to the system log (audit.go, docs/runbooks/audit.md).
+// chain's head to the system log; with --heads, the chain must also still hold every head kept elsewhere (part
+// 2.5b4b; audit.go, docs/runbooks/audit.md).
 package main
 
 import (
@@ -236,6 +237,6 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: isp-api run --config PATH
        isp-api check-config --config PATH
        isp-api bootstrap-admin --config PATH --username NAME [--recover]
-       isp-api audit verify --config PATH
+       isp-api audit verify --config PATH [--heads FILE]
        isp-api version`)
 }
